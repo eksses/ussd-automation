@@ -1,5 +1,5 @@
 use axum::{
-    extract::{State, Path},
+    extract::State,
     Json, response::IntoResponse,
     http::StatusCode,
 };
@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 use crate::gateway::{GatewayState};
 use crate::models::{UssdRequest, PaymentMethod, UssdScript};
 use std::sync::Arc;
-use axum_extra::extract::WithRejection;
 
 pub async fn list_devices(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let mut devs = Vec::new();

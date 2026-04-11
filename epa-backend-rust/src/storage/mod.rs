@@ -1,6 +1,6 @@
 use mongodb::{Client, Database, Collection};
 use mongodb::bson::{doc};
-use crate::models::{DeviceInfo, SmsLog, DevicePayload, UssdResponse, PaymentMethod, Payment};
+use crate::models::{DeviceInfo, SmsLog, UssdRequest, UssdResponse, PaymentMethod, Payment};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use regex::Regex;
@@ -42,7 +42,7 @@ impl DbState {
     }
 
     pub async fn save_device_info(&self, info: DeviceInfo) -> mongodb::error::Result<()> {
-        let coll = self.db.collection("devices");
+        let coll: Collection<DeviceInfo> = self.db.collection("devices");
         let filter = doc! { "device_id": &info.device_id };
         let update = doc! { "$set": mongodb::bson::to_bson(&info)? };
         coll.update_one(filter, update, mongodb::options::UpdateOptions::builder().upsert(true).build()).await?;
