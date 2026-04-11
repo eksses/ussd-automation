@@ -46,6 +46,27 @@ pub async fn add_method(
     StatusCode::CREATED
 }
 
+#[derive(serde::Deserialize)]
+pub struct VerifyRequest {
+    pub trx_id: Option<String>,
+    pub sender_suffix: Option<String>,
+    pub amount: String,
+}
+
+pub async fn verify_payment(
+    State(state): State<Arc<GatewayState>>,
+    Json(req): Json<VerifyRequest>,
+) -> impl IntoResponse {
+    match state.db.verify_and_claim_payment(req.trx_id, req.sender_suffix, req.amount).await {
+        Ok(Some(payment)) => (StatusCode::OK, Json(json!({ "status": "SUCCESS", "payment": payment }))).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "status": "FAILED", "message": "REJECT_NOT_FOUND: No unused matching payment." }))).into_response(),
+        Err(e) if e.contains("REJECT_UNDERPAID") => (StatusCode::BAD_REQUEST, Json(json!({ "status": "FAILED", "message": e }))).into_response(),
+        Err(e) if e.contains("REJECT_AMBIGUOUS") => (StatusCode::BAD_REQUEST, Json(json!({ "status": "FAILED", "message": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "status": "ERROR", "message": e }))).into_response(),
+    }
+}
+
+
 pub async fn list_scripts(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
     let mut cursor = coll.find(doc! {}).await.unwrap();
@@ -55,3 +76,4 @@ pub async fn list_scripts(State(state): State<Arc<GatewayState>>) -> impl IntoRe
     }
     Json(scripts)
 }
+

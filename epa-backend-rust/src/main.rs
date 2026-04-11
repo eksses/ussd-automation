@@ -11,7 +11,7 @@ mod models;
 mod storage;
 mod gateway;
 mod api;
-mod processor;
+mod extractor;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -70,35 +70,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/methods", post(api::add_method))
         .route("/api/scripts", get(api::list_scripts))
         .route("/api/trigger", post(api::trigger_ussd))
+        .route("/api/verify", post(api::verify_payment))
         
         // Middlewares
-        .layer(CorsLayer::permissive())
+        .layer(
+            CorsLayer::permissive()
+                .allow_headers([
+                    axum::http::header::AUTHORIZATION,
+                    axum::http::header::CONTENT_TYPE,
+                    // Critical for WebSockets
+                    axum::http::header::UPGRADE,
+                    axum::http::header::CONNECTION,
+                    axum::http::header::SEC_WEBSOCKET_KEY,
+                    axum::http::header::SEC_WEBSOCKET_VERSION,
+                ])
+        )
         .with_state(gateway_state);
 
     // 6. Start Server with Auto-Restart Loop
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.port));
     
     loop {
-        println!("[*] Starting Axum server gateway on all interfaces...");
+        println!("--------------------------------------------------");
+        println!("[*] Initializing Gate: http://0.0.0.0:{}", config.port);
         let listener = match tokio::net::TcpListener::bind(addr).await {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("[!] Failed to bind to port {}: {}. Retrying in 5s...", config.port, e);
+                eprintln!("[!] PORT_ERROR: {}. Check if another process is using port {}.", e, config.port);
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 continue;
             }
         };
 
-        println!("[+] API & WebSocket Gates are now OPEN.");
+        println!("[+] WebSocket Handshake Gate: OPEN");
         if let Err(e) = axum::serve(listener, app.clone()).await {
-            eprintln!("[!] Server crashed or stopped: {}. Auto-restarting in 2s...", e);
+            eprintln!("[!] CORE_CRASH: {}. Attempting automatic recovery...", e);
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         } else {
-            // If it returns Ok, it was a clean shutdown (e.g. CTRL+C or signal)
-            println!("[!] Server shut down cleanly. Terminating.");
+            println!("[!] Clean shutdown detected. Standby.");
             break;
         }
     }
+
 
     Ok(())
 }

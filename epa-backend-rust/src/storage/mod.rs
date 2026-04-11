@@ -7,7 +7,7 @@ use regex::Regex;
 
 pub struct DbState {
     pub db: Database,
-    pub methods: Arc<RwLock<Vec<(PaymentMethod, Regex)>>>,
+    pub methods: Arc<RwLock<Vec<PaymentMethod>>>,
 }
 
 impl DbState {
@@ -30,16 +30,14 @@ impl DbState {
         let mut new_methods = Vec::new();
         
         while let Some(method) = futures_util::stream::StreamExt::next(&mut cursor).await {
-            let method = method?;
-            if let Ok(re) = Regex::new(&method.regex) {
-                new_methods.push((method, re));
-            }
+            new_methods.push(method?);
         }
         
         let mut lock = self.methods.write().await;
         *lock = new_methods;
         Ok(())
     }
+
 
     pub async fn save_device_info(&self, info: DeviceInfo) -> mongodb::error::Result<()> {
         let coll: Collection<DeviceInfo> = self.db.collection("devices");
@@ -66,4 +64,47 @@ impl DbState {
         coll.insert_one(payment).await?;
         Ok(())
     }
+
+    pub async fn verify_and_claim_payment(&self, trx_id: Option<String>, sender_suffix: Option<String>, required_amount: String) -> Result<Option<Payment>, String> {
+        if trx_id.is_none() && sender_suffix.is_none() {
+            return Err("REJECT_AMBIGUOUS: TRX_ID or Sender Suffix required".to_string());
+        }
+
+        let coll: Collection<Payment> = self.db.collection("payments");
+        
+        let mut filter = doc! {
+            "status": "UNUSED",
+            "timestamp": { "$gt": chrono::Utc::now().timestamp() - (2 * 24 * 60 * 60) }
+        };
+
+        if let Some(tid) = trx_id {
+            filter.insert("trx_id", tid);
+        }
+
+        if let Some(suffix) = sender_suffix {
+            filter.insert("sender", doc! { "$regex": format!("{}$", suffix) });
+        }
+
+        // 1. Find the payment first to check amount
+        let payment = match coll.find_one(filter.clone()).await {
+            Ok(Some(p)) => p,
+            _ => return Ok(None),
+        };
+
+        // 2. Amount Logic: actual >= required
+        let actual_f: f64 = payment.amount.parse().unwrap_or(0.0);
+        let required_f: f64 = required_amount.parse().unwrap_or(0.0);
+
+        if actual_f < required_f {
+            return Err(format!("REJECT_UNDERPAID: Received {} but required {}", actual_f, required_f));
+        }
+
+        // 3. Atomic update status to SUCCESS
+        let update = doc! { "$set": { "status": "SUCCESS" } };
+        let result = coll.find_one_and_update(filter, update).await.map_err(|e| e.to_string())?;
+        
+        Ok(result)
+    }
 }
+
+

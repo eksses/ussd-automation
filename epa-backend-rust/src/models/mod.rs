@@ -53,12 +53,21 @@ pub struct SmsLog {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Extractor {
+    pub field_name: String, // e.g. "amount", "trx_id", "sender"
+    pub regex: String,
+    pub group_index: i32,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PaymentMethod {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub name: String,
-    pub regex: String,
-    pub icon: String,
+    pub identifier: String, // "bkash", "nagad"
+    pub extractors: Vec<Extractor>,
+    pub webhook_url: Option<String>,
+    pub active: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -66,18 +75,22 @@ pub struct UssdScript {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub name: String,
-    pub steps: Vec<String>, // Can contain placeholders like {amount}
+    pub ussd_code: String,
+    pub steps: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Payment {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
-    pub txn_id: String,
+    pub internal_id: String,
+    pub trx_id: Option<String>,
     pub amount: String,
     pub sender: String,
-    pub method: String,
-    pub status: String,
-    pub timestamp: i64,
+    pub method: String, // "bkash", "nagad"
+    pub status: String, // "PENDING", "COMPLETED", "FAILED"
+    pub raw_log: String,
     pub device_id: String,
+    pub timestamp: i64,
 }
+

@@ -1,15 +1,19 @@
 import React, { useState, useEffect } from 'react';
-import { Layout, Smartphone, FileCode, Receipt, Shield, Terminal, Zap, Menu, X, Plus } from 'lucide-react';
+import { Shield, Layout, Settings } from 'lucide-react';
 import useStore from './store/useStore';
+import Sidebar from './components/layout/Sidebar';
+import BottomNav from './components/layout/BottomNav';
 import Dashboard from './components/Dashboard';
-import Methods from './components/Methods';
+import Fleet from './components/Fleet';
+import Payments from './components/Payments';
 import Scripts from './components/Scripts';
+import Registry from './components/Registry';
+import Debug from './components/Debug';
 
 const App = () => {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [isLogin, setIsLogin] = useState(false);
   const [auth, setAuth] = useState({ user: '', pass: '' });
-  const [sidebarOpen, setSidebarOpen] = useState(false);
   
   const { isConnected, setConnected, addLog } = useStore();
 
@@ -23,120 +27,107 @@ const App = () => {
   };
 
   useEffect(() => {
-    // Connect to Rust gateway (configurable via .env)
     const wsUrl = import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000';
     const ws = new WebSocket(`${wsUrl}/ui`);
     ws.onopen = () => setConnected(true);
     ws.onclose = () => setConnected(false);
     ws.onmessage = (e) => {
-      const data = JSON.parse(e.data);
-      addLog(data);
-    };
-    return () => ws.close();
+      try {
+    connect();
   }, []);
 
-
-  if (!isLogin) {
+  if (!user) {
     return (
-      <div className="min-h-screen flex items-center justify-center p-6 bg-card-gradient">
-        <div className="w-full max-w-md glass p-8 rounded-3xl teal-glow animate-in fade-in slide-in-from-bottom-8 duration-700">
-          <div className="flex flex-col items-center mb-8">
-            <div className="w-16 h-16 bg-teal-500/20 rounded-2xl flex items-center justify-center mb-4">
-              <Shield className="text-teal-400 w-8 h-8" />
-            </div>
-            <h1 className="text-2xl font-bold tracking-tight text-white">EPA Gateway</h1>
-            <p className="text-slate-400 text-sm">Secure Management Portal</p>
-          </div>
-          <form onSubmit={handleLogin} className="space-y-4">
-            <input 
-              type="text" placeholder="Username" 
-              className="w-full bg-slate-900/50 border border-white/5 rounded-xl px-4 py-3 focus:outline-none focus:border-teal-500/50 transition-colors"
-              value={auth.user} onChange={e => setAuth({...auth, user: e.target.value})}
-            />
-            <input 
-              type="password" placeholder="Password" 
-              className="w-full bg-slate-900/50 border border-white/5 rounded-xl px-4 py-3 focus:outline-none focus:border-teal-500/50 transition-colors"
-              value={auth.pass} onChange={e => setAuth({...auth, pass: e.target.value})}
-            />
-            <button className="w-full bg-teal-500 hover:bg-teal-400 text-slate-900 font-bold py-3 rounded-xl transition-all active:scale-95">
-              Access Dashboard
-            </button>
-          </form>
+      <div className="min-h-screen bg-[var(--subtle-gray)] flex items-center justify-center p-6">
+        <div className="w-full max-w-md animate-in fade-in zoom-in-95 duration-500">
+           <div className="text-center mb-10">
+              <div className="w-16 h-16 bg-[var(--action-blue)] rounded-3xl mx-auto flex items-center justify-center text-white mb-6 shadow-xl shadow-blue-500/20">
+                <ShieldCheck size={32} />
+              </div>
+              <h1 className="text-3xl font-extrabold tracking-tight text-[var(--core-navy)]">Eksses_Gate</h1>
+              <p className="text-[var(--slate-600)] mt-2 font-medium">Enterprise Payment Command</p>
+           </div>
+
+           <div className="bg-white border border-[var(--border-subtle)] rounded-2xl p-8 shadow-[0_8px_30px_rgb(0,0,0,0.04)]">
+             <div className="space-y-5">
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-black uppercase tracking-widest text-[var(--slate-400)] ml-1">Access_Identifier</label>
+                  <input 
+                    className="w-full bg-[var(--subtle-gray)] border border-[var(--border-subtle)] rounded-xl p-4 text-sm focus:border-[var(--action-blue)] focus:ring-2 focus:ring-blue-500/10 outline-none transition-all"
+                    placeholder="Enter ID..."
+                    value={credentials.username}
+                    onChange={e => setCredentials({...credentials, username: e.target.value})}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-black uppercase tracking-widest text-[var(--slate-400)] ml-1">Security_Key</label>
+                  <input 
+                    type="password"
+                    className="w-full bg-[var(--subtle-gray)] border border-[var(--border-subtle)] rounded-xl p-4 text-sm focus:border-[var(--action-blue)] focus:ring-2 focus:ring-blue-500/10 outline-none transition-all"
+                    placeholder="••••••••"
+                    value={credentials.password}
+                    onChange={e => setCredentials({...credentials, password: e.target.value})}
+                  />
+                </div>
+                <button 
+                  onClick={() => login(credentials.username, credentials.password)}
+                  className="w-full btn-primary flex items-center justify-center gap-2 mt-4"
+                >
+                  <LogIn size={18} strokeWidth={2.5} /> INITIALIZE_SESSION
+                </button>
+             </div>
+           </div>
+           
+           <p className="text-center mt-10 text-[10px] text-[var(--slate-400)] uppercase font-bold tracking-[0.2em]">Secured_By_Eksses_Protocol</p>
         </div>
       </div>
     );
   }
 
-  const tabs = [
-    { id: 'dashboard', label: 'Monitor', icon: Zap },
-    { id: 'methods', label: 'Verification', icon: Shield },
-    { id: 'scripts', label: 'Scripts', icon: FileCode },
-  ];
-
   return (
-    <div className="min-h-screen text-slate-200">
-      {/* Sidebar / Overlay */}
-      <div className={`fixed inset-0 z-40 transition-opacity duration-300 lg:hidden ${sidebarOpen ? 'opacity-100 bg-black/60' : 'opacity-0 pointer-events-none'}`} onClick={() => setSidebarOpen(false)} />
+    <div className="flex min-h-screen bg-[var(--subtle-gray)]">
+      <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
       
-      <div className={`fixed inset-y-0 left-0 z-50 w-64 glass transform transition-transform duration-300 lg:translate-x-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}>
-        <div className="flex flex-col h-full p-6">
-          <div className="flex items-center gap-3 mb-10 px-2 lg:px-0">
-            <div className="w-8 h-8 bg-teal-500 rounded-lg flex items-center justify-center">
-              <span className="text-slate-900 font-bold text-xs">EPA</span>
-            </div>
-            <span className="font-bold text-lg text-white">Dashboard</span>
-          </div>
-          
-          <nav className="flex-1 space-y-2">
-            {tabs.map(tab => (
-              <button
-                key={tab.id}
-                onClick={() => { setActiveTab(tab.id); setSidebarOpen(false); }}
-                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all ${activeTab === tab.id ? 'bg-teal-500/10 text-teal-400 font-semibold border-l-4 border-teal-500' : 'text-slate-400 hover:text-slate-200 hover:bg-white/5'}`}
-              >
-                <tab.icon size={18} />
-                {tab.label}
+      <main className="flex-1 flex flex-col pb-24 lg:pb-0">
+        {/* Universal Header */}
+        <header className="h-16 lg:h-20 bg-white/60 backdrop-blur-md border-b border-[var(--border-subtle)] flex items-center justify-between px-6 lg:px-10 sticky top-0 z-40">
+           <div className="flex items-center gap-4 lg:hidden">
+              <div className="w-8 h-8 bg-[var(--action-blue)] rounded-lg flex items-center justify-center text-white font-bold text-xs shadow-lg shadow-blue-500/20">E</div>
+              <h2 className="text-sm font-bold uppercase tracking-tight text-[var(--core-navy)]">{activeTab}</h2>
+           </div>
+           
+           <div className="hidden lg:flex items-center gap-2">
+              <h2 className="text-xl font-extrabold tracking-tight text-[var(--core-navy)] capitalize">{activeTab.replace('_', ' ')}</h2>
+              <div className="w-1.5 h-1.5 rounded-full bg-gray-300 mx-2" />
+              <span className="text-xs font-bold text-[var(--slate-400)] uppercase tracking-widest">Network_Terminal</span>
+           </div>
+
+           <div className="flex items-center gap-4">
+              <div className="flex items-center gap-2 bg-white border border-[var(--border-subtle)] px-3 py-1.5 rounded-full shadow-sm">
+                <div className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-[var(--success)] animate-pulse' : 'bg-[var(--error)]'}`} />
+                <span className="text-[9px] font-black uppercase tracking-widest text-[var(--slate-600)]">
+                  {isConnected ? 'LIVE_STREAM' : 'DISCONNECTED'}
+                </span>
+                {isConnected ? <Wifi size={10} className="text-[var(--success)]" /> : <WifiOff size={10} className="text-[var(--error)]" />}
+              </div>
+              <button className="w-8 h-8 lg:w-10 lg:h-10 rounded-full bg-white border border-[var(--border-subtle)] flex items-center justify-center text-[var(--slate-600)] hover:bg-gray-50 transition-colors">
+                <Bell size={16} />
               </button>
-            ))}
-          </nav>
-
-          <div className="p-4 rounded-2xl bg-slate-900/30 border border-white/5">
-            <div className="flex items-center gap-3 mb-2">
-              <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-teal-500 animate-pulse' : 'bg-red-500'}`} />
-              <span className="text-xs font-medium">{isConnected ? 'System Online' : 'Connecting...'}</span>
-            </div>
-            <p className="text-[10px] text-slate-500 truncate mb-1" title={import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000'}>
-              Target: {import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000'}
-            </p>
-            <p className="text-[10px] text-slate-500">Rust Core v1.1 • Node PWA v1.1</p>
-          </div>
-        </div>
-      </div>
-
-      {/* Main Content */}
-      <div className="lg:pl-64 min-h-screen flex flex-col">
-        <header className="sticky top-0 z-30 flex items-center justify-between p-4 lg:p-6 glass lg:bg-transparent">
-          <button className="lg:hidden p-2 text-slate-400 hover:text-white" onClick={() => setSidebarOpen(true)}>
-            <Menu size={24} />
-          </button>
-          
-          <h2 className="text-lg font-bold capitalize lg:text-2xl">{activeTab}</h2>
-          
-          <div className="flex items-center gap-3">
-             <div className="hidden sm:block text-right">
-                <p className="text-sm font-medium leading-none">Samir Bhuiyan</p>
-                <p className="text-xs text-slate-500">Super Admin</p>
-             </div>
-             <div className="w-10 h-10 rounded-full bg-slate-700 border border-white/10 flex items-center justify-center uppercase font-bold text-teal-400">sb</div>
-          </div>
+           </div>
         </header>
 
-        <main className="flex-1 p-4 lg:p-8 max-w-7xl w-full mx-auto">
+        {/* Dynamic Viewport */}
+        <section className="p-4 lg:p-10 max-w-7xl mx-auto w-full animate-in fade-in slide-in-from-bottom-4 duration-700">
           {activeTab === 'dashboard' && <Dashboard />}
-          {activeTab === 'methods' && <Methods />}
+          {activeTab === 'fleet' && <Fleet />}
+          {activeTab === 'payments' && <Payments />}
           {activeTab === 'scripts' && <Scripts />}
-        </main>
-      </div>
+          {activeTab === 'registry' && <Registry />}
+          {activeTab === 'debug' && <Debug />}
+        </section>
+
+        <BottomDock activeTab={activeTab} setActiveTab={setActiveTab} />
+      </main>
     </div>
   );
 };

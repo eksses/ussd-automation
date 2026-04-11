@@ -6,9 +6,9 @@ use futures_util::{sink::SinkExt, stream::StreamExt};
 use std::sync::Arc;
 use dashmap::DashMap;
 use tokio::sync::mpsc;
-use crate::models::{DeviceInfo, SmsLog, UssdResponse};
+use crate::models::{DeviceInfo, SmsLog, UssdResponse, Payment};
 use crate::storage::DbState;
-use crate::processor::PaymentProcessor;
+use crate::extractor;
 
 pub type ConnectionMap = Arc<DashMap<String, mpsc::UnboundedSender<Message>>>;
 
@@ -112,6 +112,8 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
         Err(_) => return,
     };
 
+    let mut payment_found: Option<Payment> = None;
+
     match json["type"].as_str() {
         Some("DEVICE_INFO") => {
             if let Ok(info) = serde_json::from_value::<DeviceInfo>(json) {
@@ -125,12 +127,12 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
             if let Ok(mut log) = serde_json::from_value::<SmsLog>(json) {
                 log.device_id = device_id.to_string();
                 
-                // Dynamic Regex Check
+                // Advanced Extraction Engine (SMS)
                 let methods = state.db.methods.read().await;
-                for (method, re) in methods.iter() {
-                    if let Some(payment) = PaymentProcessor::try_parse(&log.body, method, re, device_id) {
+                for method in methods.iter() {
+                    if let Some(payment) = extractor::extract_payment(&log.body, device_id, method) {
+                        payment_found = Some(payment);
                         log.is_payment = true;
-                        let _ = state.db.save_payment(payment).await;
                         break;
                     }
                 }
@@ -142,14 +144,38 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
             if let Ok(resp) = serde_json::from_value::<UssdResponse>(json) {
                 let mut resp = resp;
                 resp.device_id = device_id.to_string();
+
+                // Advanced Extraction Engine (USSD Screen)
+                let methods = state.db.methods.read().await;
+                for method in methods.iter() {
+                    if let Some(payment) = extractor::extract_payment(&resp.response, device_id, method) {
+                        payment_found = Some(payment);
+                        break;
+                    }
+                }
                 let _ = state.db.log_ussd(resp).await;
             }
         }
     }
 
-    // Broadcast event to all connected UI dashboards
+    // Handled Extracted Payments
+    if let Some(payment) = payment_found {
+        println!("[+] PAYMENT_EXTRACTED: {} ({} {})", payment.internal_id, payment.method, payment.amount);
+        let _ = state.db.save_payment(payment.clone()).await;
+        
+        // Broadcast Payment Event to Dashboard
+        if let Ok(payment_json) = serde_json::to_string(&payment) {
+            let msg = Message::Text(format!(r#"{{"type":"PAYMENT_DETECTED","data":{}}}"#, payment_json));
+            for ui in state.ui_connections.iter() {
+                let _ = ui.value().send(msg.clone());
+            }
+        }
+    }
+
+    // Default Broadcast (Logs/Telemetry)
     let broadcast_msg = Message::Text(text.to_string());
     for ui in state.ui_connections.iter() {
         let _ = ui.value().send(broadcast_msg.clone());
     }
 }
+

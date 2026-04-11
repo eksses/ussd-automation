@@ -1,36 +1,69 @@
-@import "tailwindcss";
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap');
 
-@theme {
-  --color-bg-dark: #0f172a;
-  --color-surface: #1e293b;
-  --color-teal-primary: #14b8a6;
-  --color-border-subtle: rgba(255, 255, 255, 0.08);
-
-  --font-inter: "Inter", sans-serif;
-  
-  --background-image-card-gradient: linear-gradient(135deg, rgba(30, 41, 59, 0.8) 0%, rgba(15, 23, 42, 0.9) 100%);
-}
-
-@utility glass {
-  background-color: rgba(30, 41, 59, 0.4);
-  backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.05);
-}
-
-@utility teal-glow {
-  box-shadow: 0 0 15px rgba(20, 184, 166, 0.15);
-}
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
 
 @layer base {
-  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap');
-  
+  :root {
+    --core-navy: #0A2540;
+    --action-blue: #1A73E8;
+    --base-white: #FFFFFF;
+    --subtle-gray: #F5F7FA;
+    --success: #27AE60;
+    --error: #EB5757;
+    --slate-600: #4F566B;
+    --slate-400: #8792A2;
+    --border-subtle: #E3E8EE;
+  }
+
   body {
-    @apply bg-[#0f172a] text-slate-200 antialiased selection:bg-teal-500/30 font-inter min-h-screen m-0;
+    @apply bg-[var(--subtle-gray)] text-[var(--core-navy)] font-sans antialiased overflow-x-hidden;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Safe Area Handling for PWA */
+  .safe-top { padding-top: env(safe-area-inset-top); }
+  .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
+}
+
+@layer components {
+  .btn-primary {
+    @apply bg-[var(--action-blue)] text-white px-6 py-3 rounded-lg font-semibold 
+           transition-all duration-200 active:scale-95 hover:shadow-lg hover:shadow-blue-500/20;
+  }
+
+  .btn-secondary {
+    @apply border border-[var(--border-subtle)] bg-white text-[var(--core-navy)] px-6 py-3 
+           rounded-lg font-semibold transition-all duration-200 active:bg-gray-50;
+  }
+
+  .card-premium {
+    @apply bg-white border border-[var(--border-subtle)] rounded-xl shadow-[0_4px_12px_rgba(0,0,0,0.03)]
+           p-6 transition-all duration-300;
+  }
+
+  .text-finance {
+    @apply font-mono tracking-tighter tabular-nums;
   }
 }
 
-/* Custom scrollbar */
-::-webkit-scrollbar { width: 5px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { @apply bg-slate-700/50 rounded-full; }
+/* Custom Scrollbar for Desktop */
+@media (min-width: 1024px) {
+  ::-webkit-scrollbar {
+    width: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #E3E8EE;
+    border-radius: 10px;
+  }
+}
 
+/* Disable Side Interaction on Mobile */
+* {
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+}
