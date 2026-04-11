@@ -1,0 +1,67 @@
+package com.iot.simmanager.data.remote
+
+import android.util.Log
+import com.google.gson.Gson
+import com.iot.simmanager.data.remote.models.UssdRequest
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import okhttp3.*
+import okio.ByteString
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class WebSocketClient @Inject constructor(
+    private val client: OkHttpClient,
+    private val gson: Gson
+) {
+    private var webSocket: WebSocket? = null
+    
+    private val _requestsFlow = MutableSharedFlow<UssdRequest>()
+    val requestsFlow: SharedFlow<UssdRequest> = _requestsFlow.asSharedFlow()
+    
+    private val _connectionState = MutableSharedFlow<Boolean>()
+    val connectionState = _connectionState.asSharedFlow()
+
+    fun connect(url: String, token: String) {
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+            
+        webSocket = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                Log.d("WebSocket", "Connected")
+                _connectionState.tryEmit(true)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                Log.d("WebSocket", "Message received: $text")
+                try {
+                    val ussdRequest = gson.fromJson(text, UssdRequest::class.java)
+                    _requestsFlow.tryEmit(ussdRequest)
+                } catch (e: Exception) {
+                    Log.e("WebSocket", "Parse error", e)
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                Log.d("WebSocket", "Closed: $reason")
+                _connectionState.tryEmit(false)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                Log.e("WebSocket", "Failed", t)
+                _connectionState.tryEmit(false)
+            }
+        })
+    }
+
+    fun disconnect() {
+        webSocket?.close(1000, "User disconnected")
+        webSocket = null
+        _connectionState.tryEmit(false)
+    }
+}
