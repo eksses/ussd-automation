@@ -13,12 +13,13 @@ import com.iot.simmanager.data.remote.models.UssdRequest
 import com.iot.simmanager.domain.executor.UssdExecutor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
 class TelephonyUssdExecutor @Inject constructor(
-    private val context: Context
+    @ApplicationContext private val context: Context
 ) : UssdExecutor {
 
     @SuppressLint("MissingPermission")
