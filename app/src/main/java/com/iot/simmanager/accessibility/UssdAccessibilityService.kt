@@ -172,9 +172,9 @@ class UssdAccessibilityService : AccessibilityService() {
     // ─── Input helpers ────────────────────────────────────────────────────────
 
     private fun enterText(root: AccessibilityNodeInfo, text: String) {
-        // Strategy 1: Find EditText and set text
-        val editTexts = root.findAccessibilityNodeInfosByClassName("android.widget.EditText")
-        if (!editTexts.isNullOrEmpty()) {
+        // Strategy 1: Find EditText by class name traversal (no built-in API for this)
+        val editTexts = findNodesByClassName(root, "android.widget.EditText")
+        if (editTexts.isNotEmpty()) {
             val args = Bundle()
             args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             editTexts[0].performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
@@ -182,12 +182,23 @@ class UssdAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Strategy 2: Find a clickable button that matches the step label (menu-style)
+        // Strategy 2: Click a button whose text matches the step (menu-style USSD)
         val btn = findNodeByText(root, text)
         if (btn != null && btn.isClickable) {
             btn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             logger.d("A11y", "Clicked menu option: $text")
         }
+    }
+
+    /** Traverses node tree to find all nodes matching a specific class name */
+    private fun findNodesByClassName(node: AccessibilityNodeInfo, className: String): List<AccessibilityNodeInfo> {
+        val result = mutableListOf<AccessibilityNodeInfo>()
+        if (node.className?.toString() == className) result.add(node)
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            result.addAll(findNodesByClassName(child, className))
+        }
+        return result
     }
 
     private fun clickButton(root: AccessibilityNodeInfo, vararg labels: String) {
