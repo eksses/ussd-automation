@@ -37,6 +37,12 @@ var dashboardClients = struct {
 	m map[*websocket.Conn]bool
 }{m: make(map[*websocket.Conn]bool)}
 
+// Per-device SIM info (sent by Android app on connect)
+var deviceSimInfo = struct {
+	sync.RWMutex
+	m map[string]interface{}
+}{m: make(map[string]interface{})}
+
 type TriggerPayload struct {
 	Device   string   `json:"device"`
 	UssdCode string   `json:"ussd_code"`
@@ -125,6 +131,19 @@ func handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 				rawMap["device"] = val
 				log.Printf("[📬 SMS] from %v (Device %s): %v\n", rawMap["sender"], val, rawMap["body"])
 				broadcastToDashboards(rawMap)
+				continue
+			}
+			if rawMap["type"] == "DEVICE_INFO" {
+				deviceSimInfo.Lock()
+				deviceSimInfo.m[val] = rawMap["sims"]
+				deviceSimInfo.Unlock()
+				log.Printf("[SIM INFO] Device %s reported SIMs: %v\n", val, rawMap["sims"])
+				// Broadcast SIM info to dashboard so it can update its dropdown
+				broadcastToDashboards(map[string]interface{}{
+					"type":   "DEVICE_SIMS",
+					"device": val,
+					"sims":   rawMap["sims"],
+				})
 				continue
 			}
 		}
@@ -237,8 +256,16 @@ func handleGetDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	connectedDevices.RUnlock()
 
+	// Also include SIM info per device
+	deviceSimInfo.RLock()
+	devSimsCopy := make(map[string]interface{})
+	for k, v := range deviceSimInfo.m {
+		devSimsCopy[k] = v
+	}
+	deviceSimInfo.RUnlock()
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"devices": devs})
+	json.NewEncoder(w).Encode(map[string]interface{}{"devices": devs, "sims": devSimsCopy})
 }
 
 func handleRestFallback(w http.ResponseWriter, r *http.Request) {

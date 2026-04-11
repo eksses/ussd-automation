@@ -22,7 +22,7 @@ class SettingsManager(private val context: Context) {
 
     val backendUrlFlow: Flow<String> = context.dataStore.data.map { it[BACKEND_URL] ?: "wss://example.com/ws" }
     val authTokenFlow: Flow<String> = context.dataStore.data.map { it[AUTH_TOKEN] ?: "" }
-    val executionMethodFlow: Flow<String> = context.dataStore.data.map { it[EXECUTION_METHOD] ?: "TELEPHONY" }
+    val executionMethodFlow: Flow<String> = context.dataStore.data.map { it[EXECUTION_METHOD] ?: "ACCESSIBILITY" }
     val serviceEnabledFlow: Flow<Boolean> = context.dataStore.data.map { it[SERVICE_ENABLED] ?: true }
     val websocketFallbackFlow: Flow<Boolean> = context.dataStore.data.map { it[WEBSOCKET_FALLBACK] ?: true }
     val enableDebugLogsFlow: Flow<Boolean> = context.dataStore.data.map { it[ENABLE_DEBUG_LOGS] ?: true }
