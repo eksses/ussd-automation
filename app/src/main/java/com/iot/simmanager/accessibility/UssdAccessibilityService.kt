@@ -66,6 +66,29 @@ class UssdAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Phrases that mean the carrier REJECTED our input (wrong selection, bad session, etc).
+     * When detected, we immediately dismiss the dialog and send a 'failed' status instead of
+     * trying to enter more steps — there is no recoverable session at this point.
+     */
+    private val errorDialogPhrases = listOf(
+        "entered menu number is incorrect",
+        "invalid input",
+        "invalid selection",
+        "invalid option",
+        "incorrect option",
+        "wrong input",
+        "invalid entry",
+        "service not available",
+        "session expired",
+        "request failed"
+    )
+
+    private fun isErrorDialog(text: String): Boolean {
+        val lower = text.lowercase()
+        return errorDialogPhrases.any { lower.contains(it) }
+    }
+
     companion object {
         var instance: UssdAccessibilityService? = null
     }
@@ -125,9 +148,6 @@ class UssdAccessibilityService : AccessibilityService() {
         }
 
         // ── GRACE PERIOD GATE ──────────────────────────────────────────
-        // lastProcessedText is intentionally NOT set here during the grace period.
-        // If we set it now and the USSD menu appears during grace, the dedup would
-        // block it after the grace period ends (no new events fire for a static dialog).
         val graceRemaining = stateManager.sessionReadyAt - now
         if (graceRemaining > 0) {
             logger.d("A11y", "⏳ Grace (${graceRemaining}ms left) — ignoring: ${allText.take(40)}")
@@ -138,6 +158,25 @@ class UssdAccessibilityService : AccessibilityService() {
         lastProcessedText = allText
         lastProcessedTime = now
         logger.d("A11y", "[$pkg] ${activeRequest.executionId}: ${allText.take(100)}")
+
+        // ── ERROR DIALOG DETECTION ─────────────────────────────────────
+        // Carrier rejected our input (bad session from Tier 1 collision, wrong step, etc).
+        // Dismiss and fail the session immediately — no step should be sent here.
+        if (isErrorDialog(allText)) {
+            logger.d("A11y", "🚫 Error dialog detected: ${allText.take(80)} — dismissing and failing session")
+            clickDismiss(root)
+            scope.launch {
+                val token = settingsManager.authTokenFlow.first()
+                repository.saveAndSendResult(
+                    activeRequest.executionId, "failed",
+                    "Carrier rejected input: $allText", token
+                )
+                stateManager.clearSession()
+                lastProcessedText = ""
+                stepCooldownUntil = 0L
+            }
+            return
+        }
 
         val nextStep = stateManager.peekNextStep()
 
@@ -209,12 +248,20 @@ class UssdAccessibilityService : AccessibilityService() {
      * Called from BackgroundUssdService exactly when the 3.5s grace period expires.
      * Proactively reads the current window so we don't miss a USSD dialog that appeared
      * during the grace period and is now sitting static (no new events will fire for it).
+     *
+     * IMPORTANT: Validates that rootInActiveWindow belongs to a phone/dialer package.
+     * If it's our own app or any other app, we skip — preventing ghost captures.
      */
     fun triggerManualScan() {
         val root = rootInActiveWindow ?: return
         try {
+            val pkg = root.packageName?.toString() ?: ""
+            if (pkg !in ussdPackages) {
+                logger.d("A11y", "Manual scan: foreground is '$pkg' (not a USSD package) — skipping to prevent ghost capture")
+                return
+            }
             val now = SystemClock.elapsedRealtime()
-            processWindow(root, "manual_scan", now)
+            processWindow(root, pkg, now)
         } finally {
             root.recycle()
         }
@@ -224,20 +271,32 @@ class UssdAccessibilityService : AccessibilityService() {
 
     fun forceCaptureFallback(executionId: String, token: String) {
         logger.d("A11y", "⏱ Force-capture for $executionId")
-        try {
-            val root = rootInActiveWindow
-            if (root != null) {
-                val text = extractAllText(root).trim()
+        val root = rootInActiveWindow
+        if (root != null) {
+            val pkg = root.packageName?.toString() ?: ""
+            if (pkg !in ussdPackages) {
+                // Our own app or some unrelated app is in the foreground.
+                // The USSD dialog has already closed — don't capture junk UI as a response.
                 root.recycle()
-                if (text.isNotBlank() && text != lastProcessedText) {
-                    scope.launch {
-                        repository.saveAndSendResult(executionId, "success_forced", text, token)
-                        stateManager.clearSession()
-                        lastProcessedText = ""
-                    }
-                    return
+                logger.d("A11y", "Force-capture: foreground is '$pkg' (not USSD) — sending timeout instead of ghost response")
+                scope.launch {
+                    repository.saveAndSendResult(executionId, "timeout",
+                        "USSD dialog closed before response was captured. Carrier session may have timed out.", token)
+                    stateManager.clearSession()
                 }
+                return
             }
+            val text = extractAllText(root).trim()
+            root.recycle()
+            if (text.isNotBlank() && text != lastProcessedText && !isLoadingScreen(text)) {
+                scope.launch {
+                    repository.saveAndSendResult(executionId, "success_forced", text, token)
+                    stateManager.clearSession()
+                    lastProcessedText = ""
+                }
+                return
+            }
+        }
             scope.launch {
                 repository.saveAndSendResult(
                     executionId, "timeout",

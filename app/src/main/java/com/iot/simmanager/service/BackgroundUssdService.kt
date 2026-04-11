@@ -109,6 +109,14 @@ class BackgroundUssdService : Service() {
             delay(2000) // Wait for socket handshake + connectionState to flip
             pushSimInfoToServer()
 
+            // ── Log forwarding: mirror phone console to backend dashboard ──
+            // AppLogger.onNewLog fires for every new entry. sendRaw avoids circular logging.
+            logger.onNewLog = { entry ->
+                webSocketClient.sendRaw(
+                    gson.toJson(mapOf("type" to "DEVICE_LOG", "device" to "android", "message" to entry))
+                )
+            }
+
             // Send heartbeat immediately so we confirm outbound pipe works
             sendDirect("heartbeat", "Service started. WS connected=${webSocketClient.connectionState.value}. Watch for USSD requests...")
 
@@ -167,7 +175,15 @@ class BackgroundUssdService : Service() {
             return
         }
 
-        send(request.executionId, "info", "TIER 1 failed ($s1: $t1) → TIER 2 visible dialer...", token)
+        send(request.executionId, "info", "TIER 1 failed ($s1: $t1) → cooling down 4s before Tier 2 (prevents session collision with carrier server)...", token)
+
+        // ── CRITICAL: Session collision prevention ───────────────────────────────
+        // Tier 1 (TelephonyManager.sendUssdRequest) may have opened a USSD session
+        // on the carrier's server even if it returned code=-1 ("Menu response" error).
+        // If we immediately dial *247# again via Tier 2, the carrier sees it as INPUT
+        // to the still-open session, triggering "The entered menu number is incorrect."
+        // 4 seconds is enough for bKash, Nagad, and most BD carrier sessions to expire.
+        delay(4_000L)
 
         // ── TIER 2: Visible dialer via transparent trampoline ─────────
         if (ActivityCompat.checkSelfPermission(this@BackgroundUssdService, Manifest.permission.CALL_PHONE)

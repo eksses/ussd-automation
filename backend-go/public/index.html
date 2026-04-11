@@ -216,6 +216,7 @@
     <div class="tabs">
       <div class="tab active" onclick="switchTab('executions', this)">Execution Tracker</div>
       <div class="tab" onclick="switchTab('events', this)">Live Events</div>
+      <div class="tab" onclick="switchTab('phonelogs', this)">📱 Phone Console <span id="phoneLogBadge" style="display:none;background:var(--teal);color:#000;border-radius:8px;padding:0 5px;font-size:10px;margin-left:4px">0</span></div>
       <div class="tab" onclick="switchTab('sms', this)">SMS Interceptor <span id="smsBadge" style="display:none;background:var(--amber);color:#000;border-radius:8px;padding:0 5px;font-size:10px;margin-left:4px">0</span></div>
     </div>
     <div class="tab-panels">
@@ -241,6 +242,15 @@
       <!-- Events log -->
       <div class="tab-panel" id="panel-events">
         <div class="log-feed" id="logFeed"></div>
+      </div>
+
+      <!-- Phone Console -->
+      <div class="tab-panel" id="panel-phonelogs">
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--surface);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:1">
+          <span style="font-size:11px;color:var(--text-dim)" id="phoneLogCount">0 entries</span>
+          <button onclick="copyPhoneLogs()" style="background:var(--surface2);border:1px solid var(--border2);color:var(--text);padding:4px 10px;border-radius:5px;cursor:pointer;font-size:11px">📋 Copy All</button>
+        </div>
+        <div class="log-feed" id="phoneLogFeed" style="padding:8px 12px"></div>
       </div>
 
       <!-- SMS -->
@@ -281,6 +291,7 @@
       case 'DEVICE_SIMS':    handleDeviceSims(d, ts);   break;
       case 'USSD_RESULT':    handleResult(d, ts);        break;
       case 'DEVICE_SMS':     handleSms(d, ts);           break;
+      case 'PHONE_LOG':      handlePhoneLog(d, ts);      break;
       case 'LOG':            logEvent('info', '', d.message, ts); break;
       default:               logEvent('info', '', JSON.stringify(d).slice(0,120), ts);
     }
@@ -468,12 +479,45 @@
   }
 
   // ── Tabs ───────────────────────────────────────────────────────────────────
+  // ── Phone log feed ──────────────────────────────────────────────────────────
+  let phoneLogCount = 0;
+  const phoneLogLines = [];
+  function handlePhoneLog(d, ts) {
+    const msg = d.message || '';
+    phoneLogLines.push(msg);
+    phoneLogCount++;
+    const badge = document.getElementById('phoneLogBadge');
+    badge.style.display = 'inline';
+    badge.textContent = phoneLogCount;
+    document.getElementById('phoneLogCount').textContent = phoneLogCount + ' entries';
+    const feed = document.getElementById('phoneLogFeed');
+    const div = document.createElement('div');
+    div.className = 'log-entry';
+    const color = msg.includes('[ERROR]') ? 'var(--red)'
+      : msg.includes('[DEBUG]') && (msg.includes('✅') || msg.includes('success')) ? 'var(--teal)'
+      : msg.includes('⚠️') ? 'var(--amber)'
+      : msg.includes('💓') ? 'var(--green)'
+      : 'var(--text-dim)';
+    div.innerHTML = `<span class="log-ts">${ts}</span><span style="color:${color};font-family:var(--mono);font-size:11px">${escHtml(msg)}</span>`;
+    feed.prepend(div);
+    while (feed.children.length > 500) feed.removeChild(feed.lastChild);
+  }
+
+  function copyPhoneLogs() {
+    navigator.clipboard.writeText(phoneLogLines.join('\n')).then(() => {
+      const btn = document.querySelector('[onclick="copyPhoneLogs()"]');
+      const prev = btn.textContent; btn.textContent = '✅ Copied!';
+      setTimeout(() => btn.textContent = prev, 1500);
+    });
+  }
+
   function switchTab(id, el) {
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
     el.classList.add('active');
     document.getElementById('panel-' + id).classList.add('active');
     if (id === 'sms') { document.getElementById('smsBadge').style.display='none'; smsCount=0; }
+    if (id === 'phonelogs') { document.getElementById('phoneLogBadge').style.display='none'; phoneLogCount=0; }
   }
 
   // ── Reset timings ──────────────────────────────────────────────────────────

@@ -198,6 +198,18 @@ func handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// ── DEVICE_LOG (phone console forwarded to backend) ───
+		if msgType, ok := rawMap["type"].(string); ok && msgType == "DEVICE_LOG" {
+			logMsg, _ := rawMap["message"].(string)
+			log.Printf("[📱 PHONE LOG] Device=%s: %s\n", val, logMsg)
+			broadcastToDashboards(map[string]interface{}{
+				"type":    "PHONE_LOG",
+				"device":  val,
+				"message": logMsg,
+			})
+			continue
+		}
+
 		// ── Fallback: unknown JSON ────────────────────────────
 		log.Printf("[?] Device=%s unknown msg: %s\n", val, string(msg))
 		broadcastToDashboards(map[string]interface{}{

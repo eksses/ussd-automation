@@ -96,4 +96,13 @@ class WebSocketClient @Inject constructor(
             false
         }
     }
+
+    /**
+     * Silent send — does NOT call logger.d/e so it cannot create log entries.
+     * Used exclusively for forwarding AppLogger entries to the backend to
+     * prevent circular: log → sendRaw → log → sendRaw → ...
+     */
+    fun sendRaw(json: String) {
+        if (_connectionState.value) webSocket?.send(json)
+    }
 }
