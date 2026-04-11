@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Shield, Layout, Settings } from 'lucide-react';
+import { ShieldCheck, Layout, Bell, Wifi, WifiOff, LogIn } from 'lucide-react';
 import useStore from './store/useStore';
 import Sidebar from './components/layout/Sidebar';
-import BottomNav from './components/layout/BottomNav';
+import BottomDock from './components/layout/BottomDock';
 import Dashboard from './components/Dashboard';
 import Fleet from './components/Fleet';
 import Payments from './components/Payments';
