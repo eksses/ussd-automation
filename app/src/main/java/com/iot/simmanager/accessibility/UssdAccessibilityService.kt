@@ -16,6 +16,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -199,7 +200,7 @@ class UssdAccessibilityService : AccessibilityService() {
 
             // Use step_cooldown_ms from payload or App Settings
             // Blocks events while the dialog animates to next state
-            val cooldown = activeRequest.stepCooldownMs ?: settingsManager.stepCooldownMsFlow.first()
+            val cooldown = activeRequest.stepCooldownMs ?: runBlocking { settingsManager.stepCooldownMsFlow.first() }
             stepCooldownUntil = SystemClock.elapsedRealtime() + cooldown
 
             val entered = enterText(root, nextStep)
@@ -207,7 +208,7 @@ class UssdAccessibilityService : AccessibilityService() {
             if (entered) {
                 // Use step_input_delay_ms from payload or App Settings
                 // Waits for UI to register input before clicking Send
-                val inputDelay = activeRequest.stepInputDelayMs ?: settingsManager.stepInputDelayMsFlow.first()
+                val inputDelay = activeRequest.stepInputDelayMs ?: runBlocking { settingsManager.stepInputDelayMsFlow.first() }
                 scope.launch {
                     delay(inputDelay)
                     // Re-read root since time has passed

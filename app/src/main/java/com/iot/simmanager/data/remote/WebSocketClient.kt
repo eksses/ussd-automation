@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.*
 import okhttp3.*
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -104,7 +105,7 @@ class WebSocketClient @Inject constructor(
             else -> 30000L
         }
 
-        logger.w("WS", "🔄 Reconnecting in ${backoff/1000}s... (Attempt $reconnectAttempt)")
+        logger.d("WS", "🔄 Reconnecting in ${backoff/1000}s... (Attempt $reconnectAttempt)")
         
         scope.launch {
             kotlinx.coroutines.delay(backoff)
