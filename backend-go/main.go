@@ -44,19 +44,27 @@ var deviceSimInfo = struct {
 }{m: make(map[string]interface{})}
 
 type TriggerPayload struct {
-	Device   string   `json:"device"`
-	UssdCode string   `json:"ussd_code"`
-	Steps    []string `json:"steps"`
-	Timeout  int      `json:"timeout"`
-	SimSlot  *int     `json:"sim_slot"`
+	Device          string   `json:"device"`
+	UssdCode        string   `json:"ussd_code"`
+	Steps           []string `json:"steps"`
+	Timeout         int      `json:"timeout"`
+	SimSlot         *int     `json:"sim_slot"`
+	GracePeriodMs   *int64   `json:"grace_period_ms"`
+	StepCooldownMs  *int64   `json:"step_cooldown_ms"`
+	StepInputDelayMs *int64  `json:"step_input_delay_ms"`
+	Tier2TimeoutMs  *int64   `json:"tier2_timeout_ms"`
 }
 
 type DevicePayload struct {
-	ExecutionID string   `json:"execution_id"`
-	UssdCode    string   `json:"ussd_code"`
-	Steps       []string `json:"steps"`
-	Timeout     int      `json:"timeout"`
-	SimSlot     *int     `json:"sim_slot"`
+	ExecutionID      string   `json:"execution_id"`
+	UssdCode         string   `json:"ussd_code"`
+	Steps            []string `json:"steps"`
+	Timeout          int      `json:"timeout"`
+	SimSlot          *int     `json:"sim_slot"`
+	GracePeriodMs    *int64   `json:"grace_period_ms,omitempty"`
+	StepCooldownMs   *int64   `json:"step_cooldown_ms,omitempty"`
+	StepInputDelayMs *int64   `json:"step_input_delay_ms,omitempty"`
+	Tier2TimeoutMs   *int64   `json:"tier2_timeout_ms,omitempty"`
 }
 
 func main() {
@@ -172,6 +180,10 @@ func handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[⏱ TIMEOUT] Device=%s ID=%s: %s\n", val, execID, response)
 			case "failed", "error":
 				log.Printf("[❌ FAIL] Device=%s ID=%s: %s\n", val, execID, response)
+			case "heartbeat":
+				log.Printf("[💓 HEARTBEAT] Device=%s: %s\n", val, response)
+				// Don't broadcast heartbeats to dashboard — they are noise
+				continue
 			default:
 				log.Printf("[?] Device=%s ID=%s status=%s: %s\n", val, execID, status, response)
 			}
@@ -259,11 +271,15 @@ func handleTrigger(w http.ResponseWriter, r *http.Request) {
 	}
 
 	outPayload := DevicePayload{
-		ExecutionID: execID,
-		UssdCode:    p.UssdCode,
-		Steps:       p.Steps,
-		Timeout:     p.Timeout,
-		SimSlot:     p.SimSlot,
+		ExecutionID:      execID,
+		UssdCode:         p.UssdCode,
+		Steps:            p.Steps,
+		Timeout:          p.Timeout,
+		SimSlot:          p.SimSlot,
+		GracePeriodMs:    p.GracePeriodMs,
+		StepCooldownMs:   p.StepCooldownMs,
+		StepInputDelayMs: p.StepInputDelayMs,
+		Tier2TimeoutMs:   p.Tier2TimeoutMs,
 	}
 
 	b, _ := json.Marshal(outPayload)

@@ -50,12 +50,29 @@ class UssdAccessibilityService : AccessibilityService() {
         "com.coloros.phone"
     )
 
+    /**
+     * Loading phrases loaded from SettingsManager at runtime.
+     * Edit them in the app's Timing tab without recompiling.
+     */
+    private var loadingScreenPhrases: List<String> = listOf(
+        "Running USSD code", "Please wait", "Connecting", "Dialing", "Processing"
+    )
+
+    private fun reloadLoadingPhrases() {
+        scope.launch {
+            settingsManager.loadingPhrasesFlow.collect { raw ->
+                loadingScreenPhrases = raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            }
+        }
+    }
+
     companion object {
         var instance: UssdAccessibilityService? = null
     }
 
     override fun onServiceConnected() {
         instance = this
+        reloadLoadingPhrases()
         logger.d("A11y", "✅ Accessibility Service connected")
     }
 
@@ -88,19 +105,36 @@ class UssdAccessibilityService : AccessibilityService() {
         val allText = extractAllText(root).trim()
         if (allText.isBlank()) return
 
+        // ── LOADING SCREEN FILTER ──────────────────────────────────────
+        // Carriers like bKash show "Running USSD code… / Loading" while connecting.
+        // Capturing this as a response would clear the session before the real menu appears.
+        if (isLoadingScreen(allText)) {
+            logger.d("A11y", "Skipping loading screen: ${allText.take(40)}")
+            return
+        }
+
         // ── TEXT DEDUP ─────────────────────────────────────────────────
-        // Reject if we already processed this exact text in the last 3 seconds
         if (allText == lastProcessedText && now - lastProcessedTime < 3000) return
 
         val activeRequest = stateManager.currentRequest.value ?: return
 
         // ── IN-FLIGHT GUARD ────────────────────────────────────────────
-        // If a step is currently being sent, do nothing until confirmStepDelivered() is called
         if (stateManager.stepInFlight) {
-            logger.d("A11y", "Step in-flight — skipping event")
+            logger.d("A11y", "Step in-flight — skipping")
             return
         }
 
+        // ── GRACE PERIOD GATE ──────────────────────────────────────────
+        // lastProcessedText is intentionally NOT set here during the grace period.
+        // If we set it now and the USSD menu appears during grace, the dedup would
+        // block it after the grace period ends (no new events fire for a static dialog).
+        val graceRemaining = stateManager.sessionReadyAt - now
+        if (graceRemaining > 0) {
+            logger.d("A11y", "⏳ Grace (${graceRemaining}ms left) — ignoring: ${allText.take(40)}")
+            return // Do NOT set lastProcessedText here
+        }
+
+        // Grace period has passed — safe to record and process
         lastProcessedText = allText
         lastProcessedTime = now
         logger.d("A11y", "[$pkg] ${activeRequest.executionId}: ${allText.take(100)}")
@@ -114,15 +148,19 @@ class UssdAccessibilityService : AccessibilityService() {
             // Lock — prevents any re-entry until we confirm delivery
             stateManager.markStepInFlight()
 
-            // Set 2-second cooldown so content-changed events from the UI update don't re-trigger
-            stepCooldownUntil = SystemClock.elapsedRealtime() + 2000L
+            // Use step_cooldown_ms from payload (default 2000ms)
+            // Blocks events while the dialog animates to next state
+            val cooldown = activeRequest.stepCooldownMs ?: 2000L
+            stepCooldownUntil = SystemClock.elapsedRealtime() + cooldown
 
             val entered = enterText(root, nextStep)
 
             if (entered) {
-                // Small delay so the UI registers the input before we click Send
+                // Use step_input_delay_ms from payload (default 300ms)
+                // Waits for UI to register input before clicking Send
+                val inputDelay = activeRequest.stepInputDelayMs ?: 300L
                 scope.launch {
-                    delay(300)
+                    delay(inputDelay)
                     // Re-read root since time has passed
                     val freshRoot = rootInActiveWindow
                     if (freshRoot != null) {
@@ -162,6 +200,23 @@ class UssdAccessibilityService : AccessibilityService() {
                 stepCooldownUntil = 0L
                 logger.d("A11y", "Result sent ✓ for ${activeRequest.executionId}")
             }
+        }
+    }
+
+    // ─── Manual scan (called by BackgroundUssdService after grace period) ─────────
+
+    /**
+     * Called from BackgroundUssdService exactly when the 3.5s grace period expires.
+     * Proactively reads the current window so we don't miss a USSD dialog that appeared
+     * during the grace period and is now sitting static (no new events will fire for it).
+     */
+    fun triggerManualScan() {
+        val root = rootInActiveWindow ?: return
+        try {
+            val now = SystemClock.elapsedRealtime()
+            processWindow(root, "manual_scan", now)
+        } finally {
+            root.recycle()
         }
     }
 
@@ -252,6 +307,17 @@ class UssdAccessibilityService : AccessibilityService() {
                 }
             }
         }
+    }
+
+    // ─── Loading screen detection ─────────────────────────────────────────────
+
+    private fun isLoadingScreen(text: String): Boolean {
+        // A loading screen has these transient phrases AND is short (no real menu content)
+        val lower = text.lowercase()
+        val hasLoadingPhrase = loadingScreenPhrases.any { lower.contains(it.lowercase()) }
+        // Real USSD menus are usually longer than 30 chars and have numbered options
+        val looksLikeMenu = text.length > 30 || text.contains(Regex("\\d+[.)]"))
+        return hasLoadingPhrase && !looksLikeMenu
     }
 
     // ─── Node traversal ───────────────────────────────────────────────────────

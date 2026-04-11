@@ -64,6 +64,9 @@ class BackgroundUssdService : Service() {
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var screenWakeLock: PowerManager.WakeLock? = null
 
+    /** Tracks the main collection loop job — prevents duplicate loops on repeated onStartCommand calls */
+    private var serviceJob: Job? = null
+
     override fun onCreate() {
         super.onCreate()
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -85,7 +88,16 @@ class BackgroundUssdService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        scope.launch {
+        // CRITICAL: Guard against duplicate calls.
+        // Android calls onStartCommand every time startForegroundService() is called.
+        // Without this guard, each call launches another requestsFlow.collect{} loop,
+        // causing every incoming USSD request to be processed N times simultaneously.
+        if (serviceJob?.isActive == true) {
+            logger.d("Service", "onStartCommand called but service already running — ignoring duplicate")
+            return START_STICKY
+        }
+
+        serviceJob = scope.launch {
             val enabled = settingsManager.serviceEnabledFlow.first()
             if (!enabled) { stopSelf(); return@launch }
 
@@ -145,8 +157,8 @@ class BackgroundUssdService : Service() {
             }
         }
 
-        val (s1, t1) = withTimeoutOrNull(15_000L) { tier1.await() }
-            ?: Pair("timeout", "No callback in 15s")
+        val (s1, t1) = withTimeoutOrNull(request.timeout ?: settingsManager.tier1TimeoutMsFlow.first()) { tier1.await() }
+            ?: Pair("timeout", "No callback in time")
 
         logger.d("Service", "TIER 1 result: $s1 | $t1")
 
@@ -178,16 +190,31 @@ class BackgroundUssdService : Service() {
 
         try {
             withContext(Dispatchers.Main) { startActivity(trampoline) }
-            send(request.executionId, "info", "TIER 2: Dialer launched. Waiting 30s for Accessibility capture...", token)
+            val gracePeriod = request.gracePeriodMs ?: 3500L
+            val cooldown    = request.stepCooldownMs ?: 2000L
+            val tier2       = request.tier2TimeoutMs ?: 30_000L
+            send(request.executionId, "info",
+                "TIER 2: Dialer launched — Grace=${gracePeriod}ms | StepCooldown=${cooldown}ms | Tier2Timeout=${tier2}ms", token)
+
+            // ── PROACTIVE SCAN: fires exactly when grace period expires ──────────
+            // Catches the case where the USSD dialog arrived during grace and is
+            // now static — no new accessibility events will fire for it otherwise.
+            delay(gracePeriod + 200L)
+            withContext(Dispatchers.Main) {
+                UssdAccessibilityService.instance?.triggerManualScan()
+            }
+
+            // Wait for the remainder of the Tier 2 timeout
+            val remaining = tier2 - gracePeriod - 200L
+            if (remaining > 0) delay(remaining)
         } catch (e: Exception) {
             send(request.executionId, "error", "TIER 2 launch failed: ${e.message}", token)
             return
         }
 
         // ── TIER 3: Timeout watchdog + force screen scan ───────────────
-        delay(30_000L)
         if (accessibilityStateManager.currentRequest.value?.executionId == request.executionId) {
-            send(request.executionId, "info", "TIER 3: 30s timeout — running force screen scan...", token)
+            send(request.executionId, "info", "TIER 3: Timeout — running force screen scan...", token)
             val a11y = UssdAccessibilityService.instance
             withContext(Dispatchers.Main) {
                 if (a11y != null) {
@@ -201,6 +228,7 @@ class BackgroundUssdService : Service() {
                 }
             }
         }
+
     }
 
     // ─── Sending helpers ─────────────────────────────────────────────────
