@@ -4,8 +4,10 @@ import android.util.Log
 import com.google.gson.Gson
 import com.iot.simmanager.data.remote.models.UssdRequest
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.*
 import okio.ByteString
 import java.util.concurrent.TimeUnit
@@ -63,6 +65,6 @@ class WebSocketClient @Inject constructor(
     fun disconnect() {
         webSocket?.close(1000, "User disconnected")
         webSocket = null
-        _connectionState.tryEmit(false)
+        _connectionState.value = false
     }
 }
