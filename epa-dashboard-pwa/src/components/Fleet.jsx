@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { Smartphone, Signal, Battery, RefreshCw, ChevronRight, Activity } from 'lucide-react';
+import { Smartphone, Signal, RefreshCw, ChevronRight, Activity } from 'lucide-react';
 import useStore from '../store/useStore';
 
 const Fleet = () => {
@@ -21,75 +21,93 @@ const Fleet = () => {
   }, []);
 
   return (
-    <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-700">
-      <div className="flex items-center justify-between px-2">
-        <div className="space-y-1">
-          <h3 className="text-2xl font-bold tracking-tight text-[var(--core-navy)]">Fleet_Registry</h3>
-          <p className="text-[10px] font-black text-[var(--slate-400)] uppercase tracking-widest">{devices.length} Nodes Active</p>
+    <div className="animate-in fade-in slide-in-from-bottom-2 duration-700 pb-10 space-y-4">
+      
+      {/* High-Density Segment Header */}
+      <div className="native-surface border-none !p-0">
+        <div className="flex items-center justify-between">
+           <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-2xl bg-blue-50 flex items-center justify-center text-[var(--action-blue)] border border-blue-100 shadow-sm">
+                <Smartphone size={16} strokeWidth={3} />
+              </div>
+              <div>
+                <h4 className="label-micro !text-[var(--core-navy)]">Node Registry</h4>
+                <p className="text-[8px] font-black text-[var(--slate-400)] uppercase tracking-widest">{devices.length} Units Active</p>
+              </div>
+           </div>
+           <button onClick={fetchDevices} className="btn-secondary !py-1.5 !px-3 font-black">
+             SYNC
+           </button>
         </div>
-        <button 
-          onClick={fetchDevices}
-          className="w-10 h-10 border border-[var(--border-subtle)] bg-white rounded-xl flex items-center justify-center text-[var(--slate-600)] hover:text-[var(--action-blue)] active:scale-95 transition-all shadow-sm"
-        >
-          <RefreshCw size={18} />
-        </button>
       </div>
 
-      <div className="space-y-4">
+      {/* Framed Integrated Node Surface */}
+      <div className="native-surface !p-0">
         {devices.length === 0 ? (
-          <div className="py-20 text-center card-premium border-dashed border-2">
-            <Smartphone size={40} className="mx-auto text-gray-200 mb-4" />
-            <p className="text-sm font-medium text-[var(--slate-400)] italic">Awaiting node heartbeats...</p>
+          <div className="py-20 flex flex-col items-center justify-center bg-white opacity-20">
+             <Smartphone size={24} strokeWidth={1} />
+             <p className="label-micro mt-2">Scanning Relay...</p>
           </div>
         ) : (
-          devices.map((devId) => (
-            <div key={devId} className="card-premium flex items-center justify-between group hover:border-[var(--action-blue)] active:bg-gray-50 transition-all cursor-pointer">
-              <div className="flex items-center gap-5">
-                <div className="w-12 h-12 rounded-2xl bg-[var(--subtle-gray)] flex items-center justify-center text-[var(--core-navy)] group-hover:bg-blue-50 group-hover:text-[var(--action-blue)] transition-colors">
-                  <Smartphone size={24} />
+          <div className="divide-y divide-slate-50">
+            {devices.map((devId) => (
+              <div key={devId} className="list-item-native !py-3.5 !px-5 flex items-center group">
+                <div className="flex items-center gap-3 flex-1">
+                  <div className="relative">
+                    <div className="w-8 h-8 rounded-xl bg-slate-50 flex items-center justify-center text-slate-300">
+                       <Smartphone size={14} />
+                    </div>
+                    <div className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-[var(--success)] rounded-full border-2 border-white shadow-sm" />
+                  </div>
+                  
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 mb-0.5">
+                       <h5 className="text-[10px] font-black text-[var(--core-navy)] truncate uppercase tracking-tight">
+                          {devId}
+                       </h5>
+                       <span className="text-[7px] font-black bg-slate-100/50 text-[var(--slate-400)] px-1 py-0.5 rounded uppercase">v2.1</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                       <div className="flex items-center gap-0.5 text-[var(--action-blue)] opacity-60">
+                          <Signal size={8} />
+                          <span className="text-[8px] font-black">98% Link</span>
+                       </div>
+                       <div className="flex items-center gap-0.5 text-[var(--success)] opacity-60">
+                          <Activity size={8} />
+                          <span className="text-[8px] font-black uppercase">Active</span>
+                       </div>
+                    </div>
+                  </div>
                 </div>
-                <div>
-                   <h4 className="text-sm font-bold tracking-tight text-[var(--core-navy)]">{devId}</h4>
-                   <div className="flex items-center gap-3 mt-1">
-                      <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-50 text-[9px] font-black text-[var(--success)] uppercase tracking-wider">
-                         <div className="w-1 h-1 rounded-full bg-[var(--success)] animate-pulse" />
-                         Active_Link
-                      </div>
-                      <div className="flex items-center gap-2 text-slate-300">
-                         <Signal size={12} />
-                         <Battery size={12} />
-                      </div>
-                   </div>
+
+                <div className="flex items-center gap-3">
+                  <div className="text-right hidden sm:block">
+                    <p className="text-[9px] font-black text-[var(--core-navy)]">0.02s</p>
+                    <span className="text-[7px] font-bold text-slate-200 uppercase">Lat</span>
+                  </div>
+                  <ChevronRight size={12} className="text-slate-100 group-active:text-[var(--action-blue)] transition-colors" />
                 </div>
               </div>
-              
-              <div className="flex items-center gap-6">
-                <div className="hidden sm:block text-right">
-                   <p className="text-[9px] font-black text-[var(--slate-400)] uppercase tracking-widest leading-none mb-1">Last_Pulse</p>
-                   <p className="text-[11px] font-mono font-bold text-[var(--slate-600)]">SEC_0.02</p>
-                </div>
-                <ChevronRight size={20} className="text-[var(--slate-400)] group-hover:text-[var(--action-blue)] transition-colors" />
-              </div>
-            </div>
-          ))
+            ))}
+          </div>
         )}
       </div>
 
-      {/* Auxiliary Node Info - Asymmetrical Desktop Element */}
-      <div className="hidden lg:grid grid-cols-2 gap-8 pt-6">
-         <div className="p-8 rounded-2xl bg-white border border-[var(--border-subtle)] space-y-4">
-            <div className="flex items-center gap-3 text-[var(--action-blue)] font-black uppercase tracking-[0.2em] text-[10px]">
-               <Activity size={16} /> Cluster_Metrics
+      {/* Space-Optimized Engineering Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+         <div className="native-surface bg-white">
+            <div className="label-micro !text-[var(--action-blue)] flex items-center gap-2 mb-2">
+               <Activity size={10} strokeWidth={3} /> Status Report
             </div>
-            <p className="text-sm text-[var(--slate-600)] leading-relaxed">
-               All nodes are currently reporting stable heartbeat patterns. Latency is within acceptable merchant thresholds.
+            <p className="text-[10px] text-[var(--slate-600)] font-bold uppercase leading-relaxed tracking-tight">
+               Nodes reporting stable relay. Latency nominal. Merchant thresholds verified.
             </p>
          </div>
-         <div className="p-8 rounded-2xl bg-[var(--core-navy)] text-white/90 space-y-4">
-            <h5 className="text-[10px] font-black uppercase tracking-[0.2em] text-blue-300/60">Registry_Status</h5>
+         <div className="native-surface bg-[var(--core-navy)] border-none">
+            <h5 className="label-micro !text-blue-300/40 mb-3">Integrity Nexus</h5>
             <div className="flex justify-between items-end">
-               <span className="text-2xl font-bold tracking-tighter">ENCRYPTED</span>
-               <div className="px-2 py-1 rounded bg-white/10 text-[8px] font-black">STABLE_RELAY</div>
+               <span className="text-xl font-black tracking-tighter text-white">ENCRYPTED</span>
+               <div className="px-2 py-0.5 rounded bg-white/5 border border-white/10 label-micro !text-blue-100">STABLE</div>
             </div>
          </div>
       </div>
@@ -98,4 +116,3 @@ const Fleet = () => {
 };
 
 export default Fleet;
-

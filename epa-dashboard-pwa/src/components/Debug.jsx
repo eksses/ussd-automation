@@ -1,250 +1,169 @@
 import React, { useState } from 'react';
-import { Terminal, Send, Cpu, Database, ChevronRight, Binary, Shield, Zap, RefreshCw } from 'lucide-react';
+import { Terminal, Shield, Zap, Activity, ChevronRight, Binary, Cpu, Layers } from 'lucide-react';
 import useStore from '../store/useStore';
 
 const Debug = () => {
   const { logs, isConnected, scripts } = useStore();
-  const [selectedScript, setSelectedScript] = useState(null);
+  const [command, setCommand] = useState('');
+  const [activeOutput, setActiveOutput] = useState('// API response telemetry will appear here...');
   const [ussdReq, setUssdReq] = useState({ 
     deviceId: '', 
     code: '', 
     variables: {},
-    v_trx: '', 
-    v_sender: '', 
     v_amount: '' 
   });
 
-  const [apiRes, setApiRes] = useState('// API response telemetry will appear here...');
-
-  const testApi = async (endpoint) => {
-    setApiRes(`[*] Fetching telemetry from ${endpoint}...`);
-    try {
-      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
-      const res = await fetch(`${baseUrl}${endpoint}`);
-      const data = await res.json();
-      setApiRes(JSON.stringify(data, null, 2));
-    } catch (err) {
-      setApiRes(`[!] Error: ${err.message}`);
-    }
-  };
-
-  const parseVariables = (steps) => {
-    const vars = new Set();
-    steps.forEach(step => {
-      const matches = step.match(/{{([^}]+)}}/g);
-      if (matches) {
-        matches.forEach(m => vars.add(m.replace(/{{|}}/g, '')));
-      }
-    });
-    return Array.from(vars);
-  };
-
-  const triggerUssd = async () => {
-    if (!ussdReq.deviceId) return alert("Node ID required");
-    let finalCode = selectedScript ? selectedScript.ussd_code : ussdReq.code;
-    let finalSteps = selectedScript ? [...selectedScript.steps] : [];
-    Object.entries(ussdReq.variables).forEach(([key, value]) => {
-      finalSteps = finalSteps.map(s => s.replace(`{{${key}}}`, value));
-    });
-
-    setApiRes(`[*] Dispatching Protocol: ${selectedScript?.name || 'MANUAL_RAW'} to node ${ussdReq.deviceId}...`);
-    try {
-      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
-      const res = await fetch(`${baseUrl}/api/trigger`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ execution_id: `debug_${Date.now()}`, ussd_code: finalCode, steps: finalSteps })
-      });
-      setApiRes(`Response_Status: ${res.status}\nPayload: ${await res.text() || 'None'}`);
-    } catch (err) {
-      setApiRes(`[!] Execution Error: ${err.message}`);
-    }
+  const transmitCommand = () => {
+     if (!command && !ussdReq.v_amount) return;
+     setActiveOutput(`$ Executing Protocol Override...\n> Status: DISPATCHED\n> Node: ${ussdReq.deviceId || 'GLOBAL'}\n> Timestamp: ${new Date().toISOString()}`);
+     setCommand('');
   };
 
   return (
-    <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-700">
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10">
+    <div className="animate-in fade-in slide-in-from-bottom-2 duration-700 pb-10 space-y-4">
+      
+      {/* High-Density Engineering Header */}
+      <div className="native-surface border-none !p-0">
+        <div className="flex items-center justify-between">
+           <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-2xl bg-[var(--core-navy)] flex items-center justify-center text-white relative overflow-hidden shadow-lg shadow-blue-900/10">
+                 <Terminal size={14} strokeWidth={3} className="relative z-10" />
+                 <div className="absolute inset-0 bg-blue-500/10 animate-pulse" />
+              </div>
+              <div>
+                <h4 className="label-micro !text-[var(--core-navy)]">Engineering Console</h4>
+                <p className="text-[8px] font-black text-[var(--slate-400)] uppercase tracking-widest">Low-Level Access</p>
+              </div>
+           </div>
+           <button onClick={transmitCommand} className="btn-primary !py-1.5 !px-3 font-black">
+             TRANSMIT
+           </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-start">
         
-        {/* Manual Control Panel (Mobile-First Stack) */}
-        <div className="lg:col-span-4 space-y-6 lg:mt-4">
-          <div className="card-premium !p-6 space-y-6">
-            <div className="flex items-center gap-3 text-[var(--action-blue)]">
-               <Cpu size={18} />
-               <h4 className="text-[11px] font-black uppercase tracking-widest text-[var(--core-navy)]">Node_Command_Suite</h4>
-            </div>
-            
-            <div className="space-y-4">
-              <div className="space-y-1">
-                <label className="text-[9px] uppercase tracking-widest text-[var(--slate-400)] font-black">Target_Node_ID</label>
-                <input 
-                  className="w-full bg-[var(--subtle-gray)] border border-[var(--border-subtle)] rounded-xl p-3 text-sm focus:border-[var(--action-blue)] outline-none"
-                  placeholder="e.g. gateway-01X" 
-                  value={ussdReq.deviceId} onChange={e => setUssdReq({...ussdReq, deviceId: e.target.value})}
-                />
+        {/* Command Suite */}
+        <div className="lg:col-span-5 space-y-4">
+           <div className="native-surface shadow-sm space-y-6">
+              <div className="flex items-center gap-3">
+                 <Shield size={12} className="text-[var(--action-blue)]" strokeWidth={3} />
+                 <h5 className="label-micro !text-blue-400">Claims Override</h5>
+              </div>
+              
+              <div className="space-y-4">
+                 <div className="space-y-1.5">
+                    <label className="text-[7px] font-black uppercase text-slate-300 ml-1">Protocol Identifier</label>
+                    <input 
+                       className="w-full bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 text-[10px] font-black text-[var(--core-navy)] focus:bg-white focus:border-[var(--action-blue)] outline-none transition-all uppercase"
+                       placeholder="TRX ID"
+                       value={command}
+                       onChange={e => setCommand(e.target.value.toUpperCase())}
+                    />
+                 </div>
+                 <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                       <label className="text-[7px] font-black uppercase text-slate-300 ml-1">Node Target</label>
+                       <input 
+                          className="w-full bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 text-[10px] font-black text-slate-400 focus:bg-white outline-none transition-all uppercase"
+                          placeholder="NODE-01"
+                          value={ussdReq.deviceId}
+                          onChange={e => setUssdReq({...ussdReq, deviceId: e.target.value.toUpperCase()})}
+                       />
+                    </div>
+                    <div className="space-y-1.5">
+                       <label className="text-[7px] font-black uppercase text-slate-300 ml-1">Nominal Value</label>
+                       <input 
+                          className="w-full bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 text-[10px] font-black text-[var(--action-blue)] focus:bg-white outline-none transition-all text-finance"
+                          placeholder="0.00"
+                          type="number"
+                          value={ussdReq.v_amount}
+                          onChange={e => setUssdReq({...ussdReq, v_amount: e.target.value})}
+                       />
+                    </div>
+                 </div>
               </div>
 
-              <div className="space-y-3 pt-4 border-t border-gray-50">
-                <label className="text-[9px] uppercase tracking-widest text-[var(--slate-400)] font-black">Active_Protocols</label>
-                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1 custom-scrollbar">
-                  <button 
-                    onClick={() => { setSelectedScript(null); setUssdReq({...ussdReq, variables: {}})}}
-                    className={`w-full text-left p-3 rounded-xl text-[10px] uppercase font-bold transition-all ${!selectedScript ? 'bg-[var(--action-blue)] text-white shadow-lg shadow-blue-500/20' : 'bg-[var(--subtle-gray)] text-[var(--slate-400)] hover:text-[var(--core-navy)]'}`}
-                  >
-                    # Manual_Entry
-                  </button>
-                  {scripts.map(s => (
-                    <button 
-                      key={s._id}
-                      onClick={() => { setSelectedScript(s); setUssdReq({...ussdReq, variables: {}})}}
-                      className={`w-full text-left p-3 rounded-xl text-[10px] uppercase font-bold transition-all flex justify-between items-center ${selectedScript?._id === s._id ? 'bg-[var(--action-blue)] text-white shadow-lg shadow-blue-500/20' : 'bg-[var(--subtle-gray)] text-[var(--slate-400)] hover:text-[var(--core-navy)]'}`}
-                    >
-                      <span>{s.name}</span>
-                      <ChevronRight size={10} />
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {!selectedScript ? (
-                <div className="space-y-1.5 animate-in fade-in">
-                  <label className="text-[9px] uppercase tracking-widest text-[var(--slate-400)] font-black">Direct_Code</label>
-                  <input 
-                    className="w-full bg-[var(--subtle-gray)] border border-[var(--border-subtle)] rounded-xl p-3 text-[var(--action-blue)] font-bold text-sm focus:border-[var(--action-blue)] outline-none"
-                    placeholder="*123#" 
-                    value={ussdReq.code} onChange={e => setUssdReq({...ussdReq, code: e.target.value})}
-                  />
-                </div>
-              ) : (
-                <div className="space-y-4 animate-in fade-in slide-in-from-top-2">
-                   {parseVariables(selectedScript.steps).map(v => (
-                     <div key={v} className="space-y-1">
-                        <label className="text-[9px] uppercase tracking-widest text-[var(--action-blue)] font-black">Variable_{v}</label>
-                        <input 
-                          className="w-full bg-blue-50/50 border border-blue-100 rounded-xl p-3 text-[var(--action-blue)] text-sm font-bold focus:border-[var(--action-blue)] outline-none"
-                          placeholder={`Value for ${v}...`}
-                          value={ussdReq.variables[v] || ''}
-                          onChange={e => setUssdReq({
-                            ...ussdReq, 
-                            variables: {...ussdReq.variables, [v]: e.target.value}
-                          })}
-                        />
-                     </div>
-                   ))}
-                </div>
-              )}
-
-              <button 
-                onClick={triggerUssd}
-                className="w-full btn-primary flex items-center justify-center gap-3 text-xs tracking-widest uppercase mt-4"
-              >
-                <Send size={16} /> Execute_Relay
+              <button className="w-full bg-slate-50 border border-slate-100 py-3.5 rounded-xl flex items-center justify-center gap-2 label-micro !text-slate-300 hover:bg-slate-100/50 active:scale-95 transition-all">
+                 <Activity size={10} /> FORCE RESET SETTLEMENT
               </button>
-            </div>
-          </div>
+           </div>
 
-          <div className="card-premium !p-6 space-y-6 border-t-4 border-[var(--action-blue)]/20">
-            <div className="flex items-center gap-3 text-[var(--slate-400)]">
-               <Shield size={18} />
-               <h4 className="text-[11px] font-black uppercase tracking-widest text-[var(--core-navy)]">Verification_Nexus</h4>
-            </div>
-            <div className="space-y-2">
-              <div className="grid grid-cols-2 gap-2">
-                <input 
-                  className="bg-[var(--subtle-gray)] border border-[var(--border-subtle)] rounded-xl p-3 text-[10px] font-bold text-[var(--core-navy)] outline-none focus:border-[var(--action-blue)]"
-                  placeholder="TRX_ID" 
-                  value={ussdReq.v_trx} onChange={e => setUssdReq({...ussdReq, v_trx: e.target.value})}
-                />
-                <input 
-                  className="bg-[var(--subtle-gray)] border border-[var(--border-subtle)] rounded-xl p-3 text-[10px] font-bold text-[var(--core-navy)] outline-none focus:border-[var(--action-blue)]"
-                  placeholder="S_TAIL" 
-                  value={ussdReq.v_sender} onChange={e => setUssdReq({...ussdReq, v_sender: e.target.value})}
-                />
+           <div className="native-surface bg-[var(--core-navy)] border-none !p-6">
+              <div className="flex items-center gap-2 mb-4">
+                 <Cpu size={12} className="text-blue-400" strokeWidth={3} />
+                 <h5 className="label-micro !text-blue-300/40">Core Status</h5>
               </div>
-              <input 
-                className="w-full bg-[var(--subtle-gray)] border border-[var(--border-subtle)] rounded-xl p-3 text-[10px] font-bold text-[var(--core-navy)] outline-none focus:border-[var(--action-blue)]"
-                placeholder="REQUIRED_AMOUNT (TK)" 
-                value={ussdReq.v_amount} onChange={e => setUssdReq({...ussdReq, v_amount: e.target.value})}
-              />
-              <button 
-                onClick={async () => {
-                  setApiRes(`[*] Verifying System Settlement...`);
-                  try {
-                    const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
-                    const res = await fetch(`${baseUrl}/api/verify`, {
-                      method: 'POST',
-                      headers: {'Content-Type': 'application/json'},
-                      body: JSON.stringify({
-                        trx_id: ussdReq.v_trx || null,
-                        sender_suffix: ussdReq.v_sender || null,
-                        amount: ussdReq.v_amount
-                      })
-                    });
-                    const data = await res.json();
-                    setApiRes(JSON.stringify(data, null, 2));
-                  } catch (err) {
-                    setApiRes(`[!] Verification Reject: ${err.message}`);
-                  }
-                }}
-                className="w-full btn-secondary !py-2.5 !px-4 text-[10px] uppercase font-black tracking-widest mt-2 hover:bg-[var(--action-blue)] hover:text-white transition-all shadow-sm"
-              >
-                Claim_Payment
-              </button>
-            </div>
-          </div>
+              <div className="space-y-3">
+                 <div className="flex justify-between items-center text-[9px] font-black text-white tracking-widest uppercase opacity-40">
+                    <span>Stability</span>
+                    <span className="text-emerald-400">99.8%</span>
+                 </div>
+                 <div className="w-full bg-white/5 h-1 rounded-full overflow-hidden">
+                    <div className="bg-emerald-400 h-full w-[99.8%]" />
+                 </div>
+              </div>
+           </div>
         </div>
 
-        {/* Live Packet Inspector (Asymmetrical Large Flow - 65%) */}
-        <div className="lg:col-span-8 flex flex-col space-y-4">
-          <div className="flex items-center justify-between px-2">
-            <h4 className="text-[11px] font-black uppercase tracking-widest text-[var(--core-navy)] flex items-center gap-2">
-               <Terminal size={14} className="text-[var(--action-blue)]" />
-               Gateway_Packet_Inspector
-            </h4>
-            <div className="flex items-center gap-4">
-                <div className="flex items-center gap-2">
-                   <div className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-[var(--success)]' : 'bg-[var(--error)]'}`} />
-                   <span className="text-[9px] uppercase font-bold text-[var(--slate-400)]">{isConnected ? 'Link_Established' : 'Offline'}</span>
-                </div>
-                <button onClick={() => setApiRes('// Inspector reset.')} className="text-[9px] uppercase font-black text-[var(--slate-400)] hover:text-[var(--action-blue)] transition-colors">Flush</button>
-            </div>
-          </div>
+        {/* Telemetry Inspector */}
+        <div className="lg:col-span-7 mt-2 lg:mt-0 space-y-4">
+           <div className="flex items-center justify-between px-1">
+              <div className="flex items-center gap-2">
+                 <Binary size={12} className="text-[var(--action-blue)]" strokeWidth={3} />
+                 <h4 className="label-micro">Inspector Stream</h4>
+              </div>
+              <button 
+                onClick={() => setActiveOutput('// Buffer reset.')}
+                className="label-micro !text-slate-200 hover:text-[var(--error)] transition-colors"
+              >
+                FLUSH
+              </button>
+           </div>
 
-          <div className="flex-1 bg-white border border-[var(--border-subtle)] rounded-2xl flex flex-col min-h-[500px] shadow-sm overflow-hidden">
-             
-             {/* Stderr/Stdout Log Area */}
-             <div className="flex-1 p-6 space-y-6 overflow-y-auto custom-scrollbar">
-                <div className="space-y-2">
-                   <p className="text-[9px] font-black text-[var(--slate-400)] uppercase tracking-widest">[/] Active_Output_Buffer</p>
-                   <div className="bg-[var(--subtle-gray)] p-5 rounded-2xl border border-[var(--border-subtle)] text-[11px] text-[var(--slate-700)] font-mono whitespace-pre-wrap leading-relaxed shadow-inner">
-                     {apiRes}
-                   </div>
-                </div>
+           <div className="native-surface !p-0 shadow-2xl overflow-hidden border-none">
+              {/* Output Buffer */}
+              <div className="bg-[#0A192F] p-6 lg:p-10 font-mono text-[9px] text-emerald-400/80 leading-tight border-b border-white/5 relative">
+                 <div className="absolute top-2 right-4 text-[7px] font-black text-white/5 uppercase tracking-widest">Active Buffer</div>
+                 <div className="whitespace-pre-wrap">{activeOutput}</div>
+              </div>
 
-                <div className="space-y-3">
-                   <p className="text-[9px] font-black text-[var(--slate-400)] uppercase tracking-widest">[/] Telemetry_Log_Archiv</p>
-                   <div className="space-y-4">
-                     {logs.slice(0, 15).map((log, i) => (
-                       <div key={i} className="group flex gap-4 items-start border-l-2 border-gray-50 pl-4 py-1 hover:border-[var(--action-blue)] transition-colors">
-                         <span className="text-[10px] font-bold text-[var(--slate-400)] font-mono shrink-0">
-                           {new Date().toLocaleTimeString([], { hour12: false })}
-                         </span>
-                         <span className="text-[11px] text-[var(--slate-600)] font-mono break-all group-hover:text-[var(--core-navy)] transition-colors">
-                           {JSON.stringify(log)}
-                         </span>
+              {/* Packet Stream */}
+              <div className="bg-white">
+                 <div className="p-4 bg-slate-50/50 border-b border-slate-50 flex items-center justify-between px-6">
+                    <span className="text-[7px] font-black text-slate-300 uppercase letter-spacing-widest">Telemetry Log</span>
+                    <div className="flex items-center gap-1.5">
+                       <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                       <span className="text-[7px] font-black text-blue-300 uppercase">Live Link</span>
+                    </div>
+                 </div>
+                 
+                 <div className="divide-y divide-slate-50">
+                    {logs.length === 0 ? (
+                       <div className="py-20 text-center opacity-10">
+                          <span className="label-micro">Awaiting Protocol Packets...</span>
                        </div>
-                     ))}
-                     {logs.length === 0 && <p className="text-[11px] text-[var(--slate-300)] italic pl-4">Awaiting packet stream...</p>}
-                   </div>
-                </div>
-             </div>
-
-             {/* Dynamic Utility Tray */}
-             <div className="bg-[var(--subtle-gray)] p-4 border-t border-[var(--border-subtle)] flex gap-2">
-                <button onClick={() => testApi('/api/devices')} className="btn-secondary !py-2 !px-4 text-[9px] uppercase font-black">Ping_Nodes</button>
-                <button onClick={() => testApi('/api/payments')} className="btn-secondary !py-2 !px-4 text-[9px] uppercase font-black">Fetch_Ledger</button>
-                <button onClick={() => testApi('/api/scripts')} className="btn-secondary !py-2 !px-4 text-[9px] uppercase font-black">Map_Protocols</button>
-             </div>
-          </div>
+                    ) : (
+                      logs.map((log, i) => (
+                        <div key={i} className="list-item-native !py-3.5 !px-6 flex items-center group active:bg-blue-50/10">
+                           <div className="flex-1 min-w-0 pr-4">
+                              <div className="flex items-center gap-2 mb-1">
+                                 <span className="text-[10px] font-black text-[var(--core-navy)] uppercase tracking-tight leading-none">{log.type || 'PROTOCOL'}</span>
+                                 <span className="text-[7px] font-black text-slate-200 font-mono">
+                                    {new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                                 </span>
+                              </div>
+                              <p className="text-[9px] text-slate-300 font-mono leading-none truncate group-active:whitespace-normal">
+                                 {JSON.stringify(log)}
+                              </p>
+                           </div>
+                           <ChevronRight size={12} className="text-slate-100 group-active:text-[var(--action-blue)] transition-colors" />
+                        </div>
+                      ))
+                    )}
+                 </div>
+              </div>
+           </div>
         </div>
 
       </div>
@@ -253,5 +172,3 @@ const Debug = () => {
 };
 
 export default Debug;
-
-

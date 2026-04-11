@@ -14,7 +14,7 @@ const Sidebar = ({ activeTab, setActiveTab }) => {
       ]
     },
     {
-      title: 'Processing',
+      title: 'Settlement',
       items: [
         { id: 'payments', label: 'Verified', icon: Receipt },
         { id: 'registry', label: 'Extraction', icon: Shield },
@@ -30,16 +30,16 @@ const Sidebar = ({ activeTab, setActiveTab }) => {
   ];
 
   return (
-    <aside className="w-64 bg-[var(--core-navy)] h-screen sticky top-0 flex flex-col p-6 hidden lg:flex">
-      <div className="flex items-center gap-3 mb-12 px-2">
-        <div className="w-8 h-8 bg-[var(--action-blue)] rounded-lg flex items-center justify-center text-white font-bold">E</div>
-        <span className="text-white font-bold tracking-tight text-lg">Eksses_Gate</span>
+    <aside className="w-64 bg-[var(--core-navy)] h-screen sticky top-0 flex flex-col p-8 hidden lg:flex border-r border-white/5">
+      <div className="flex items-center gap-3 mb-10 px-1">
+        <div className="w-8 h-8 bg-[var(--action-blue)] rounded-lg flex items-center justify-center text-white font-black text-xs shadow-lg shadow-blue-500/20">E</div>
+        <span className="text-white font-black tracking-tighter text-xl">EPA</span>
       </div>
 
-      <nav className="flex-1 space-y-10">
+      <nav className="flex-1 space-y-8">
         {groups.map((group) => (
-          <div key={group.title} className="space-y-4">
-            <h5 className="text-[10px] font-black uppercase tracking-[0.2em] text-slate-500 pl-2">
+          <div key={group.title} className="space-y-3">
+            <h5 className="label-micro !text-blue-300/20 pl-1">
               {group.title}
             </h5>
             <div className="space-y-1">
@@ -50,13 +50,13 @@ const Sidebar = ({ activeTab, setActiveTab }) => {
                   <button
                     key={item.id}
                     onClick={() => setActiveTab(item.id)}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all duration-200 ${
+                    className={`w-full flex items-center gap-3 px-3.5 py-2 rounded-xl text-[10px] font-black transition-all duration-300 uppercase tracking-tight ${
                       isActive 
-                        ? 'bg-[var(--action-blue)] text-white shadow-lg shadow-blue-500/20' 
-                        : 'text-slate-400 hover:text-white hover:bg-white/5'
+                        ? 'bg-[var(--action-blue)] text-white shadow-xl shadow-blue-500/10' 
+                        : 'text-slate-500 hover:text-white hover:bg-white/5'
                     }`}
                   >
-                    <Icon size={18} />
+                    <Icon size={14} strokeWidth={isActive ? 3 : 2} />
                     {item.label}
                   </button>
                 );
@@ -66,12 +66,12 @@ const Sidebar = ({ activeTab, setActiveTab }) => {
         ))}
       </nav>
 
-      <div className="pt-6 border-t border-white/5 space-y-2">
-        <button className="w-full flex items-center gap-3 px-3 py-2 text-xs text-slate-500 hover:text-white transition-colors">
-          <Settings size={14} /> System Config
+      <div className="pt-6 border-t border-white/5 space-y-1">
+        <button className="w-full h-10 px-4 rounded-xl flex items-center gap-3 label-micro !text-slate-500 hover:text-white hover:bg-white/5 transition-all">
+          <Settings size={12} strokeWidth={3} /> SYSTEM
         </button>
-        <button className="w-full flex items-center gap-3 px-3 py-2 text-xs text-slate-500 hover:text-white transition-colors">
-          <HelpCircle size={14} /> API Docs
+        <button className="w-full h-10 px-4 rounded-xl flex items-center gap-3 label-micro !text-slate-500 hover:text-white hover:bg-white/5 transition-all">
+          <HelpCircle size={12} strokeWidth={3} /> SUPPORT
         </button>
       </div>
     </aside>

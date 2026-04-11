@@ -33,52 +33,61 @@ const App = () => {
     ws.onclose = () => setConnected(false);
     ws.onmessage = (e) => {
       try {
-    connect();
+        const data = JSON.parse(e.data);
+        addLog(data);
+      } catch (err) {
+        console.error("Failed to parse message:", err);
+      }
+    };
+    return () => ws.close();
   }, []);
 
-  if (!user) {
+  if (!isLogin) {
     return (
-      <div className="min-h-screen bg-[var(--subtle-gray)] flex items-center justify-center p-6">
-        <div className="w-full max-w-md animate-in fade-in zoom-in-95 duration-500">
-           <div className="text-center mb-10">
-              <div className="w-16 h-16 bg-[var(--action-blue)] rounded-3xl mx-auto flex items-center justify-center text-white mb-6 shadow-xl shadow-blue-500/20">
-                <ShieldCheck size={32} />
+      <div className="min-h-screen bg-[var(--subtle-gray)] flex items-center justify-center p-4">
+        <div className="w-full max-w-sm animate-in fade-in zoom-in-95 duration-500">
+           <div className="text-center mb-8">
+              <div className="w-14 h-14 bg-[var(--action-blue)] rounded-[1.5rem] mx-auto flex items-center justify-center text-white mb-4 shadow-[0_10px_30px_rgba(26,115,232,0.2)]">
+                <ShieldCheck size={28} strokeWidth={3} />
               </div>
-              <h1 className="text-3xl font-extrabold tracking-tight text-[var(--core-navy)]">Eksses_Gate</h1>
-              <p className="text-[var(--slate-600)] mt-2 font-medium">Enterprise Payment Command</p>
+              <h1 className="text-2xl font-black tracking-tighter text-[var(--core-navy)] uppercase">Eksses Gate</h1>
+              <p className="label-micro !text-[var(--slate-400)] !tracking-[0.2em] mt-2">Protocol Command</p>
            </div>
 
-           <div className="bg-white border border-[var(--border-subtle)] rounded-2xl p-8 shadow-[0_8px_30px_rgb(0,0,0,0.04)]">
-             <div className="space-y-5">
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-black uppercase tracking-widest text-[var(--slate-400)] ml-1">Access_Identifier</label>
+           <div className="native-surface p-6 lg:p-10 shadow-[0_20px_60px_rgba(0,0,0,0.05)]">
+             <form onSubmit={handleLogin} className="space-y-4">
+                <div className="space-y-1">
+                  <label className="label-micro !text-slate-300 ml-1">Access Identifier</label>
                   <input 
-                    className="w-full bg-[var(--subtle-gray)] border border-[var(--border-subtle)] rounded-xl p-4 text-sm focus:border-[var(--action-blue)] focus:ring-2 focus:ring-blue-500/10 outline-none transition-all"
-                    placeholder="Enter ID..."
-                    value={credentials.username}
-                    onChange={e => setCredentials({...credentials, username: e.target.value})}
+                    className="w-full bg-slate-50 border border-slate-100 rounded-xl p-3 text-[11px] font-black focus:border-[var(--action-blue)] focus:bg-white outline-none transition-all uppercase"
+                    placeholder="ENTER ID"
+                    value={auth.user}
+                    onChange={e => setAuth({...auth, user: e.target.value})}
                   />
                 </div>
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-black uppercase tracking-widest text-[var(--slate-400)] ml-1">Security_Key</label>
+                <div className="space-y-1">
+                  <label className="label-micro !text-slate-300 ml-1">Security Key</label>
                   <input 
                     type="password"
-                    className="w-full bg-[var(--subtle-gray)] border border-[var(--border-subtle)] rounded-xl p-4 text-sm focus:border-[var(--action-blue)] focus:ring-2 focus:ring-blue-500/10 outline-none transition-all"
+                    className="w-full bg-slate-50 border border-slate-100 rounded-xl p-3 text-[11px] font-black focus:border-[var(--action-blue)] focus:bg-white outline-none transition-all"
                     placeholder="••••••••"
-                    value={credentials.password}
-                    onChange={e => setCredentials({...credentials, password: e.target.value})}
+                    value={auth.pass}
+                    onChange={e => setAuth({...auth, pass: e.target.value})}
                   />
                 </div>
                 <button 
-                  onClick={() => login(credentials.username, credentials.password)}
-                  className="w-full btn-primary flex items-center justify-center gap-2 mt-4"
+                  type="submit"
+                  className="w-full btn-primary flex items-center justify-center gap-2 mt-4 !py-4"
                 >
-                  <LogIn size={18} strokeWidth={2.5} /> INITIALIZE_SESSION
+                  INITIALIZE SESSION
                 </button>
-             </div>
+             </form>
            </div>
            
-           <p className="text-center mt-10 text-[10px] text-[var(--slate-400)] uppercase font-bold tracking-[0.2em]">Secured_By_Eksses_Protocol</p>
+           <div className="mt-10 flex flex-col items-center gap-2">
+              <div className="w-8 h-px bg-slate-200" />
+              <p className="label-micro !text-slate-300">Eksses v4.0.2 / Production</p>
+           </div>
         </div>
       </div>
     );
@@ -88,36 +97,35 @@ const App = () => {
     <div className="flex min-h-screen bg-[var(--subtle-gray)]">
       <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
       
-      <main className="flex-1 flex flex-col pb-24 lg:pb-0">
-        {/* Universal Header */}
-        <header className="h-16 lg:h-20 bg-white/60 backdrop-blur-md border-b border-[var(--border-subtle)] flex items-center justify-between px-6 lg:px-10 sticky top-0 z-40">
-           <div className="flex items-center gap-4 lg:hidden">
-              <div className="w-8 h-8 bg-[var(--action-blue)] rounded-lg flex items-center justify-center text-white font-bold text-xs shadow-lg shadow-blue-500/20">E</div>
-              <h2 className="text-sm font-bold uppercase tracking-tight text-[var(--core-navy)]">{activeTab}</h2>
+      <main className="flex-1 flex flex-col pb-24 lg:pb-0 overflow-hidden">
+        {/* Universal Header - Native Optimized */}
+        <header className="h-10 lg:h-20 bg-white border-b border-[var(--border-subtle)] flex items-center justify-between px-[var(--mobile-px)] lg:px-10 sticky top-0 z-40 w-full">
+           <div className="flex items-center gap-2 lg:hidden">
+              <div className="w-6 h-6 bg-[var(--action-blue)] rounded-lg flex items-center justify-center text-white font-black text-[9px]">E</div>
+              <h2 className="label-micro !text-[var(--core-navy)]">{activeTab}</h2>
            </div>
            
            <div className="hidden lg:flex items-center gap-2">
-              <h2 className="text-xl font-extrabold tracking-tight text-[var(--core-navy)] capitalize">{activeTab.replace('_', ' ')}</h2>
-              <div className="w-1.5 h-1.5 rounded-full bg-gray-300 mx-2" />
-              <span className="text-xs font-bold text-[var(--slate-400)] uppercase tracking-widest">Network_Terminal</span>
+              <h2 className="text-xl font-black tracking-tighter text-[var(--core-navy)] uppercase">{activeTab}</h2>
+              <div className="w-1 h-1 rounded-full bg-slate-200 mx-2" />
+              <span className="label-micro !tracking-[0.2em] opacity-40">Network Command</span>
            </div>
 
-           <div className="flex items-center gap-4">
-              <div className="flex items-center gap-2 bg-white border border-[var(--border-subtle)] px-3 py-1.5 rounded-full shadow-sm">
-                <div className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-[var(--success)] animate-pulse' : 'bg-[var(--error)]'}`} />
-                <span className="text-[9px] font-black uppercase tracking-widest text-[var(--slate-600)]">
-                  {isConnected ? 'LIVE_STREAM' : 'DISCONNECTED'}
+           <div className="flex items-center gap-3 lg:gap-4">
+              <div className="flex items-center gap-2 bg-slate-50 border border-slate-100 px-2.5 py-1 rounded-full">
+                <div className={`w-1 h-1 rounded-full ${isConnected ? 'bg-[var(--success)] animate-pulse shadow-[0_0_8px_rgba(39,174,96,0.4)]' : 'bg-[var(--error)]'}`} />
+                <span className="label-micro opacity-60">
+                  {isConnected ? 'LIVE' : 'DOWN'}
                 </span>
-                {isConnected ? <Wifi size={10} className="text-[var(--success)]" /> : <WifiOff size={10} className="text-[var(--error)]" />}
               </div>
-              <button className="w-8 h-8 lg:w-10 lg:h-10 rounded-full bg-white border border-[var(--border-subtle)] flex items-center justify-center text-[var(--slate-600)] hover:bg-gray-50 transition-colors">
-                <Bell size={16} />
+              <button className="w-8 h-8 rounded-xl bg-white border border-[var(--border-subtle)] flex items-center justify-center text-[var(--slate-600)]">
+                 <Bell size={12} />
               </button>
            </div>
         </header>
 
-        {/* Dynamic Viewport */}
-        <section className="p-4 lg:p-10 max-w-7xl mx-auto w-full animate-in fade-in slide-in-from-bottom-4 duration-700">
+        {/* Dynamic Viewport - Perfect Framed Scaling */}
+        <section className="px-[var(--mobile-px)] py-[var(--mobile-py)] lg:p-10 max-w-7xl mx-auto w-full animate-in fade-in slide-in-from-bottom-2 duration-700 overflow-hidden space-y-4">
           {activeTab === 'dashboard' && <Dashboard />}
           {activeTab === 'fleet' && <Fleet />}
           {activeTab === 'payments' && <Payments />}

@@ -5,7 +5,8 @@ use axum::{
 };
 use serde_json::{json, Value};
 use crate::gateway::{GatewayState};
-use crate::models::{UssdRequest, PaymentMethod, UssdScript};
+use crate::models::{UssdRequest, PaymentMethod, UssdScript, TriggerRequest};
+use axum::extract::ws::Message;
 use std::sync::Arc;
 use mongodb::bson::doc;
 
@@ -17,12 +18,50 @@ pub async fn list_devices(State(state): State<Arc<GatewayState>>) -> impl IntoRe
     Json(json!({ "devices": devs }))
 }
 
-pub async fn trigger_ussd(
-    State(_state): State<Arc<GatewayState>>,
-    Json(_req): Json<UssdRequest>,
+pub async fn trigger_script(
+    State(state): State<Arc<GatewayState>>,
+    Json(req): Json<TriggerRequest>,
 ) -> impl IntoResponse {
-    // let device_id = _req.execution_id.split('_').last().unwrap_or("unknown"); 
-    StatusCode::OK
+    let mut final_ussd = req.ussd_code.clone().unwrap_or_default();
+    let mut final_steps = req.steps.clone().unwrap_or_default();
+
+    // 1. Load from DB if script_id provided
+    if let Some(sid) = req.script_id {
+        let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
+        if let Ok(Some(s)) = coll.find_one(doc! { "_id": sid }, None).await {
+            final_ussd = s.ussd_code;
+            final_steps = s.steps;
+        }
+    }
+
+    // 2. Perform Variable Injection
+    if let Some(vars) = req.variables {
+        for (k, v) in vars {
+            let placeholder = format!("{{{{{}}}}}", k);
+            final_ussd = final_ussd.replace(&placeholder, &v);
+            for step in final_steps.iter_mut() {
+                *step = step.replace(&placeholder, &v);
+            }
+        }
+    }
+
+    // 3. Dispatch to device
+    if let Some(tx) = state.devices.get(&req.device_id) {
+        let execution_id = format!("exec_{}", chrono::Utc::now().timestamp_millis());
+        let payload = json!({
+            "execution_id": execution_id,
+            "ussd_code": final_ussd,
+            "steps": final_steps,
+            "timeout": 20000
+        });
+
+        if let Ok(msg) = serde_json::to_string(&payload) {
+            let _ = tx.send(Message::Text(msg));
+            return (StatusCode::OK, Json(json!({ "status": "SUCCESS", "execution_id": execution_id })));
+        }
+    }
+
+    (StatusCode::NOT_FOUND, Json(json!({ "status": "ERROR", "message": "DEVICE_OFFLINE" })))
 }
 
 
@@ -67,9 +106,25 @@ pub async fn verify_payment(
 }
 
 
+pub async fn save_script(
+    State(state): State<Arc<GatewayState>>,
+    Json(mut script): Json<UssdScript>,
+) -> impl IntoResponse {
+    let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
+    
+    if let Some(id) = script.id {
+        coll.replace_one(doc! { "_id": id }, script, None).await.unwrap();
+        StatusCode::OK
+    } else {
+        script.id = Some(mongodb::bson::oid::ObjectId::new());
+        coll.insert_one(script, None).await.unwrap();
+        StatusCode::CREATED
+    }
+}
+
 pub async fn list_scripts(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
-    let mut cursor = coll.find(doc! {}).await.unwrap();
+    let mut cursor = coll.find(doc! {}, None).await.unwrap();
     let mut scripts = Vec::new();
     while let Some(s) = futures_util::stream::StreamExt::next(&mut cursor).await {
         scripts.push(s.unwrap());

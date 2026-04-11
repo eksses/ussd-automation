@@ -32,6 +32,15 @@ pub struct UssdRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TriggerRequest {
+    pub device_id: String,
+    pub script_id: Option<ObjectId>,
+    pub ussd_code: Option<String>,
+    pub steps: Option<Vec<String>>,
+    pub variables: Option<std::collections::HashMap<String, String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UssdResponse {
     pub execution_id: String,
     pub status: String,

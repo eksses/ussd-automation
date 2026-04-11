@@ -68,8 +68,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/devices", get(api::list_devices))
         .route("/api/payments", get(api::get_payments))
         .route("/api/methods", post(api::add_method))
-        .route("/api/scripts", get(api::list_scripts))
-        .route("/api/trigger", post(api::trigger_ussd))
+        .route("/api/scripts", get(api::list_scripts).post(api::save_script))
+        .route("/api/trigger", post(api::trigger_script))
         .route("/api/verify", post(api::verify_payment))
         
         // Middlewares
