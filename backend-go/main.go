@@ -172,7 +172,7 @@ func handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 			switch status {
 			case "success", "success_forced":
 				log.Printf("[✅ USSD OK] Device=%s ID=%s\n  Response: %s\n", val, execID, response)
-			case "info":
+			case "info", "live_menu":
 				log.Printf("[ℹ️  INFO] Device=%s ID=%s: %s\n", val, execID, response)
 			case "warning":
 				log.Printf("[⚠️  WARN] Device=%s ID=%s: %s\n", val, execID, response)

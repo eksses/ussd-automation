@@ -37,7 +37,6 @@ class BackgroundUssdService : Service() {
     @Inject lateinit var webSocketClient: WebSocketClient
     @Inject lateinit var settingsManager: SettingsManager
     @Inject lateinit var ussdRepository: UssdRepository
-    @Inject lateinit var telephonyExecutor: TelephonyUssdExecutor
     @Inject lateinit var accessibilityStateManager: com.iot.simmanager.accessibility.AccessibilityStateManager
     @Inject lateinit var logger: AppLogger
     @Inject lateinit var gson: Gson
@@ -151,41 +150,10 @@ class BackgroundUssdService : Service() {
     //  3-TIER FALLBACK CHAIN
     // ═══════════════════════════════════════════════════════════════
     private suspend fun runFallbackChain(request: UssdRequest, token: String) {
-        // ── TIER 1: Silent TelephonyManager ──────────────────────────
-        send(request.executionId, "info", "TIER 1: Trying silent TelephonyManager...", token)
+        // TIER 1 (Silent API) has been removed as per user request.
+        // We now go straight to launching the visible dialer.
 
-        val tier1 = CompletableDeferred<Pair<String, String>>()
-        withContext(Dispatchers.Main) {
-            try {
-                telephonyExecutor.execute(request) { status, text ->
-                    tier1.complete(Pair(status, text))
-                }
-            } catch (e: Exception) {
-                tier1.complete(Pair("error", "Tier 1 threw: ${e.message}"))
-            }
-        }
-
-        val (s1, t1) = withTimeoutOrNull(request.timeout ?: settingsManager.tier1TimeoutMsFlow.first()) { tier1.await() }
-            ?: Pair("timeout", "No callback in time")
-
-        logger.d("Service", "TIER 1 result: $s1 | $t1")
-
-        if (s1 == "success") {
-            send(request.executionId, "success", "[Silent API] $t1", token)
-            return
-        }
-
-        send(request.executionId, "info", "TIER 1 failed ($s1: $t1) → cooling down 4s before Tier 2 (prevents session collision with carrier server)...", token)
-
-        // ── CRITICAL: Session collision prevention ───────────────────────────────
-        // Tier 1 (TelephonyManager.sendUssdRequest) may have opened a USSD session
-        // on the carrier's server even if it returned code=-1 ("Menu response" error).
-        // If we immediately dial *247# again via Tier 2, the carrier sees it as INPUT
-        // to the still-open session, triggering "The entered menu number is incorrect."
-        // 4 seconds is enough for bKash, Nagad, and most BD carrier sessions to expire.
-        delay(4_000L)
-
-        // ── TIER 2: Visible dialer via transparent trampoline ─────────
+        // Launch Tier 2 (visible dialer) via trampoline
         if (ActivityCompat.checkSelfPermission(this@BackgroundUssdService, Manifest.permission.CALL_PHONE)
             != PackageManager.PERMISSION_GRANTED) {
             send(request.executionId, "error", "CALL_PHONE permission denied", token)
@@ -194,8 +162,11 @@ class BackgroundUssdService : Service() {
 
         if (!isAccessibilityEnabled()) {
             send(request.executionId, "warning",
-                "Accessibility NOT enabled. Dialing but response capture needs 'IoT USSD Scraper' enabled in Settings → Accessibility.", token)
+                "Accessibility Service NOT enabled. Multi-step USSD will likely fail. Please enable it in Settings.", token)
         }
+
+        // Send 'info' to backend so user knows dialer is launching
+        send(request.executionId, "info", "Launching visible dialer (Tier 2/3 only mode)...", token)
 
         accessibilityStateManager.startSession(request)
 

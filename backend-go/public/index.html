@@ -89,8 +89,9 @@
   /* Status badges */
   .badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 10px; font-size: 10px; font-weight: 600; white-space: nowrap; font-family: var(--font); }
   .badge-success, .badge-success_forced { background: #00d4aa15; color: var(--teal); border: 1px solid var(--teal)40; }
-  .badge-info     { background: #4d9fff15; color: var(--blue);  border: 1px solid var(--blue)40; }
-  .badge-warning  { background: #f59e0b15; color: var(--amber); border: 1px solid var(--amber)40; }
+  .badge-info      { background: #4d9fff15; color: var(--blue);  border: 1px solid var(--blue)40; }
+  .badge-live_menu { background: #8b5cf615; color: #a78bfa;     border: 1px solid #a78bfa40; }
+  .badge-warning   { background: #f59e0b15; color: var(--amber); border: 1px solid var(--amber)40; }
   .badge-timeout, .badge-failed, .badge-error { background: #f43f5e15; color: var(--red); border: 1px solid var(--red)40; }
   .badge::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 
@@ -322,7 +323,7 @@
   function handleResult(d, ts) {
     const { execution_id, status, response, device } = d;
     const badgeCls = `badge badge-${status}`;
-    const icon = {success:'✅',success_forced:'✅',info:'ℹ️',warning:'⚠️',timeout:'⏱',failed:'❌',error:'❌'}[status]||'?';
+    const icon = {success:'✅',success_forced:'✅',info:'ℹ️',live_menu:'📺',warning:'⚠️',timeout:'⏱',failed:'❌',error:'❌'}[status]||'?';
 
     logEvent(status, device, response.slice(0,160), ts);
 
@@ -331,14 +332,14 @@
       const row = execRows[execution_id];
       const sc = row.querySelector('.status-cell');
       const rc = row.querySelector('.resp-cell');
-      const priority = {info:0,warning:1,timeout:2,failed:3,error:3,success:4,success_forced:4};
+      const priority = {info:0,live_menu:0,warning:1,timeout:2,failed:3,error:3,success:4,success_forced:4};
       const cur = sc.dataset.status || 'info';
       if ((priority[status]||0) >= (priority[cur]||0)) {
         sc.innerHTML = `<span class="${badgeCls}">${status}</span>`;
         sc.dataset.status = status;
       }
       // Append new text (only if substantial — skip pure "info" progress messages if final already shown)
-      if (status !== 'info' || !sc.dataset.status.startsWith('success')) {
+      if (status === 'live_menu' || (status !== 'info' || !sc.dataset.status.startsWith('success'))) {
         rc.textContent += (rc.textContent ? '\n──\n' : '') + response;
       }
     } else {

@@ -24,7 +24,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -338,13 +340,7 @@ fun TimingTab(vm: AppViewModel) {
 
         CardSection("⏱️ Timeouts") {
             TimingField(
-                label = "Tier 1 Timeout (Silent API)", value = tier1, unit = "ms",
-                description = "Max wait for TelephonyManager callback before escalating to the visible dialer (Tier 2).",
-                min = 5000L, max = 30000L, step = 1000L
-            ) { vm.save { setTier1TimeoutMs(it) } }
-            Spacer(Modifier.height(14.dp))
-            TimingField(
-                label = "Tier 2 Timeout (Visible Dialer)", value = tier2, unit = "ms",
+                label = "USSD Response Timeout", value = tier2, unit = "ms",
                 description = "Max wait for the Accessibility Service to capture a response after the dialer opens. Tier 3 force-scan runs after this.",
                 min = 10000L, max = 60000L, step = 5000L
             ) { vm.save { setTier2TimeoutMs(it) } }
@@ -472,13 +468,27 @@ fun ConsoleTab(vm: AppViewModel) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("${logs.size} entries", fontSize = 11.sp, color = TextDim)
-            TextButton(
-                onClick = { vm.clearLogs() },
-                contentPadding = PaddingValues(4.dp)
-            ) {
-                Icon(Icons.Filled.Delete, null, modifier = Modifier.size(14.dp), tint = RedFg)
-                Spacer(Modifier.width(4.dp))
-                Text("Clear", fontSize = 11.sp, color = RedFg)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val clipboard = LocalClipboardManager.current
+                TextButton(
+                    onClick = {
+                        val text = logs.joinToString("\n")
+                        clipboard.setText(AnnotatedString(text))
+                    },
+                    contentPadding = PaddingValues(4.dp)
+                ) {
+                    Icon(Icons.Filled.ContentCopy, null, modifier = Modifier.size(14.dp), tint = Teal)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Copy All", fontSize = 11.sp, color = Teal)
+                }
+                TextButton(
+                    onClick = { vm.clearLogs() },
+                    contentPadding = PaddingValues(4.dp)
+                ) {
+                    Icon(Icons.Filled.Delete, null, modifier = Modifier.size(14.dp), tint = RedFg)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Clear", fontSize = 11.sp, color = RedFg)
+                }
             }
         }
         Divider(color = BorderCol)

@@ -141,6 +141,16 @@ class UssdAccessibilityService : AccessibilityService() {
 
         val activeRequest = stateManager.currentRequest.value ?: return
 
+        // ── LIVE REPORTING ─────────────────────────────────────────────
+        // Send every captured USSD menu/response to the backend immediately.
+        // This ensures the dashboard sees the intermediate steps live.
+        scope.launch {
+            val token = settingsManager.authTokenFlow.first()
+            repository.saveAndSendResult(
+                activeRequest.executionId, "live_menu", allText, token
+            )
+        }
+
         // ── IN-FLIGHT GUARD ────────────────────────────────────────────
         if (stateManager.stepInFlight) {
             logger.d("A11y", "Step in-flight — skipping")
@@ -271,32 +281,34 @@ class UssdAccessibilityService : AccessibilityService() {
 
     fun forceCaptureFallback(executionId: String, token: String) {
         logger.d("A11y", "⏱ Force-capture for $executionId")
-        val root = rootInActiveWindow
-        if (root != null) {
-            val pkg = root.packageName?.toString() ?: ""
-            if (pkg !in ussdPackages) {
-                // Our own app or some unrelated app is in the foreground.
-                // The USSD dialog has already closed — don't capture junk UI as a response.
+        try {
+            val root = rootInActiveWindow
+            if (root != null) {
+                val pkg = root.packageName?.toString() ?: ""
+                if (pkg !in ussdPackages) {
+                    // Our own app or some unrelated app is in the foreground.
+                    // The USSD dialog has already closed — don't capture junk UI as a response.
+                    root.recycle()
+                    logger.d("A11y", "Force-capture: foreground is '$pkg' (not USSD) — sending timeout instead of ghost response")
+                    scope.launch {
+                        repository.saveAndSendResult(executionId, "timeout",
+                            "USSD dialog closed before response was captured. Carrier session may have timed out.", token)
+                        stateManager.clearSession()
+                    }
+                    return
+                }
+                val text = extractAllText(root).trim()
                 root.recycle()
-                logger.d("A11y", "Force-capture: foreground is '$pkg' (not USSD) — sending timeout instead of ghost response")
-                scope.launch {
-                    repository.saveAndSendResult(executionId, "timeout",
-                        "USSD dialog closed before response was captured. Carrier session may have timed out.", token)
-                    stateManager.clearSession()
+                if (text.isNotBlank() && text != lastProcessedText && !isLoadingScreen(text)) {
+                    scope.launch {
+                        repository.saveAndSendResult(executionId, "success_forced", text, token)
+                        stateManager.clearSession()
+                        lastProcessedText = ""
+                    }
+                    return
                 }
-                return
             }
-            val text = extractAllText(root).trim()
-            root.recycle()
-            if (text.isNotBlank() && text != lastProcessedText && !isLoadingScreen(text)) {
-                scope.launch {
-                    repository.saveAndSendResult(executionId, "success_forced", text, token)
-                    stateManager.clearSession()
-                    lastProcessedText = ""
-                }
-                return
-            }
-        }
+
             scope.launch {
                 repository.saveAndSendResult(
                     executionId, "timeout",
