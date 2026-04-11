@@ -6,7 +6,6 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,7 +15,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
+import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,18 +42,18 @@ import javax.inject.Inject
 // ─────────────────────────────────────────────────────────────────────────────
 //  Design tokens
 // ─────────────────────────────────────────────────────────────────────────────
-private val BgDark     = Color(0xFF0A0C10)
-private val Surface    = Color(0xFF111318)
-private val Surface2   = Color(0xFF181C24)
-private val BorderCol  = Color(0xFF1E2330)
-private val Teal       = Color(0xFF00D4AA)
-private val TealDim    = Color(0x2200D4AA)
-private val BlueFg     = Color(0xFF4D9FFF)
-private val AmberFg    = Color(0xFFF59E0B)
-private val RedFg      = Color(0xFFF43F5E)
-private val GreenFg    = Color(0xFF22C55E)
-private val TextDim    = Color(0xFF718096)
-private val TextMuted  = Color(0xFF4A5568)
+private val BgDark    = Color(0xFF0A0C10)
+private val Surface   = Color(0xFF111318)
+private val Surface2  = Color(0xFF181C24)
+private val BorderCol = Color(0xFF1E2330)
+private val Teal      = Color(0xFF00D4AA)
+private val TealDim   = Color(0x2200D4AA)
+private val BlueFg    = Color(0xFF4D9FFF)
+private val AmberFg   = Color(0xFFF59E0B)
+private val RedFg     = Color(0xFFF43F5E)
+private val GreenFg   = Color(0xFF22C55E)
+private val TextDim   = Color(0xFF718096)
+private val TextMuted = Color(0xFF4A5568)
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  ViewModel
@@ -86,9 +87,11 @@ class AppViewModel @Inject constructor(
         appLogger.isLoggingEnabled = on
     }
 }
+// Alias so old references still compile
+typealias SettingsViewModel = AppViewModel
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Entry Screen (multi-tab)
+//  Entry — 4-tab shell
 // ─────────────────────────────────────────────────────────────────────────────
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -98,10 +101,10 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val isConnected by viewModel.connectionState.collectAsState()
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by remember { mutableStateOf(0) }
     var permissionsGranted by remember { mutableStateOf(false) }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
+    val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results -> permissionsGranted = results.values.all { it } }
 
@@ -112,7 +115,7 @@ fun SettingsScreen(
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
-        permissionLauncher.launch(perms.toTypedArray())
+        permLauncher.launch(perms.toTypedArray())
     }
 
     Scaffold(
@@ -120,15 +123,16 @@ fun SettingsScreen(
         topBar = {
             Surface(color = Surface, shadowElevation = 0.dp, tonalElevation = 0.dp) {
                 Column {
+                    // Title row
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("IoT SIM Manager", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Teal)
                             Text("Command & Configuration", fontSize = 11.sp, color = TextDim)
                         }
-                        // Connection indicator
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -138,33 +142,35 @@ fun SettingsScreen(
                                     .background(if (isConnected) GreenFg else RedFg)
                             )
                             Text(
-                                if (isConnected) "Connected" else "Disconnected",
+                                text = if (isConnected) "Connected" else "Disconnected",
                                 fontSize = 12.sp,
                                 color = if (isConnected) GreenFg else RedFg,
                                 fontWeight = FontWeight.Medium
                             )
                         }
                     }
-                    // Tab row
+
+                    // Tabs
+                    val tabs = listOf(
+                        Pair(Icons.Filled.Home, "Dashboard"),
+                        Pair(Icons.Filled.AccessTime, "Timing"),
+                        Pair(Icons.Filled.Cloud, "Connection"),
+                        Pair(Icons.Filled.Code, "Console")
+                    )
                     ScrollableTabRow(
                         selectedTabIndex = selectedTab,
                         containerColor = Surface,
                         contentColor = Teal,
                         edgePadding = 0.dp,
-                        indicator = { tabPositions ->
-                            TabRowDefaults.SecondaryIndicator(
-                                Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
+                        indicator = { positions ->
+                            TabRowDefaults.Indicator(
+                                modifier = Modifier.tabIndicatorOffset(positions[selectedTab]),
                                 color = Teal, height = 2.dp
                             )
                         },
-                        divider = { HorizontalDivider(color = BorderCol) }
+                        divider = { Divider(color = BorderCol) }
                     ) {
-                        listOf(
-                            Pair(Icons.Default.Dashboard, "Dashboard"),
-                            Pair(Icons.Default.Timer, "Timing"),
-                            Pair(Icons.Default.Settings, "Connection"),
-                            Pair(Icons.Default.Terminal, "Console")
-                        ).forEachIndexed { i, (icon, label) ->
+                        tabs.forEachIndexed { i, (icon, label) ->
                             Tab(
                                 selected = selectedTab == i,
                                 onClick = { selectedTab = i },
@@ -186,9 +192,8 @@ fun SettingsScreen(
             }
         },
         bottomBar = {
-            // Persistent start/stop button
             Surface(color = Surface, tonalElevation = 0.dp) {
-                HorizontalDivider(color = BorderCol)
+                Divider(color = BorderCol)
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(12.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -203,18 +208,19 @@ fun SettingsScreen(
                         ),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (permissionsGranted) "Start Engine" else "Grant Permissions", fontWeight = FontWeight.Bold)
+                        Text(
+                            if (permissionsGranted) "Start Engine" else "Grant Permissions",
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                     OutlinedButton(
                         onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
                         border = BorderStroke(1.dp, BorderCol),
                         shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = TextDim)
-                    ) {
-                        Text("A11y", fontSize = 12.sp)
-                    }
+                    ) { Text("A11y", fontSize = 12.sp) }
                 }
             }
         }
@@ -234,48 +240,50 @@ fun SettingsScreen(
 //  Tab 0 — Dashboard
 // ─────────────────────────────────────────────────────────────────────────────
 @Composable
-fun DashboardTab(viewModel: AppViewModel, context: android.content.Context, permsGranted: Boolean) {
-    val isConnected by viewModel.connectionState.collectAsState()
-    val screenOn by viewModel.screenAlwaysOn.collectAsState(initial = true)
-    val debugOn by viewModel.debugLogs.collectAsState(initial = true)
-    val method by viewModel.executionMethod.collectAsState(initial = "ACCESSIBILITY")
+fun DashboardTab(vm: AppViewModel, context: android.content.Context, permsOk: Boolean) {
+    val isConnected by vm.connectionState.collectAsState()
+    val screenOn    by vm.screenAlwaysOn.collectAsState(initial = true)
+    val debugOn     by vm.debugLogs.collectAsState(initial = true)
+    val method      by vm.executionMethod.collectAsState(initial = "ACCESSIBILITY")
 
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-
-        // Status cards grid
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            StatusCard(Modifier.weight(1f), "WebSocket", if (isConnected) "Connected" else "Offline",
-                if (isConnected) GreenFg else RedFg, Icons.Default.Wifi)
-            StatusCard(Modifier.weight(1f), "Permissions", if (permsGranted) "Granted" else "Missing",
-                if (permsGranted) GreenFg else AmberFg, Icons.Default.Security)
+            StatusCard(
+                Modifier.weight(1f), "WebSocket",
+                if (isConnected) "Connected" else "Offline",
+                if (isConnected) GreenFg else RedFg,
+                Icons.Filled.WifiTethering
+            )
+            StatusCard(
+                Modifier.weight(1f), "Permissions",
+                if (permsOk) "All Granted" else "Missing",
+                if (permsOk) GreenFg else AmberFg,
+                Icons.Filled.Lock
+            )
         }
 
-        // SIM Hardware
-        CardSection("📱 SIM Hardware") {
-            SimHardwareContent(context)
-        }
+        CardSection("📱 SIM Hardware") { SimHardwareContent(context) }
 
-        // Quick toggles
         CardSection("⚡ Quick Toggles") {
             QuickToggle("Screen Always On", "Keeps display lit while service runs", screenOn) {
-                viewModel.save { setScreenAlwaysOn(it) }
+                vm.save { setScreenAlwaysOn(it) }
             }
-            HorizontalDivider(color = BorderCol, modifier = Modifier.padding(vertical = 6.dp))
+            Divider(color = BorderCol, modifier = Modifier.padding(vertical = 8.dp))
             QuickToggle("Debug Logging", "Record all internal events to console", debugOn) {
-                viewModel.toggleDebugLogs(it)
+                vm.toggleDebugLogs(it)
             }
-            HorizontalDivider(color = BorderCol, modifier = Modifier.padding(vertical = 6.dp))
+            Divider(color = BorderCol, modifier = Modifier.padding(vertical = 8.dp))
             QuickToggle(
-                "Execution Engine",
-                if (method == "ACCESSIBILITY") "Accessibility (recommended — works on all carriers)" else "Silent Telephony API only",
+                "Accessibility Engine",
+                if (method == "ACCESSIBILITY") "ON — captures USSD via Accessibility Service (recommended)"
+                else "OFF — silent Telephony API only (may fail on multi-step USSD)",
                 method == "ACCESSIBILITY"
-            ) { on -> viewModel.save { setExecutionMethod(if (on) "ACCESSIBILITY" else "TELEPHONY") } }
+            ) { on -> vm.save { setExecutionMethod(if (on) "ACCESSIBILITY" else "TELEPHONY") } }
         }
 
-        // Quick links
         CardSection("🔧 System Settings") {
             BtnRow("Battery Optimization") {
                 context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
@@ -289,75 +297,65 @@ fun DashboardTab(viewModel: AppViewModel, context: android.content.Context, perm
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Tab 1 — Timing Controls
+//  Tab 1 — Timing
 // ─────────────────────────────────────────────────────────────────────────────
 @Composable
-fun TimingTab(viewModel: AppViewModel) {
-    val grace   by viewModel.gracePeriodMs.collectAsState(initial = 3500L)
-    val cool    by viewModel.stepCooldownMs.collectAsState(initial = 2000L)
-    val delay   by viewModel.stepInputDelayMs.collectAsState(initial = 300L)
-    val tier1   by viewModel.tier1TimeoutMs.collectAsState(initial = 15000L)
-    val tier2   by viewModel.tier2TimeoutMs.collectAsState(initial = 30000L)
-    val phrases by viewModel.loadingPhrases.collectAsState(initial = "")
+fun TimingTab(vm: AppViewModel) {
+    val grace   by vm.gracePeriodMs.collectAsState(initial = 3500L)
+    val cool    by vm.stepCooldownMs.collectAsState(initial = 2000L)
+    val delay   by vm.stepInputDelayMs.collectAsState(initial = 300L)
+    val tier1   by vm.tier1TimeoutMs.collectAsState(initial = 15000L)
+    val tier2   by vm.tier2TimeoutMs.collectAsState(initial = 30000L)
+    val phrases by vm.loadingPhrases.collectAsState(initial = "")
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        InfoBanner("Changes apply to the next USSD command. No recompile needed.")
+        InfoBanner("Changes apply to next command — no recompile needed.")
 
         CardSection("🛡️ Ghost Input Prevention") {
             TimingField(
-                label = "Grace Period",
-                value = grace,
-                unit = "ms",
-                description = "How long to ignore all accessibility events after the dialer opens. Prevents entering steps into the in-call screen before your USSD dialog appears.",
-                min = 500, max = 10000, step = 500
-            ) { viewModel.save { setGracePeriodMs(it) } }
-
-            Spacer(Modifier.height(12.dp))
-
+                label = "Grace Period", value = grace, unit = "ms",
+                description = "How long to ignore all accessibility events after the dialer opens. Prevents entering steps into the in-call screen before your USSD dialog appears. Increase if you still see ghost inputs.",
+                min = 500L, max = 10000L, step = 500L
+            ) { vm.save { setGracePeriodMs(it) } }
+            Spacer(Modifier.height(14.dp))
             TimingField(
-                label = "Step Cooldown",
-                value = cool,
-                unit = "ms",
-                description = "Blocks all events after each step is entered. Prevents the same step from being re-sent while the dialog animates to its next state.",
-                min = 500, max = 8000, step = 250
-            ) { viewModel.save { setStepCooldownMs(it) } }
+                label = "Step Cooldown", value = cool, unit = "ms",
+                description = "Blocks all accessibility events after each step is entered. Prevents the same step from being re-sent while the USSD dialog is animating to its next state.",
+                min = 500L, max = 8000L, step = 250L
+            ) { vm.save { setStepCooldownMs(it) } }
         }
 
         CardSection("⌨️ Input Timing") {
             TimingField(
-                label = "Input → Send Delay",
-                value = delay,
-                unit = "ms",
-                description = "Wait time between typing a step value and tapping the Send button. Gives the keyboard/input field time to register the text.",
-                min = 100, max = 2000, step = 100
-            ) { viewModel.save { setStepInputDelayMs(it) } }
+                label = "Input → Send Delay", value = delay, unit = "ms",
+                description = "Wait time between typing the step value and tapping Send. Gives the keyboard time to register text before the button is clicked.",
+                min = 100L, max = 2000L, step = 100L
+            ) { vm.save { setStepInputDelayMs(it) } }
         }
 
         CardSection("⏱️ Timeouts") {
             TimingField(
-                label = "Tier 1 Timeout (Silent API)",
-                value = tier1,
-                unit = "ms",
-                description = "Max time to wait for TelephonyManager.sendUssdRequest() callback before escalating to Tier 2.",
-                min = 5000, max = 30000, step = 1000
-            ) { viewModel.save { setTier1TimeoutMs(it) } }
-
-            Spacer(Modifier.height(12.dp))
-
+                label = "Tier 1 Timeout (Silent API)", value = tier1, unit = "ms",
+                description = "Max wait for TelephonyManager callback before escalating to the visible dialer (Tier 2).",
+                min = 5000L, max = 30000L, step = 1000L
+            ) { vm.save { setTier1TimeoutMs(it) } }
+            Spacer(Modifier.height(14.dp))
             TimingField(
-                label = "Tier 2 Timeout (Visible Dialer)",
-                value = tier2,
-                unit = "ms",
-                description = "Max time to wait for Accessibility Service capture after the dialer opens. Tier 3 force-scan runs after this.",
-                min = 10000, max = 60000, step = 5000
-            ) { viewModel.save { setTier2TimeoutMs(it) } }
+                label = "Tier 2 Timeout (Visible Dialer)", value = tier2, unit = "ms",
+                description = "Max wait for the Accessibility Service to capture a response after the dialer opens. Tier 3 force-scan runs after this.",
+                min = 10000L, max = 60000L, step = 5000L
+            ) { vm.save { setTier2TimeoutMs(it) } }
         }
 
         CardSection("🚫 Loading Screen Filter") {
-            Text("Comma-separated phrases that identify a carrier loading screen (not the real menu). Matching screens are skipped to prevent premature response capture.", fontSize = 11.sp, color = TextDim, lineHeight = 16.sp)
+            Text(
+                "Comma-separated phrases that identify a carrier loading screen (not the real menu). " +
+                "Matching text is skipped so the session stays alive until the real USSD menu arrives.",
+                fontSize = 11.sp, color = TextDim, lineHeight = 16.sp
+            )
             Spacer(Modifier.height(8.dp))
             var phraseText by remember(phrases) { mutableStateOf(phrases) }
             OutlinedTextField(
@@ -368,25 +366,24 @@ fun TimingTab(viewModel: AppViewModel) {
                 colors = appFieldColors(),
                 minLines = 2
             )
-            Spacer(Modifier.height(6.dp))
-            Button(
-                onClick = { viewModel.save { setLoadingPhrases(phraseText) } },
-                colors = ButtonDefaults.buttonColors(containerColor = Teal, contentColor = BgDark),
-                shape = RoundedCornerShape(6.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Save Phrases", fontWeight = FontWeight.Bold) }
-
             Spacer(Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = {
-                    phraseText = "Running USSD code,Please wait,Connecting,Dialing,Processing"
-                    viewModel.save { setLoadingPhrases(phraseText) }
-                },
-                border = BorderStroke(1.dp, BorderCol),
-                shape = RoundedCornerShape(6.dp),
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextDim)
-            ) { Text("↺ Reset to Defaults") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { vm.save { setLoadingPhrases(phraseText) } },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = Teal, contentColor = BgDark),
+                    shape = RoundedCornerShape(6.dp)
+                ) { Text("Save", fontWeight = FontWeight.Bold) }
+                OutlinedButton(
+                    onClick = {
+                        phraseText = "Running USSD code,Please wait,Connecting,Dialing,Processing"
+                        vm.save { setLoadingPhrases(phraseText) }
+                    },
+                    border = BorderStroke(1.dp, BorderCol),
+                    shape = RoundedCornerShape(6.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TextDim)
+                ) { Text("↺ Reset") }
+            }
         }
     }
 }
@@ -395,9 +392,9 @@ fun TimingTab(viewModel: AppViewModel) {
 //  Tab 2 — Connection
 // ─────────────────────────────────────────────────────────────────────────────
 @Composable
-fun ConnectionTab(viewModel: AppViewModel) {
-    val url   by viewModel.backendUrl.collectAsState(initial = "")
-    val token by viewModel.authToken.collectAsState(initial = "")
+fun ConnectionTab(vm: AppViewModel) {
+    val url   by vm.backendUrl.collectAsState(initial = "")
+    val token by vm.authToken.collectAsState(initial = "")
     var urlText   by remember(url)   { mutableStateOf(url)   }
     var tokenText by remember(token) { mutableStateOf(token) }
     var saved by remember { mutableStateOf(false) }
@@ -410,88 +407,106 @@ fun ConnectionTab(viewModel: AppViewModel) {
             Text("WebSocket URL", fontSize = 11.sp, color = TextDim)
             Spacer(Modifier.height(4.dp))
             OutlinedTextField(
-                value = urlText,
-                onValueChange = { urlText = it; saved = false },
+                value = urlText, onValueChange = { urlText = it; saved = false },
                 label = { Text("ws://IP:3000/ws") },
                 modifier = Modifier.fillMaxWidth(),
-                colors = appFieldColors(),
-                singleLine = true
+                colors = appFieldColors(), singleLine = true
             )
             Spacer(Modifier.height(10.dp))
             Text("Auth Token", fontSize = 11.sp, color = TextDim)
             Spacer(Modifier.height(4.dp))
             OutlinedTextField(
-                value = tokenText,
-                onValueChange = { tokenText = it; saved = false },
+                value = tokenText, onValueChange = { tokenText = it; saved = false },
                 label = { Text("Leave blank if none") },
                 modifier = Modifier.fillMaxWidth(),
-                colors = appFieldColors(),
-                singleLine = true
+                colors = appFieldColors(), singleLine = true
             )
             Spacer(Modifier.height(12.dp))
             Button(
                 onClick = {
-                    viewModel.save { saveBackendUrl(urlText); saveAuthToken(tokenText) }
+                    vm.save { saveBackendUrl(urlText); saveAuthToken(tokenText) }
                     saved = true
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = if (saved) GreenFg else Teal, contentColor = BgDark),
-                shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (saved) GreenFg else Teal,
+                    contentColor = BgDark
+                ),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(if (saved) Icons.Default.Check else Icons.Default.Save, null, modifier = Modifier.size(16.dp))
+                Icon(
+                    if (saved) Icons.Filled.Check else Icons.Filled.CheckCircle,
+                    null, modifier = Modifier.size(16.dp)
+                )
                 Spacer(Modifier.width(6.dp))
                 Text(if (saved) "Saved!" else "Save Connection Settings", fontWeight = FontWeight.Bold)
             }
         }
 
-        CardSection("ℹ️ Quick IPs") {
-            Text("Reconnect the device after changing the URL.", fontSize = 11.sp, color = TextDim)
-            Spacer(Modifier.height(8.dp))
-            Text("• Local WiFi: ws://192.168.x.x:3000/ws", fontSize = 11.sp, color = TextMuted, fontFamily = FontFamily.Monospace)
-            Text("• Tailscale:  ws://100.x.x.x:3000/ws", fontSize = 11.sp, color = TextMuted, fontFamily = FontFamily.Monospace)
+        CardSection("ℹ️ Quick Tips") {
+            Text("• Reconnect the app after changing the URL.", fontSize = 11.sp, color = TextDim)
+            Spacer(Modifier.height(6.dp))
+            Text("ws://192.168.x.x:3000/ws   ← Local WiFi", fontSize = 11.sp,
+                color = TextMuted, fontFamily = FontFamily.Monospace)
+            Spacer(Modifier.height(4.dp))
+            Text("ws://100.x.x.x:3000/ws    ← Tailscale VPN", fontSize = 11.sp,
+                color = TextMuted, fontFamily = FontFamily.Monospace)
         }
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Tab 3 — Console Log
+//  Tab 3 — Console
 // ─────────────────────────────────────────────────────────────────────────────
 @Composable
-fun ConsoleTab(viewModel: AppViewModel) {
-    val logs by viewModel.logs.collectAsState()
+fun ConsoleTab(vm: AppViewModel) {
+    val logs by vm.logs.collectAsState()
     val listState = rememberLazyListState()
     LaunchedEffect(logs.size) { if (logs.isNotEmpty()) listState.animateScrollToItem(0) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier.fillMaxWidth().background(Surface).padding(horizontal = 16.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().background(Surface)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("${logs.size} entries", fontSize = 11.sp, color = TextDim)
-            TextButton(onClick = { viewModel.clearLogs() }, contentPadding = PaddingValues(4.dp)) {
-                Icon(Icons.Default.Delete, null, modifier = Modifier.size(14.dp), tint = RedFg)
+            TextButton(
+                onClick = { vm.clearLogs() },
+                contentPadding = PaddingValues(4.dp)
+            ) {
+                Icon(Icons.Filled.Delete, null, modifier = Modifier.size(14.dp), tint = RedFg)
                 Spacer(Modifier.width(4.dp))
                 Text("Clear", fontSize = 11.sp, color = RedFg)
             }
         }
-        HorizontalDivider(color = BorderCol)
+        Divider(color = BorderCol)
         Box(modifier = Modifier.fillMaxSize().background(Color(0xFF060809))) {
             if (logs.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text("No logs yet — start the engine", color = TextMuted, fontSize = 12.sp)
                 }
             } else {
-                LazyColumn(state = listState, reverseLayout = true, modifier = Modifier.fillMaxSize().padding(8.dp)) {
+                LazyColumn(
+                    state = listState,
+                    reverseLayout = true,
+                    modifier = Modifier.fillMaxSize().padding(8.dp)
+                ) {
                     items(logs.reversed()) { log ->
                         val color = when {
                             log.contains("✅") || log.contains("success", true) -> Teal
-                            log.contains("❌") || log.contains("error", true) || log.contains("fail", true) -> RedFg
+                            log.contains("❌") || log.contains("error", true)
+                                || log.contains("fail", true) -> RedFg
                             log.contains("⚠️") || log.contains("warn", true) -> AmberFg
-                            log.contains("💓") -> GreenFg
+                            log.contains("💓") || log.contains("heartbeat", true) -> GreenFg
                             else -> Color(0xFF8A9BB0)
                         }
-                        Text(log, color = color, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
-                            lineHeight = 15.sp, modifier = Modifier.padding(bottom = 2.dp))
+                        Text(
+                            log, color = color, fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace, lineHeight = 15.sp,
+                            modifier = Modifier.padding(bottom = 2.dp)
+                        )
                     }
                 }
             }
@@ -500,15 +515,20 @@ fun ConsoleTab(viewModel: AppViewModel) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Reusable components
+//  Shared components
 // ─────────────────────────────────────────────────────────────────────────────
 
 @Composable
 fun CardSection(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Surface(color = Surface, shape = RoundedCornerShape(10.dp), tonalElevation = 0.dp,
-        border = BorderStroke(1.dp, BorderCol)) {
+    Surface(
+        color = Surface, shape = RoundedCornerShape(10.dp), tonalElevation = 0.dp,
+        border = BorderStroke(1.dp, BorderCol)
+    ) {
         Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
-            Text(title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White, modifier = Modifier.padding(bottom = 12.dp))
+            Text(
+                title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                color = Color.White, modifier = Modifier.padding(bottom = 12.dp)
+            )
             content()
         }
     }
@@ -516,7 +536,10 @@ fun CardSection(title: String, content: @Composable ColumnScope.() -> Unit) {
 
 @Composable
 fun StatusCard(modifier: Modifier, label: String, value: String, color: Color, icon: ImageVector) {
-    Surface(modifier = modifier, color = Surface, shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, BorderCol)) {
+    Surface(
+        modifier = modifier, color = Surface,
+        shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, BorderCol)
+    ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(icon, null, tint = color, modifier = Modifier.size(18.dp))
             Text(label, fontSize = 10.sp, color = TextDim)
@@ -528,25 +551,38 @@ fun StatusCard(modifier: Modifier, label: String, value: String, color: Color, i
 @Composable
 fun QuickToggle(title: String, sub: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
             Text(title, fontSize = 13.sp, color = Color.White, fontWeight = FontWeight.Medium)
-            Text(sub, fontSize = 10.sp, color = TextDim, lineHeight = 14.sp, modifier = Modifier.padding(top = 2.dp))
+            Text(
+                sub, fontSize = 10.sp, color = TextDim,
+                lineHeight = 14.sp, modifier = Modifier.padding(top = 2.dp)
+            )
         }
         Switch(
             checked = checked, onCheckedChange = onToggle,
-            colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = Teal,
-                uncheckedThumbColor = TextDim, uncheckedTrackColor = Surface2)
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = BgDark, checkedTrackColor = Teal,
+                uncheckedThumbColor = TextDim, uncheckedTrackColor = Surface2
+            )
         )
     }
 }
 
 @Composable
-fun TimingField(label: String, value: Long, unit: String, description: String, min: Long, max: Long, step: Long, onSave: (Long) -> Unit) {
+fun TimingField(
+    label: String, value: Long, unit: String,
+    description: String, min: Long, max: Long, step: Long,
+    onSave: (Long) -> Unit
+) {
     var text by remember(value) { mutableStateOf(value.toString()) }
     val parsed = text.toLongOrNull()?.coerceIn(min, max) ?: value
+    val progress = ((parsed - min).toFloat() / (max - min)).coerceIn(0f, 1f)
 
     Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-    Text(description, fontSize = 10.sp, color = TextDim, lineHeight = 14.sp, modifier = Modifier.padding(top = 2.dp, bottom = 8.dp))
+    Text(
+        description, fontSize = 10.sp, color = TextDim,
+        lineHeight = 14.sp, modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
+    )
 
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(
@@ -557,55 +593,68 @@ fun TimingField(label: String, value: Long, unit: String, description: String, m
             suffix = { Text(unit, color = TextDim, fontSize = 11.sp) },
             colors = appFieldColors()
         )
-        IconButton(
-            onClick = { text = (parsed - step).coerceAtLeast(min).toString() },
-            modifier = Modifier.size(36.dp).background(Surface2, RoundedCornerShape(6.dp))
-        ) { Text("−", color = Color.White, fontWeight = FontWeight.Bold) }
-        IconButton(
-            onClick = { text = (parsed + step).coerceAtMost(max).toString() },
-            modifier = Modifier.size(36.dp).background(Surface2, RoundedCornerShape(6.dp))
-        ) { Text("+", color = Color.White, fontWeight = FontWeight.Bold) }
+        Box(
+            modifier = Modifier.size(36.dp).clip(RoundedCornerShape(6.dp))
+                .background(Surface2).clickable {
+                    text = (parsed - step).coerceAtLeast(min).toString()
+                },
+            contentAlignment = Alignment.Center
+        ) { Text("−", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+        Box(
+            modifier = Modifier.size(36.dp).clip(RoundedCornerShape(6.dp))
+                .background(Surface2).clickable {
+                    text = (parsed + step).coerceAtMost(max).toString()
+                },
+            contentAlignment = Alignment.Center
+        ) { Text("+", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp) }
         Button(
             onClick = { onSave(parsed) },
             colors = ButtonDefaults.buttonColors(containerColor = Teal, contentColor = BgDark),
-            shape = RoundedCornerShape(6.dp), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+            shape = RoundedCornerShape(6.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
         ) { Text("Set", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
     }
 
-    // Range indicator
-    Row(modifier = Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text("min $min$unit", fontSize = 9.sp, color = TextMuted)
-        val pct = ((parsed - min).toFloat() / (max - min)).coerceIn(0f, 1f)
+    // Progress bar + range labels
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("$min$unit", fontSize = 9.sp, color = TextMuted)
         LinearProgressIndicator(
-            progress = { pct },
-            modifier = Modifier.weight(1f).padding(horizontal = 8.dp).height(3.dp).clip(RoundedCornerShape(2.dp)),
-            color = Teal, trackColor = BorderCol
+            progress = progress,
+            modifier = Modifier.weight(1f).padding(horizontal = 8.dp).height(4.dp)
+                .clip(RoundedCornerShape(2.dp)),
+            color = Teal,
+            trackColor = BorderCol
         )
-        Text("max $max$unit", fontSize = 9.sp, color = TextMuted)
+        Text("$max$unit", fontSize = 9.sp, color = TextMuted)
     }
 }
 
 @Composable
 fun BtnRow(label: String, onClick: () -> Unit) {
     OutlinedButton(
-        onClick = onClick, modifier = Modifier.fillMaxWidth(),
-        border = BorderStroke(1.dp, BorderCol), shape = RoundedCornerShape(8.dp),
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        border = BorderStroke(1.dp, BorderCol),
+        shape = RoundedCornerShape(8.dp),
         colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
     ) {
-        Text(label, fontSize = 13.sp)
-        Spacer(Modifier.weight(1f))
-        Icon(Icons.Default.OpenInNew, null, modifier = Modifier.size(14.dp), tint = TextDim)
+        Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        Icon(Icons.Filled.ArrowForward, null, modifier = Modifier.size(14.dp), tint = TextDim)
     }
 }
 
 @Composable
 fun InfoBanner(text: String) {
     Row(
-        modifier = Modifier.fillMaxWidth().background(TealDim, RoundedCornerShape(8.dp))
-            .padding(10.dp), verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+            .background(TealDim, RoundedCornerShape(8.dp)).padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Icon(Icons.Default.Info, null, tint = Teal, modifier = Modifier.size(16.dp))
+        Icon(Icons.Filled.Info, null, tint = Teal, modifier = Modifier.size(16.dp))
         Text(text, fontSize = 11.sp, color = Teal, lineHeight = 16.sp)
     }
 }
@@ -617,15 +666,21 @@ fun SimHardwareContent(context: android.content.Context) {
         try {
             val sm = context.getSystemService(android.content.Context.TELEPHONY_SUBSCRIPTION_SERVICE)
                     as android.telephony.SubscriptionManager
-            simCards = sm.activeSubscriptionInfoList?.map { "SIM ${it.simSlotIndex}: ${it.carrierName}" } ?: emptyList()
-        } catch (_: SecurityException) { simCards = listOf("Permission denied") }
+            simCards = sm.activeSubscriptionInfoList
+                ?.map { "SIM ${it.simSlotIndex}: ${it.carrierName}" } ?: emptyList()
+        } catch (_: SecurityException) {
+            simCards = listOf("Permission denied")
+        }
     }
     if (simCards.isEmpty()) {
         Text("No SIM detected or single-SIM device.", fontSize = 12.sp, color = TextDim)
     } else {
         simCards.forEach { sim ->
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(vertical = 3.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(vertical = 3.dp)
+            ) {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(Teal))
                 Text(sim, fontSize = 12.sp, color = Color.White)
             }
@@ -638,8 +693,6 @@ fun appFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedBorderColor = Teal, unfocusedBorderColor = BorderCol,
     focusedLabelColor = Teal, unfocusedLabelColor = TextDim,
     focusedTextColor = Color.White, unfocusedTextColor = Color.White,
-    cursorColor = Teal, unfocusedContainerColor = Surface2, focusedContainerColor = Surface2
+    cursorColor = Teal,
+    unfocusedContainerColor = Surface2, focusedContainerColor = Surface2
 )
-
-// Alias so MainActivity still compiles with the renamed VM
-typealias SettingsViewModel = AppViewModel
