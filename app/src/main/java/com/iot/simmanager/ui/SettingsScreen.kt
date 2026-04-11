@@ -1,27 +1,49 @@
 package com.iot.simmanager.ui
 
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.iot.simmanager.data.local.SettingsManager
+import com.iot.simmanager.data.remote.WebSocketClient
+import com.iot.simmanager.utils.AppLogger
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
-    private val settingsManager: SettingsManager
+    private val settingsManager: SettingsManager,
+    private val webSocketClient: WebSocketClient,
+    private val appLogger: AppLogger
 ) : ViewModel() {
 
     val backendUrlFlow = settingsManager.backendUrlFlow
     val authTokenFlow = settingsManager.authTokenFlow
     val serviceEnabledFlow = settingsManager.serviceEnabledFlow
+    val enableDebugLogsFlow = settingsManager.enableDebugLogsFlow
+    val connectionState = webSocketClient.connectionState
+    val logs = appLogger.logs
 
     fun updateBackendUrl(url: String) = viewModelScope.launch {
         settingsManager.saveBackendUrl(url)
@@ -34,6 +56,15 @@ class SettingsViewModel @Inject constructor(
     fun toggleServiceEnabled(enabled: Boolean) = viewModelScope.launch {
         settingsManager.setServiceEnabled(enabled)
     }
+
+    fun toggleDebugLogs(enabled: Boolean) = viewModelScope.launch {
+        settingsManager.setEnableDebugLogs(enabled)
+        appLogger.isLoggingEnabled = enabled
+    }
+
+    fun clearLogs() {
+        appLogger.clear()
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -42,9 +73,34 @@ fun SettingsScreen(
     viewModel: SettingsViewModel = hiltViewModel(),
     onStartService: () -> Unit
 ) {
-    val backendUrl by viewModel.backendUrlFlow.collectAsState(initial = "wss://example.com/ws")
+    val context = LocalContext.current
+    val backendUrl by viewModel.backendUrlFlow.collectAsState(initial = "wss://localhost/ws")
     val authToken by viewModel.authTokenFlow.collectAsState(initial = "")
     val isServiceEnabled by viewModel.serviceEnabledFlow.collectAsState(initial = true)
+    val isLoggingEnabled by viewModel.enableDebugLogsFlow.collectAsState(initial = true)
+    val isConnected by viewModel.connectionState.collectAsState()
+    val logs by viewModel.logs.collectAsState()
+
+    var permissionsGranted by remember { mutableStateOf(false) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        permissionsGranted = results.values.all { it }
+    }
+
+    LaunchedEffect(Unit) {
+        val permissions = mutableListOf(
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.RECEIVE_SMS,
+            Manifest.permission.READ_SMS
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        permissionLauncher.launch(permissions.toTypedArray())
+    }
 
     Scaffold(
         topBar = { TopAppBar(title = { Text("IoT SIM Manager Configuration") }) }
@@ -56,6 +112,22 @@ fun SettingsScreen(
                 .fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // Status Banner
+            Row(
+                modifier = Modifier.fillMaxWidth().background(if (isConnected) Color(0xFF388E3C) else Color(0xFFD32F2F)).padding(12.dp),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = if (isConnected) "WebSocket Connected" else "WebSocket Disconnected",
+                    color = Color.White
+                )
+            }
+
+            if (!permissionsGranted) {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                    Text("Crucial permissions are missing. App will not function.", modifier = Modifier.padding(16.dp))
+                }
+            }
 
             OutlinedTextField(
                 value = backendUrl,
@@ -72,15 +144,53 @@ fun SettingsScreen(
             )
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Enable Background Service")
-                Switch(checked = isServiceEnabled, onCheckedChange = { viewModel.toggleServiceEnabled(it) })
+                Text("Enable Background Logs")
+                Switch(checked = isLoggingEnabled, onCheckedChange = { viewModel.toggleDebugLogs(it) })
             }
 
             Button(
                 onClick = onStartService,
+                enabled = permissionsGranted,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Start Service Now")
+                Text(if (permissionsGranted) "Start Foreground Engine" else "Grant Permissions First")
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = {
+                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }, modifier = Modifier.weight(1f)) {
+                    Text("Battery Config")
+                }
+                Button(onClick = {
+                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }, modifier = Modifier.weight(1f)) {
+                    Text("A11y Config")
+                }
+            }
+
+            // In-App Console
+            Text("Console Log", style = MaterialTheme.typography.titleMedium)
+            
+            val listState = rememberLazyListState()
+            LaunchedEffect(logs.size) {
+                if (logs.isNotEmpty()) {
+                    listState.animateScrollToItem(logs.size - 1)
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(Color.Black)
+                    .padding(8.dp)
+            ) {
+                LazyColumn(state = listState) {
+                    items(logs) { logMsg ->
+                        Text(text = logMsg, color = Color.Green, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
             }
         }
     }

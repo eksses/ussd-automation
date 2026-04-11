@@ -6,7 +6,8 @@ data class UssdRequest(
     @SerializedName("execution_id") val executionId: String,
     @SerializedName("ussd_code") val ussdCode: String,
     @SerializedName("steps") val steps: List<String>?,
-    @SerializedName("timeout") val timeout: Long? = 15000
+    @SerializedName("timeout") val timeout: Long? = 15000,
+    @SerializedName("sim_slot") val simSlot: Int? = null
 )
 
 data class UssdResponse(

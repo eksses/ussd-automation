@@ -15,15 +15,16 @@ import javax.inject.Singleton
 @Singleton
 class WebSocketClient @Inject constructor(
     private val client: OkHttpClient,
-    private val gson: Gson
+    private val gson: Gson,
+    private val logger: com.iot.simmanager.utils.AppLogger
 ) {
     private var webSocket: WebSocket? = null
     
     private val _requestsFlow = MutableSharedFlow<UssdRequest>()
     val requestsFlow: SharedFlow<UssdRequest> = _requestsFlow.asSharedFlow()
     
-    private val _connectionState = MutableSharedFlow<Boolean>()
-    val connectionState = _connectionState.asSharedFlow()
+    private val _connectionState = MutableStateFlow<Boolean>(false)
+    val connectionState = _connectionState.asStateFlow()
 
     fun connect(url: String, token: String) {
         val request = Request.Builder()
@@ -33,28 +34,28 @@ class WebSocketClient @Inject constructor(
             
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.d("WebSocket", "Connected")
-                _connectionState.tryEmit(true)
+                logger.d("WebSocket", "Connected")
+                _connectionState.value = true
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                Log.d("WebSocket", "Message received: $text")
+                logger.d("WebSocket", "Message received: $text")
                 try {
                     val ussdRequest = gson.fromJson(text, UssdRequest::class.java)
                     _requestsFlow.tryEmit(ussdRequest)
                 } catch (e: Exception) {
-                    Log.e("WebSocket", "Parse error", e)
+                    logger.e("WebSocket", "Parse error", e)
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                Log.d("WebSocket", "Closed: $reason")
-                _connectionState.tryEmit(false)
+                logger.d("WebSocket", "Closed: $reason")
+                _connectionState.value = false
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.e("WebSocket", "Failed", t)
-                _connectionState.tryEmit(false)
+                logger.e("WebSocket", "Failed", t)
+                _connectionState.value = false
             }
         })
     }

@@ -17,6 +17,7 @@ class SettingsManager(private val context: Context) {
         val EXECUTION_METHOD = stringPreferencesKey("execution_method") // "TELEPHONY" or "ACCESSIBILITY"
         val SERVICE_ENABLED = booleanPreferencesKey("service_enabled")
         val WEBSOCKET_FALLBACK = booleanPreferencesKey("websocket_fallback")
+        val ENABLE_DEBUG_LOGS = booleanPreferencesKey("enable_debug_logs")
     }
 
     val backendUrlFlow: Flow<String> = context.dataStore.data.map { it[BACKEND_URL] ?: "wss://example.com/ws" }
@@ -24,6 +25,7 @@ class SettingsManager(private val context: Context) {
     val executionMethodFlow: Flow<String> = context.dataStore.data.map { it[EXECUTION_METHOD] ?: "TELEPHONY" }
     val serviceEnabledFlow: Flow<Boolean> = context.dataStore.data.map { it[SERVICE_ENABLED] ?: true }
     val websocketFallbackFlow: Flow<Boolean> = context.dataStore.data.map { it[WEBSOCKET_FALLBACK] ?: true }
+    val enableDebugLogsFlow: Flow<Boolean> = context.dataStore.data.map { it[ENABLE_DEBUG_LOGS] ?: true }
 
     suspend fun saveBackendUrl(url: String) {
         context.dataStore.edit { it[BACKEND_URL] = url }
@@ -43,5 +45,9 @@ class SettingsManager(private val context: Context) {
     
     suspend fun setWebsocketFallback(enabled: Boolean) {
         context.dataStore.edit { it[WEBSOCKET_FALLBACK] = enabled }
+    }
+
+    suspend fun setEnableDebugLogs(enabled: Boolean) {
+        context.dataStore.edit { it[ENABLE_DEBUG_LOGS] = enabled }
     }
 }

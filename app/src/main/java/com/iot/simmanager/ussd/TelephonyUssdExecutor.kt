@@ -25,7 +25,17 @@ class TelephonyUssdExecutor @Inject constructor(
     @SuppressLint("MissingPermission")
     override suspend fun execute(request: UssdRequest, callback: (String, String) -> Unit) {
         withContext(Dispatchers.Main) {
-            val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+            var telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+            
+            if (request.simSlot != null && ActivityCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                    val subManager = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as android.telephony.SubscriptionManager
+                    val subInfo = subManager.activeSubscriptionInfoList?.find { it.simSlotIndex == request.simSlot }
+                    if (subInfo != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        telephonyManager = telephonyManager.createForSubscriptionId(subInfo.subscriptionId)
+                    }
+                }
+            }
             
             if (ActivityCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
                 callback("error", "Permission Denied: CALL_PHONE")

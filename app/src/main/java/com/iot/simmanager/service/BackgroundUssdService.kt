@@ -27,6 +27,7 @@ class BackgroundUssdService : Service() {
     @Inject lateinit var settingsManager: SettingsManager
     @Inject lateinit var ussdRepository: UssdRepository
     @Inject lateinit var telephonyExecutor: TelephonyUssdExecutor
+    @Inject lateinit var accessibilityStateManager: com.iot.simmanager.accessibility.AccessibilityStateManager
 
     private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.IO + job)
@@ -65,8 +66,20 @@ class BackgroundUssdService : Service() {
                         }
                     }
                 } else {
-                    // Start Intent for Accessibility Service
-                    // Wait for UssdAccessibilityService to intercept dialog
+                    // Update state manager so Accessibility understands the session context
+                    accessibilityStateManager.startSession(request)
+                    
+                    val ussdIntent = Intent(Intent.ACTION_CALL)
+                    ussdIntent.data = android.net.Uri.parse("tel:" + android.net.Uri.encode(request.ussdCode))
+                    ussdIntent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    
+                    try {
+                        startActivity(ussdIntent)
+                    } catch(e: Exception) {
+                        scope.launch {
+                            ussdRepository.saveAndSendResult(request.executionId, "error", "Call Intent fail: ${e.message}", token)
+                        }
+                    }
                 }
             }
         }
