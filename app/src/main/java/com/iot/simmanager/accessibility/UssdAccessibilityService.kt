@@ -3,6 +3,7 @@ package com.iot.simmanager.accessibility
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.iot.simmanager.data.local.SettingsManager
@@ -12,19 +13,11 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-/**
- * USSD Dialog Scraper — the correct working implementation.
- *
- * KEY INSIGHT: ALWAYS use rootInActiveWindow, NOT event.source.
- * event.source can be a partial subtree or recycled; rootInActiveWindow
- * gives the full, live accessibility tree of the active window.
- *
- * Works by detecting AlertDialog-style popups from telephony packages.
- */
 @AndroidEntryPoint
 class UssdAccessibilityService : AccessibilityService() {
 
@@ -36,10 +29,14 @@ class UssdAccessibilityService : AccessibilityService() {
     private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.IO + job)
 
+    // Dedup: ignore repeated dialogs with the same text within 3 seconds
     private var lastProcessedText = ""
     private var lastProcessedTime = 0L
 
-    // The telephony stack / dialer packages that show USSD dialogs
+    // Step cooldown: after entering a step, ignore events for 2s to let UI settle
+    private var stepCooldownUntil = 0L
+
+    // Known carrier/OEM dialer packages that host USSD response dialogs
     private val ussdPackages = setOf(
         "com.android.phone",
         "com.android.dialer",
@@ -50,8 +47,7 @@ class UssdAccessibilityService : AccessibilityService() {
         "com.huawei.phone",
         "com.motorola.incallui",
         "com.oneplus.dialer",
-        "com.coloros.phone",
-        "com.sonyericsson.android.socialphonebook"
+        "com.coloros.phone"
     )
 
     companion object {
@@ -60,60 +56,98 @@ class UssdAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         instance = this
-        logger.d("A11y", "✅ Accessibility Service CONNECTED and ready")
+        logger.d("A11y", "✅ Accessibility Service connected")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        // Only react to window changes (when a new dialog appears)
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             event.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
 
         val pkg = event.packageName?.toString() ?: return
         if (pkg !in ussdPackages) return
 
-        // CRITICAL: Use rootInActiveWindow, not event.source
-        val root = rootInActiveWindow ?: return
+        // ── STEP COOLDOWN ──────────────────────────────────────────────
+        // After we send a step, ignore all events for 2 seconds to let the
+        // carrier's USSD dialog settle into its next state. Without this,
+        // the same step gets entered multiple times on duplicate events.
+        val now = SystemClock.elapsedRealtime()
+        if (now < stepCooldownUntil) {
+            logger.d("A11y", "Cooldown active — ignoring event from $pkg")
+            return
+        }
 
+        val root = rootInActiveWindow ?: return
         try {
-            processWindow(root, pkg)
+            processWindow(root, pkg, now)
         } finally {
             root.recycle()
         }
     }
 
-    private fun processWindow(root: AccessibilityNodeInfo, pkg: String) {
-        // Extract all text from the entire window tree
+    private fun processWindow(root: AccessibilityNodeInfo, pkg: String, now: Long) {
         val allText = extractAllText(root).trim()
-
         if (allText.isBlank()) return
 
-        // Deduplicate — same dialog firing multiple times
-        val now = System.currentTimeMillis()
+        // ── TEXT DEDUP ─────────────────────────────────────────────────
+        // Reject if we already processed this exact text in the last 3 seconds
         if (allText == lastProcessedText && now - lastProcessedTime < 3000) return
-        lastProcessedText = allText
-        lastProcessedTime = now
 
-        val activeRequest = stateManager.currentRequest.value
-        logger.d("A11y", "[$pkg] Window text (${allText.length} chars): ${allText.take(120)}")
+        val activeRequest = stateManager.currentRequest.value ?: return
 
-        if (activeRequest == null) {
-            // No active session — log passively (could be any USSD dialog)
-            logger.d("A11y", "Passive capture — no active session")
+        // ── IN-FLIGHT GUARD ────────────────────────────────────────────
+        // If a step is currently being sent, do nothing until confirmStepDelivered() is called
+        if (stateManager.stepInFlight) {
+            logger.d("A11y", "Step in-flight — skipping event")
             return
         }
 
-        val nextStep = stateManager.getNextStep()
+        lastProcessedText = allText
+        lastProcessedTime = now
+        logger.d("A11y", "[$pkg] ${activeRequest.executionId}: ${allText.take(100)}")
+
+        val nextStep = stateManager.peekNextStep()
 
         if (nextStep != null) {
-            // Multi-step: enter input and click Send
+            // ── ENTER STEP ─────────────────────────────────────────────
             logger.d("A11y", "Entering step '$nextStep' for ${activeRequest.executionId}")
-            enterText(root, nextStep)
-            clickButton(root, "Send", "Reply", "OK", "Ok", "পাঠান", "لإرسال")
-        } else {
-            // Final response — send to server, dismiss dialog
-            logger.d("A11y", "✅ Got final USSD response for ${activeRequest.executionId}: ${allText.take(80)}")
 
-            clickButton(root, "Cancel", "Close", "OK", "Ok", "Dismiss", "Done", "بستن", "বাতিল")
+            // Lock — prevents any re-entry until we confirm delivery
+            stateManager.markStepInFlight()
+
+            // Set 2-second cooldown so content-changed events from the UI update don't re-trigger
+            stepCooldownUntil = SystemClock.elapsedRealtime() + 2000L
+
+            val entered = enterText(root, nextStep)
+
+            if (entered) {
+                // Small delay so the UI registers the input before we click Send
+                scope.launch {
+                    delay(300)
+                    // Re-read root since time has passed
+                    val freshRoot = rootInActiveWindow
+                    if (freshRoot != null) {
+                        clickSend(freshRoot)
+                        freshRoot.recycle()
+                    }
+                    // Confirm step delivered — index advances
+                    stateManager.confirmStepDelivered()
+                    logger.d("A11y", "Step '$nextStep' delivered ✓")
+                }
+            } else {
+                // Couldn't enter it — release lock without advancing
+                stateManager.markStepInFlight().also { }
+                // Actually release by calling confirm to unblock
+                stateManager.confirmStepDelivered()
+                logger.e("A11y", "Could not enter step '$nextStep' — no EditText or matching button found")
+            }
+
+        } else {
+            // ── FINAL RESPONSE ──────────────────────────────────────────
+            // All steps exhausted — this is the terminal USSD reply
+            logger.d("A11y", "✅ Final response for ${activeRequest.executionId}: ${allText.take(80)}")
+
+            // Dismiss the dialog
+            clickDismiss(root)
 
             scope.launch {
                 val token = settingsManager.authTokenFlow.first()
@@ -125,26 +159,22 @@ class UssdAccessibilityService : AccessibilityService() {
                 )
                 stateManager.clearSession()
                 lastProcessedText = ""
+                stepCooldownUntil = 0L
                 logger.d("A11y", "Result sent ✓ for ${activeRequest.executionId}")
             }
         }
     }
 
-    /**
-     * Called by BackgroundUssdService timeout watchdog.
-     * Proactively reads all visible windows.
-     */
-    fun forceCaptureFallback(executionId: String, token: String) {
-        logger.d("A11y", "⏱ Force-capture triggered for $executionId")
+    // ─── Force capture (called by Tier 3 watchdog) ────────────────────────────
 
+    fun forceCaptureFallback(executionId: String, token: String) {
+        logger.d("A11y", "⏱ Force-capture for $executionId")
         try {
             val root = rootInActiveWindow
             if (root != null) {
                 val text = extractAllText(root).trim()
                 root.recycle()
-
                 if (text.isNotBlank() && text != lastProcessedText) {
-                    logger.d("A11y", "Force-capture found text: ${text.take(100)}")
                     scope.launch {
                         repository.saveAndSendResult(executionId, "success_forced", text, token)
                         stateManager.clearSession()
@@ -153,14 +183,10 @@ class UssdAccessibilityService : AccessibilityService() {
                     return
                 }
             }
-
-            // Nothing on screen — timeout
             scope.launch {
                 repository.saveAndSendResult(
                     executionId, "timeout",
-                    "All fallbacks exhausted. Dialer was opened but no USSD dialog was detected on screen. " +
-                            "The carrier may have responded silently, or the dialog closed before it was captured.",
-                    token
+                    "No USSD dialog captured after 30s. The carrier may have responded silently.", token
                 )
                 stateManager.clearSession()
             }
@@ -169,28 +195,67 @@ class UssdAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ─── Input helpers ────────────────────────────────────────────────────────
+    // ─── Input actions ────────────────────────────────────────────────────────
 
-    private fun enterText(root: AccessibilityNodeInfo, text: String) {
-        // Strategy 1: Find EditText by class name traversal (no built-in API for this)
+    /**
+     * Enters text into the USSD dialog. Returns true if input was delivered.
+     * Strategy 1: EditText → ACTION_SET_TEXT (for free-form input like account numbers, pins)
+     * Strategy 2: Click a button matching the step label (for numbered menus like "1", "2")
+     */
+    private fun enterText(root: AccessibilityNodeInfo, text: String): Boolean {
+        // Strategy 1: EditText (free-form input)
         val editTexts = findNodesByClassName(root, "android.widget.EditText")
         if (editTexts.isNotEmpty()) {
             val args = Bundle()
             args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            editTexts[0].performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            logger.d("A11y", "Set EditText: $text")
-            return
+            val ok = editTexts[0].performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            logger.d("A11y", "EditText SET_TEXT '$text' ok=$ok")
+            return ok
         }
 
-        // Strategy 2: Click a button whose text matches the step (menu-style USSD)
-        val btn = findNodeByText(root, text)
-        if (btn != null && btn.isClickable) {
-            btn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            logger.d("A11y", "Clicked menu option: $text")
+        // Strategy 2: Click numbered menu button (e.g., "1" for option 1)
+        val btn = findClickableByExactText(root, text)
+        if (btn != null) {
+            val ok = btn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            logger.d("A11y", "Button click '$text' ok=$ok")
+            return ok
+        }
+
+        return false
+    }
+
+    private fun clickSend(root: AccessibilityNodeInfo) {
+        val sendLabels = listOf("Send", "SEND", "Reply", "OK", "Ok", "Confirm", "Submit",
+            "পাঠান", "ঠিক আছে", "لإرسال")
+        for (label in sendLabels) {
+            val nodes = root.findAccessibilityNodeInfosByText(label)
+            if (!nodes.isNullOrEmpty()) {
+                val clickable = nodes.mapNotNull { findClickableParent(it) }.firstOrNull()
+                if (clickable != null) {
+                    clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    logger.d("A11y", "Clicked send: $label")
+                    return
+                }
+            }
         }
     }
 
-    /** Traverses node tree to find all nodes matching a specific class name */
+    private fun clickDismiss(root: AccessibilityNodeInfo) {
+        val dismissLabels = listOf("Cancel", "CANCEL", "Close", "OK", "Ok", "Done", "বাতিল")
+        for (label in dismissLabels) {
+            val nodes = root.findAccessibilityNodeInfosByText(label)
+            if (!nodes.isNullOrEmpty()) {
+                val clickable = nodes.mapNotNull { findClickableParent(it) }.firstOrNull()
+                if (clickable != null) {
+                    clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    return
+                }
+            }
+        }
+    }
+
+    // ─── Node traversal ───────────────────────────────────────────────────────
+
     private fun findNodesByClassName(node: AccessibilityNodeInfo, className: String): List<AccessibilityNodeInfo> {
         val result = mutableListOf<AccessibilityNodeInfo>()
         if (node.className?.toString() == className) result.add(node)
@@ -201,23 +266,21 @@ class UssdAccessibilityService : AccessibilityService() {
         return result
     }
 
-    private fun clickButton(root: AccessibilityNodeInfo, vararg labels: String) {
-        for (label in labels) {
-            val nodes = root.findAccessibilityNodeInfosByText(label)
-            if (!nodes.isNullOrEmpty()) {
-                // Find the clickable one (might be a parent)
-                val clickable = nodes.map { findClickableParent(it) }.firstOrNull { it != null }
-                if (clickable != null) {
-                    clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    logger.d("A11y", "Clicked button: $label")
-                    return
-                }
-            }
+    /** Exact text match only — prevents clicking "12" when looking for "1" */
+    private fun findClickableByExactText(node: AccessibilityNodeInfo, text: String): AccessibilityNodeInfo? {
+        val nodeText = node.text?.toString()?.trim()
+        if (node.isClickable && nodeText == text) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val result = findClickableByExactText(child, text)
+            if (result != null) return result
+            child.recycle()
         }
+        return null
     }
 
-    private fun findClickableParent(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        var current = node
+    private fun findClickableParent(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var current: AccessibilityNodeInfo? = node
         while (current != null) {
             if (current.isClickable) return current
             current = current.parent
@@ -225,37 +288,21 @@ class UssdAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun findNodeByText(root: AccessibilityNodeInfo, text: String): AccessibilityNodeInfo? {
-        val nodes = root.findAccessibilityNodeInfosByText(text)
-        return nodes?.firstOrNull()
-    }
-
-    // ─── Text extraction ──────────────────────────────────────────────────────
-
     private fun extractAllText(node: AccessibilityNodeInfo): String {
         val sb = StringBuilder()
-        extractTextRecursive(node, sb)
-        return sb.toString()
-    }
-
-    private fun extractTextRecursive(node: AccessibilityNodeInfo, sb: StringBuilder) {
-        val text = node.text
-        val desc = node.contentDescription
-        if (!text.isNullOrBlank()) sb.append(text).append("\n")
-        else if (!desc.isNullOrBlank()) sb.append(desc).append("\n")
-
+        if (!node.text.isNullOrBlank()) sb.append(node.text).append("\n")
+        else if (!node.contentDescription.isNullOrBlank()) sb.append(node.contentDescription).append("\n")
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            extractTextRecursive(child, sb)
+            sb.append(extractAllText(child))
             child.recycle()
         }
+        return sb.toString()
     }
 
     // ─── Lifecycle ────────────────────────────────────────────────────────────
 
-    override fun onInterrupt() {
-        logger.d("A11y", "Service interrupted")
-    }
+    override fun onInterrupt() {}
 
     override fun onDestroy() {
         instance = null
@@ -264,8 +311,8 @@ class UssdAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        job.cancel()
         instance = null
+        job.cancel()
         return super.onUnbind(intent)
     }
 }

@@ -27,6 +27,8 @@ import com.iot.simmanager.utils.AppLogger
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -52,6 +54,13 @@ class BackgroundUssdService : Service() {
 
     private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.IO + job + exceptionHandler)
+
+    /**
+     * Ensures only ONE USSD executes at a time.
+     * Concurrent executions caused interleaved dialers which produced ghost step inputs.
+     * New requests queue up here and run sequentially.
+     */
+    private val ussdMutex = Mutex()
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var screenWakeLock: PowerManager.WakeLock? = null
 
@@ -109,7 +118,9 @@ class BackgroundUssdService : Service() {
 
                 val tok = settingsManager.authTokenFlow.first()
                 scope.launch(exceptionHandler) {
-                    runFallbackChain(request, tok)
+                    ussdMutex.withLock {
+                        runFallbackChain(request, tok)
+                    }
                 }
             }
         }
