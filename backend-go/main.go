@@ -124,37 +124,77 @@ func handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			break
 		}
-		
+
 		var rawMap map[string]interface{}
-		if err := json.Unmarshal(msg, &rawMap); err == nil {
-			if rawMap["type"] == "DEVICE_SMS" {
-				rawMap["device"] = val
-				log.Printf("[📬 SMS] from %v (Device %s): %v\n", rawMap["sender"], val, rawMap["body"])
-				broadcastToDashboards(rawMap)
-				continue
-			}
-			if rawMap["type"] == "DEVICE_INFO" {
-				deviceSimInfo.Lock()
-				deviceSimInfo.m[val] = rawMap["sims"]
-				deviceSimInfo.Unlock()
-				log.Printf("[SIM INFO] Device %s reported SIMs: %v\n", val, rawMap["sims"])
-				// Broadcast SIM info to dashboard so it can update its dropdown
-				broadcastToDashboards(map[string]interface{}{
-					"type":   "DEVICE_SIMS",
-					"device": val,
-					"sims":   rawMap["sims"],
-				})
-				continue
-			}
+		if jsonErr := json.Unmarshal(msg, &rawMap); jsonErr != nil {
+			// Not JSON — log raw
+			log.Printf("[RAW] %s: %s\n", val, string(msg))
+			continue
 		}
 
-		log.Printf("[!] Message from %s: %s\n", val, string(msg))
+		// ── DEVICE_SMS ──────────────────────────────────────
+		if rawMap["type"] == "DEVICE_SMS" {
+			rawMap["device"] = val
+			log.Printf("[📬 SMS] Device=%s From=%v: %v\n", val, rawMap["sender"], rawMap["body"])
+			broadcastToDashboards(rawMap)
+			continue
+		}
+
+		// ── DEVICE_INFO (SIM list) ───────────────────────────
+		if rawMap["type"] == "DEVICE_INFO" {
+			deviceSimInfo.Lock()
+			deviceSimInfo.m[val] = rawMap["sims"]
+			deviceSimInfo.Unlock()
+			log.Printf("[SIM] Device=%s SIMs=%v\n", val, rawMap["sims"])
+			broadcastToDashboards(map[string]interface{}{
+				"type":   "DEVICE_SIMS",
+				"device": val,
+				"sims":   rawMap["sims"],
+			})
+			continue
+		}
+
+		// ── USSD RESPONSE (execution_id + status + response) ─
+		execID, hasExecID := rawMap["execution_id"].(string)
+		status, hasStatus := rawMap["status"].(string)
+		response, _ := rawMap["response"].(string)
+
+		if hasExecID && hasStatus {
+			// Rich console logging by status tier
+			switch status {
+			case "success", "success_forced":
+				log.Printf("[✅ USSD OK] Device=%s ID=%s\n  Response: %s\n", val, execID, response)
+			case "info":
+				log.Printf("[ℹ️  INFO] Device=%s ID=%s: %s\n", val, execID, response)
+			case "warning":
+				log.Printf("[⚠️  WARN] Device=%s ID=%s: %s\n", val, execID, response)
+			case "timeout":
+				log.Printf("[⏱ TIMEOUT] Device=%s ID=%s: %s\n", val, execID, response)
+			case "failed", "error":
+				log.Printf("[❌ FAIL] Device=%s ID=%s: %s\n", val, execID, response)
+			default:
+				log.Printf("[?] Device=%s ID=%s status=%s: %s\n", val, execID, status, response)
+			}
+
+			broadcastToDashboards(map[string]interface{}{
+				"type":         "USSD_RESULT",
+				"device":       val,
+				"execution_id": execID,
+				"status":       status,
+				"response":     response,
+			})
+			continue
+		}
+
+		// ── Fallback: unknown JSON ────────────────────────────
+		log.Printf("[?] Device=%s unknown msg: %s\n", val, string(msg))
 		broadcastToDashboards(map[string]interface{}{
 			"type":    "DEVICE_MSG",
 			"device":  val,
 			"payload": string(msg),
 		})
 	}
+
 }
 
 func handleDashboardWS(w http.ResponseWriter, r *http.Request) {

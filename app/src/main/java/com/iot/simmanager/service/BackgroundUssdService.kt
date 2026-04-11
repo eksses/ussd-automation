@@ -8,7 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -21,6 +20,7 @@ import com.iot.simmanager.data.local.SettingsManager
 import com.iot.simmanager.data.remote.WebSocketClient
 import com.iot.simmanager.data.remote.models.UssdRequest
 import com.iot.simmanager.domain.repository.UssdRepository
+import com.iot.simmanager.ui.UssdDialerActivity
 import com.iot.simmanager.ussd.TelephonyUssdExecutor
 import com.iot.simmanager.utils.AppLogger
 import dagger.hilt.android.AndroidEntryPoint
@@ -46,7 +46,7 @@ class BackgroundUssdService : Service() {
     override fun onCreate() {
         super.onCreate()
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IotSimManager::FullWakelock")
+        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IotSimManager::WakeLock")
         wakeLock?.acquire()
         startForeground(1, createNotification())
     }
@@ -65,144 +65,116 @@ class BackgroundUssdService : Service() {
 
             webSocketClient.requestsFlow.collect { request ->
                 val tok = settingsManager.authTokenFlow.first()
-                logger.d("Service", "▶ ${request.executionId}: ${request.ussdCode} sim=${request.simSlot}")
+                logger.d("Service", "📨 Received: ${request.executionId} | ${request.ussdCode} | sim=${request.simSlot}")
                 executeWithFallbackChain(request, tok)
             }
         }
         return START_STICKY
     }
 
-    /**
-     * ═══════════════════════════════════════════════════════
-     *  3-TIER FALLBACK EXECUTION CHAIN
-     * ═══════════════════════════════════════════════════════
-     *
-     * TIER 1 — Silent TelephonyManager API (no UI, instant response)
-     *   ✓ Works on most unlocked devices
-     *   ✗ Blocked by many carriers (returns code -1, 2, 3)
-     *
-     * TIER 2 — Visible dialer via Intent.ACTION_CALL + Accessibility capture
-     *   ✓ Works on all devices with A11y enabled
-     *   ✓ User sees the dialer open on screen
-     *   Has a 30-second watchdog timeout
-     *
-     * TIER 3 — Force screen-scan (forceCaptureFallback)
-     *   ✓ Runs after Tier 2 timeout
-     *   ✓ Proactively reads ALL open windows for USSD text
-     *   ✓ Reports timeout with details if nothing found
-     */
+    // ═══════════════════════════════════════════════════════════════════
+    //  3-TIER EXECUTION CHAIN
+    // ═══════════════════════════════════════════════════════════════════
     private fun executeWithFallbackChain(request: UssdRequest, token: String) {
-        scope.launch(Dispatchers.Main) {
-            // ─────────────────────────────────────────
-            // TIER 1: Silent TelephonyManager
-            // ─────────────────────────────────────────
-            var tier1Succeeded = false
+        scope.launch {
+            // ─── TIER 1: Silent TelephonyManager ──────────────────────
+            logger.d("Service", "🔵 TIER 1: Silent TelephonyManager → ${request.ussdCode}")
+            ussdRepository.saveAndSendResult(request.executionId, "info",
+                "TIER 1: Attempting silent TelephonyManager API...", token)
 
-            telephonyExecutor.execute(request) { status, text ->
-                if (status == "success") {
-                    tier1Succeeded = true
-                    logger.d("Service", "✅ TIER 1 success: $text")
-                    scope.launch {
-                        ussdRepository.saveAndSendResult(request.executionId, "success", "[Silent API] $text", token)
-                    }
-                } else {
-                    logger.e("Service", "⚠️ TIER 1 failed ($status): $text")
-                    scope.launch {
-                        ussdRepository.saveAndSendResult(
-                            request.executionId, "info",
-                            "TIER 1 (silent API) failed: $text — Escalating to visible dialer...", token
-                        )
-                    }
+            val tier1Result = CompletableDeferred<Pair<String, String>>()
+            withContext(Dispatchers.Main) {
+                telephonyExecutor.execute(request) { status, text ->
+                    tier1Result.complete(Pair(status, text))
                 }
             }
 
-            if (tier1Succeeded) return@launch
+            // Wait up to 15 seconds for Tier 1 response
+            val (status1, text1) = withTimeoutOrNull(15_000L) { tier1Result.await() }
+                ?: Pair("timeout", "Silent API timed out after 15s")
 
-            // ─────────────────────────────────────────
-            // TIER 2: Visible dialer + Accessibility capture
-            // ─────────────────────────────────────────
-            delay(500) // let tier 1 callbacks settle
+            logger.d("Service", "TIER 1 result: $status1 | $text1")
+
+            if (status1 == "success") {
+                ussdRepository.saveAndSendResult(request.executionId, "success",
+                    "[TIER 1 Silent] $text1", token)
+                return@launch
+            }
+
+            // Report Tier 1 failure
+            ussdRepository.saveAndSendResult(request.executionId, "info",
+                "TIER 1 failed ($status1: $text1) → escalating to TIER 2 visible dialer...", token)
+
+            // ─── TIER 2: Visible dialer via transparent trampoline ─────
+            logger.d("Service", "🟡 TIER 2: Firing visible dialer via trampoline → ${request.ussdCode}")
 
             if (ActivityCompat.checkSelfPermission(this@BackgroundUssdService, Manifest.permission.CALL_PHONE)
                 != PackageManager.PERMISSION_GRANTED) {
-                val msg = "Cannot escalate to Tier 2 — CALL_PHONE permission denied"
-                logger.e("Service", msg)
-                scope.launch { ussdRepository.saveAndSendResult(request.executionId, "error", msg, token) }
+                val msg = "CALL_PHONE permission denied — cannot dial"
+                ussdRepository.saveAndSendResult(request.executionId, "error", msg, token)
                 return@launch
             }
 
-            val a11yEnabled = isAccessibilityServiceEnabled()
-            if (!a11yEnabled) {
-                val msg = "⚠️ Accessibility Service NOT enabled — dialer will open but response may not be captured. " +
-                        "Enable 'IoT USSD Scraper' in Settings → Accessibility."
-                logger.e("Service", msg)
-                scope.launch { ussdRepository.saveAndSendResult(request.executionId, "warning", msg, token) }
+            if (!isAccessibilityEnabled()) {
+                ussdRepository.saveAndSendResult(request.executionId, "warning",
+                    "⚠️ Accessibility NOT enabled — dialer will open but response capture needs 'IoT USSD Scraper' in Settings → Accessibility", token)
             }
 
-            // Register session so accessibility service knows which request this is
+            // Register session BEFORE dialing
             accessibilityStateManager.startSession(request)
 
-            // Fire the dialer — MUST use Uri.fromParts to preserve # in USSD codes
-            val ussdUri = Uri.fromParts("tel", request.ussdCode, null)
-            val callIntent = Intent(Intent.ACTION_CALL, ussdUri).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // Launch transparent trampoline activity (bypasses Android 10+ background restriction)
+            val trampolineIntent = Intent(this@BackgroundUssdService, UssdDialerActivity::class.java).apply {
+                putExtra(UssdDialerActivity.EXTRA_USSD_CODE, request.ussdCode)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
 
-            logger.d("Service", "TIER 2: Firing visible dialer → $ussdUri")
-
-            try {
-                startActivity(callIntent)
-            } catch (e: Exception) {
-                val msg = "TIER 2 dialer launch failed: ${e.message}"
-                logger.e("Service", msg)
-                scope.launch { ussdRepository.saveAndSendResult(request.executionId, "error", msg, token) }
-                return@launch
-            }
-
-            // ─────────────────────────────────────────
-            // TIER 3: Timeout watchdog + force-capture
-            // ─────────────────────────────────────────
-            // Wait up to 30 seconds for the Accessibility Service to capture a response.
-            // If still pending after that → force-scan all open windows.
-            scope.launch {
-                delay(30_000L)
-
-                // Check if the session is still active (not yet resolved by A11y)
-                if (accessibilityStateManager.currentRequest.value?.executionId == request.executionId) {
-                    logger.d("Service", "⏱ TIER 3: Timeout — force-scanning windows for ${request.executionId}")
+            withContext(Dispatchers.Main) {
+                try {
+                    startActivity(trampolineIntent)
+                    logger.d("Service", "Trampoline launched for ${request.ussdCode}")
+                } catch (e: Exception) {
+                    logger.e("Service", "Trampoline failed: ${e.message}")
                     scope.launch {
-                        ussdRepository.saveAndSendResult(
-                            request.executionId, "info",
-                            "TIER 2 timeout after 30s — running Tier 3 force-scan...", token
-                        )
+                        ussdRepository.saveAndSendResult(request.executionId, "error",
+                            "TIER 2 trampoline launch failed: ${e.message}", token)
                     }
+                    return@withContext
+                }
+            }
 
-                    // Ask accessibility service to proactively scan all open windows
-                    val a11yService = UssdAccessibilityService.instance
-                    if (a11yService != null) {
-                        withContext(Dispatchers.Main) {
-                            a11yService.forceCaptureFallback(request.executionId, token)
-                        }
+            ussdRepository.saveAndSendResult(request.executionId, "info",
+                "TIER 2: Dialer launched. Waiting up to 30s for Accessibility Service to capture response...", token)
+
+            // ─── TIER 3: Timeout → force-scan ─────────────────────────
+            delay(30_000L)
+
+            if (accessibilityStateManager.currentRequest.value?.executionId == request.executionId) {
+                logger.d("Service", "🔴 TIER 3: 30s timeout — force-scanning screen")
+                ussdRepository.saveAndSendResult(request.executionId, "info",
+                    "TIER 3: 30s elapsed with no Accessibility capture — running force screen scan...", token)
+
+                val a11y = UssdAccessibilityService.instance
+                withContext(Dispatchers.Main) {
+                    if (a11y != null) {
+                        a11y.forceCaptureFallback(request.executionId, token)
                     } else {
-                        // Accessibility Service not alive — report final timeout
-                        ussdRepository.saveAndSendResult(
-                            request.executionId, "timeout",
-                            "All 3 tiers failed. Accessibility Service is not running. " +
-                                    "The USSD code ${request.ussdCode} was dialed but the response could not be captured. " +
-                                    "Check the device screen manually.", token
-                        )
-                        accessibilityStateManager.clearSession()
+                        scope.launch {
+                            ussdRepository.saveAndSendResult(request.executionId, "failed",
+                                "All 3 tiers failed. Accessibility Service is not running. " +
+                                "Enable 'IoT USSD Scraper' in Settings → Accessibility.", token)
+                            accessibilityStateManager.clearSession()
+                        }
                     }
                 }
             }
         }
     }
 
-    private fun isAccessibilityServiceEnabled(): Boolean {
-        val enabled = Settings.Secure.getString(
-            contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        return enabled.contains(packageName, ignoreCase = true)
+    private fun isAccessibilityEnabled(): Boolean {
+        val services = Settings.Secure.getString(
+            contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+        return services.contains(packageName, ignoreCase = true)
     }
 
     private fun pushSimInfoToServer() {
@@ -224,7 +196,7 @@ class BackgroundUssdService : Service() {
             webSocketClient.sendPayload(gson.toJson(mapOf("type" to "DEVICE_INFO", "sims" to sims)))
             logger.d("Service", "SIM info pushed: $sims")
         } catch (e: Exception) {
-            logger.e("Service", "Failed to push SIM info", e)
+            logger.e("Service", "Failed to push SIM info: ${e.message}")
         }
     }
 
@@ -240,9 +212,9 @@ class BackgroundUssdService : Service() {
     private fun createNotification(): Notification {
         val channelId = "ussd_bg_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(channelId, "USSD Service", NotificationManager.IMPORTANCE_HIGH)
-            channel.setShowBadge(true)
-            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
+            val ch = NotificationChannel(channelId, "USSD Service", NotificationManager.IMPORTANCE_HIGH)
+            ch.setShowBadge(true)
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
         }
         return NotificationCompat.Builder(this, channelId)
             .setContentTitle("IoT SIM Manager Active")
