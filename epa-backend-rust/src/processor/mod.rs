@@ -1,6 +1,5 @@
 use regex::Regex;
 use crate::models::{Payment, PaymentMethod};
-use std::collections::HashMap;
 
 pub struct PaymentProcessor;
 

@@ -1,5 +1,5 @@
 use axum::{
-    extract::State,
+    extract::{State},
     Json, response::IntoResponse,
     http::StatusCode,
 };
@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use crate::gateway::{GatewayState};
 use crate::models::{UssdRequest, PaymentMethod, UssdScript};
 use std::sync::Arc;
+use mongodb::bson::doc;
 
 pub async fn list_devices(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let mut devs = Vec::new();
@@ -17,16 +18,13 @@ pub async fn list_devices(State(state): State<Arc<GatewayState>>) -> impl IntoRe
 }
 
 pub async fn trigger_ussd(
-    State(state): State<Arc<GatewayState>>,
-    Json(req): Json<UssdRequest>,
+    State(_state): State<Arc<GatewayState>>,
+    Json(_req): Json<UssdRequest>,
 ) -> impl IntoResponse {
-    let device_id = req.execution_id.split('_').last().unwrap_or("unknown"); // Simple mock logic
-    // In production, we'd look up which device is assigned to this ID
-    
-    // For now, assume execution_id contains the device_id or we have a target device param
-    // Let's assume a simplified POST body for the internal API
+    // let device_id = _req.execution_id.split('_').last().unwrap_or("unknown"); 
     StatusCode::OK
 }
+
 
 pub async fn get_payments(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let coll = state.db.db.collection::<Value>("payments");

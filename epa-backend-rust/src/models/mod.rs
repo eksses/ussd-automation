@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use mongodb::bson::oid::ObjectId;
-use std::collections::HashMap;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DeviceInfo {
@@ -17,19 +16,6 @@ pub struct SimInfo {
     pub slot: i32,
     pub carrier: String,
     pub number: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct UssdRequest {
-    pub execution_id: String,
-    pub ussd_code: String,
-    pub steps: Vec<String>,
-    pub timeout: Option<i64>,
-    pub sim_slot: Option<i32>,
-    pub grace_period_ms: Option<i64>,
-    pub step_cooldown_ms: Option<i64>,
-    pub step_input_delay_ms: Option<i64>,
-    pub tier2_timeout_ms: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

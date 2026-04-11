@@ -1,6 +1,6 @@
 use mongodb::{Client, Database, Collection};
 use mongodb::bson::{doc};
-use crate::models::{DeviceInfo, SmsLog, UssdRequest, UssdResponse, PaymentMethod, Payment};
+use crate::models::{DeviceInfo, SmsLog, UssdResponse, PaymentMethod, Payment};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use regex::Regex;

@@ -6,7 +6,7 @@ use futures_util::{sink::SinkExt, stream::StreamExt};
 use std::sync::Arc;
 use dashmap::DashMap;
 use tokio::sync::mpsc;
-use crate::models::{UssdRequest, DeviceInfo, SmsLog, UssdResponse};
+use crate::models::{DeviceInfo, SmsLog, UssdResponse};
 use crate::storage::DbState;
 use crate::processor::PaymentProcessor;
 
