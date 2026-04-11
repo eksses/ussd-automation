@@ -9,8 +9,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.*
-import okio.ByteString
-import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -21,11 +19,15 @@ class WebSocketClient @Inject constructor(
     private val logger: com.iot.simmanager.utils.AppLogger
 ) {
     private var webSocket: WebSocket? = null
-    
-    private val _requestsFlow = MutableSharedFlow<UssdRequest>()
+
+    /**
+     * Buffer of 64 — messages are stored even if nobody is collecting yet.
+     * MutableSharedFlow() with default 0 buffer silently drops messages via tryEmit().
+     */
+    private val _requestsFlow = MutableSharedFlow<UssdRequest>(extraBufferCapacity = 64)
     val requestsFlow: SharedFlow<UssdRequest> = _requestsFlow.asSharedFlow()
-    
-    private val _connectionState = MutableStateFlow<Boolean>(false)
+
+    private val _connectionState = MutableStateFlow(false)
     val connectionState = _connectionState.asStateFlow()
 
     fun connect(url: String, token: String) {
@@ -33,45 +35,65 @@ class WebSocketClient @Inject constructor(
             .url(url)
             .addHeader("Authorization", "Bearer $token")
             .build()
-            
+
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                logger.d("WebSocket", "Connected")
+                logger.d("WS", "✅ Connected to $url")
                 _connectionState.value = true
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                logger.d("WebSocket", "Message received: $text")
+                logger.d("WS", "📥 Raw message: $text")
+
                 try {
-                    val ussdRequest = gson.fromJson(text, UssdRequest::class.java)
-                    _requestsFlow.tryEmit(ussdRequest)
+                    val map = gson.fromJson(text, Map::class.java)
+
+                    // Only parse as UssdRequest if it has an execution_id field
+                    // This prevents DEVICE_STATUS / DEVICE_SIMS / etc from being parsed
+                    // as a garbage UssdRequest with null fields
+                    if (map.containsKey("execution_id") && map.containsKey("ussd_code")) {
+                        val req = gson.fromJson(text, UssdRequest::class.java)
+                        val emitted = _requestsFlow.tryEmit(req)
+                        if (!emitted) {
+                            logger.e("WS", "⚠️ requestsFlow buffer full — request dropped!")
+                        } else {
+                            logger.d("WS", "✅ Emitted request ${req.executionId} to flow")
+                        }
+                    } else {
+                        logger.d("WS", "Ignored non-USSD message (type=${map["type"] ?: "unknown"})")
+                    }
                 } catch (e: Exception) {
-                    logger.e("WebSocket", "Parse error", e)
+                    logger.e("WS", "Parse error: ${e.message}")
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                logger.d("WebSocket", "Closed: $reason")
+                logger.d("WS", "Closed: $reason")
                 _connectionState.value = false
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                logger.e("WebSocket", "Failed", t)
+                logger.e("WS", "❌ Connection failed: ${t.message}")
                 _connectionState.value = false
             }
         })
     }
 
     fun disconnect() {
-        webSocket?.close(1000, "User disconnected")
+        webSocket?.close(1000, "Service stopped")
         webSocket = null
         _connectionState.value = false
     }
 
-    fun sendPayload(json: String) {
-        if (_connectionState.value && webSocket != null) {
-            webSocket?.send(json)
-            logger.d("WebSocket", "Sent outbound payload")
+    fun sendPayload(json: String): Boolean {
+        return if (_connectionState.value && webSocket != null) {
+            val sent = webSocket?.send(json) ?: false
+            if (sent) logger.d("WS", "📤 Sent: $json")
+            else logger.e("WS", "📤 SEND FAILED (buffer full?): $json")
+            sent
+        } else {
+            logger.e("WS", "📤 Cannot send — not connected. json=$json")
+            false
         }
     }
 }
