@@ -1,0 +1,32 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-dark: #0f172a;
+  --surface: #1e293b;
+  --teal: #14b8a6;
+  --border: rgba(255, 255, 255, 0.08);
+}
+
+body {
+  @apply bg-[#0f172a] text-slate-200 antialiased selection:bg-teal-500/30;
+  font-family: 'Inter', sans-serif;
+}
+
+.glass {
+  @apply bg-slate-800/40 backdrop-blur-md border border-white/5;
+}
+
+.card-gradient {
+  background: linear-gradient(135deg, rgba(30, 41, 59, 0.8) 0%, rgba(15, 23, 42, 0.9) 100%);
+}
+
+.teal-glow {
+  box-shadow: 0 0 15px rgba(20, 184, 166, 0.15);
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar { width: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { @apply bg-slate-700/50 rounded-full; }
