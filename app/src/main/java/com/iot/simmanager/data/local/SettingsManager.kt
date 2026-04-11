@@ -20,7 +20,7 @@ class SettingsManager(private val context: Context) {
         val ENABLE_DEBUG_LOGS = booleanPreferencesKey("enable_debug_logs")
     }
 
-    val backendUrlFlow: Flow<String> = context.dataStore.data.map { it[BACKEND_URL] ?: "wss://example.com/ws" }
+    val backendUrlFlow: Flow<String> = context.dataStore.data.map { it[BACKEND_URL] ?: "ws://192.168.1.105:3000/ws" }
     val authTokenFlow: Flow<String> = context.dataStore.data.map { it[AUTH_TOKEN] ?: "" }
     val executionMethodFlow: Flow<String> = context.dataStore.data.map { it[EXECUTION_METHOD] ?: "ACCESSIBILITY" }
     val serviceEnabledFlow: Flow<Boolean> = context.dataStore.data.map { it[SERVICE_ENABLED] ?: true }
