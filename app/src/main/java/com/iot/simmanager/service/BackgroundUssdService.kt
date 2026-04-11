@@ -89,7 +89,7 @@ class BackgroundUssdService : Service() {
                     val rawUssd = request.ussdCode
                     val ussdUri = android.net.Uri.parse("tel:$rawUssd")
                     val ussdIntent = Intent(Intent.ACTION_CALL, ussdUri).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
 
                     logger.d("BackgroundService", "Firing ACCESSIBILITY dialer: $rawUssd")
