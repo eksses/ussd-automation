@@ -26,7 +26,7 @@ impl DbState {
 
     pub async fn refresh_methods(&self) -> mongodb::error::Result<()> {
         let coll: Collection<PaymentMethod> = self.db.collection("payment_methods");
-        let mut cursor = coll.find(None, None).await?;
+        let mut cursor = coll.find(doc! {}).await?;
         let mut new_methods = Vec::new();
         
         while let Some(method) = futures_util::stream::StreamExt::next(&mut cursor).await {
@@ -45,25 +45,25 @@ impl DbState {
         let coll: Collection<DeviceInfo> = self.db.collection("devices");
         let filter = doc! { "device_id": &info.device_id };
         let update = doc! { "$set": mongodb::bson::to_bson(&info)? };
-        coll.update_one(filter, update, mongodb::options::UpdateOptions::builder().upsert(true).build()).await?;
+        coll.update_one(filter, update).upsert(true).await?;
         Ok(())
     }
 
     pub async fn log_sms(&self, log: SmsLog) -> mongodb::error::Result<()> {
         let coll = self.db.collection("sms_logs");
-        coll.insert_one(log, None).await?;
+        coll.insert_one(log).await?;
         Ok(())
     }
 
     pub async fn log_ussd(&self, resp: UssdResponse) -> mongodb::error::Result<()> {
         let coll = self.db.collection("ussd_logs");
-        coll.insert_one(resp, None).await?;
+        coll.insert_one(resp).await?;
         Ok(())
     }
 
     pub async fn save_payment(&self, payment: Payment) -> mongodb::error::Result<()> {
         let coll = self.db.collection("payments");
-        coll.insert_one(payment, None).await?;
+        coll.insert_one(payment).await?;
         Ok(())
     }
 }

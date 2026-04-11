@@ -30,7 +30,7 @@ pub async fn trigger_ussd(
 
 pub async fn get_payments(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let coll = state.db.db.collection::<Value>("payments");
-    let mut cursor = coll.find(None, None).await.unwrap();
+    let mut cursor = coll.find(doc! {}).await.unwrap();
     let mut payments = Vec::new();
     while let Some(p) = futures_util::stream::StreamExt::next(&mut cursor).await {
         payments.push(p.unwrap());
@@ -43,14 +43,14 @@ pub async fn add_method(
     Json(method): Json<PaymentMethod>,
 ) -> impl IntoResponse {
     let coll = state.db.db.collection::<PaymentMethod>("payment_methods");
-    coll.insert_one(method, None).await.unwrap();
+    coll.insert_one(method).await.unwrap();
     let _ = state.db.refresh_methods().await;
     StatusCode::CREATED
 }
 
 pub async fn list_scripts(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
-    let mut cursor = coll.find(None, None).await.unwrap();
+    let mut cursor = coll.find(doc! {}).await.unwrap();
     let mut scripts = Vec::new();
     while let Some(s) = futures_util::stream::StreamExt::next(&mut cursor).await {
         scripts.push(s.unwrap());
