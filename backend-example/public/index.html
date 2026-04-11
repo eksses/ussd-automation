@@ -29,6 +29,13 @@
         <select id="deviceSelect">
             <option value="">-- Waiting for devices --</option>
         </select>
+        
+        <label>Target SIM Slot:</label>
+        <select id="simSlot">
+            <option value="">Default OS Setting</option>
+            <option value="0">SIM Slot 1</option>
+            <option value="1">SIM Slot 2</option>
+        </select>
 
         <label>USSD Code (e.g. *121#):</label>
         <input type="text" id="ussdCode" placeholder="*121#" value="*121#">
@@ -104,11 +111,15 @@
         const code = document.getElementById('ussdCode').value;
         const stepsRaw = document.getElementById('ussdSteps').value;
         const steps = stepsRaw ? stepsRaw.split(',').map(s => s.trim()) : [];
+        const simSlot = document.getElementById('simSlot').value;
+        
+        const reqBody = { device, ussd_code: code, steps };
+        if(simSlot !== "") reqBody.sim_slot = parseInt(simSlot);
 
         const res = await fetch('/api/trigger', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ device, ussd_code: code, steps })
+            body: JSON.stringify(reqBody)
         });
         
         const json = await res.json();

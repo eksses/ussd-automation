@@ -61,7 +61,7 @@ app.post('/api/ussd/response', (req, res) => {
 
 // API triggered by the UI to send USSD to a device
 app.post('/api/trigger', (req, res) => {
-    const { device, ussd_code, steps, timeout } = req.body;
+    const { device, ussd_code, steps, timeout, sim_slot } = req.body;
     
     const targetWs = connectedDevices.get(device);
     if (!targetWs) {
@@ -72,10 +72,12 @@ app.post('/api/trigger', (req, res) => {
         execution_id: "exec_" + Date.now(),
         ussd_code,
         steps: steps || [],
+        sim_slot: sim_slot !== undefined ? parseInt(sim_slot) : null,
         timeout: timeout || 15000
     };
 
     targetWs.send(JSON.stringify(payload));
+    console.log(`[->] Sending payload to Android Device (${device}):`, JSON.stringify(payload, null, 2));
     broadcastToDashboards({ type: 'LOG', message: `Sent payload to ${device}: ${JSON.stringify(payload)}` });
     
     res.json({ success: true, payload });
@@ -94,6 +96,18 @@ function broadcastToDashboards(data) {
 }
 
 const PORT = 3000;
-server.listen(PORT, () => {
+server.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 Master Backend listening on http://localhost:${PORT}`);
+    console.log(`📱 Type this on your Android URL: ws://<YOUR_LOCAL_WIFI_IP>:${PORT}/ws`);
+    
+    // Print local IPs
+    const { networkInterfaces } = require('os');
+    const nets = networkInterfaces();
+    for (const name of Object.keys(nets)) {
+        for (const net of nets[name]) {
+            if (net.family === 'IPv4' && !net.internal) {
+                console.log(`   -> Target IP over WiFi: ws://${net.address}:${PORT}/ws`);
+            }
+        }
+    }
 });
