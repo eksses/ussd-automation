@@ -197,17 +197,17 @@ class UssdAccessibilityService : AccessibilityService() {
             // Lock — prevents any re-entry until we confirm delivery
             stateManager.markStepInFlight()
 
-            // Use step_cooldown_ms from payload (default 2000ms)
+            // Use step_cooldown_ms from payload or App Settings
             // Blocks events while the dialog animates to next state
-            val cooldown = activeRequest.stepCooldownMs ?: 2000L
+            val cooldown = activeRequest.stepCooldownMs ?: settingsManager.stepCooldownMsFlow.first()
             stepCooldownUntil = SystemClock.elapsedRealtime() + cooldown
 
             val entered = enterText(root, nextStep)
 
             if (entered) {
-                // Use step_input_delay_ms from payload (default 300ms)
+                // Use step_input_delay_ms from payload or App Settings
                 // Waits for UI to register input before clicking Send
-                val inputDelay = activeRequest.stepInputDelayMs ?: 300L
+                val inputDelay = activeRequest.stepInputDelayMs ?: settingsManager.stepInputDelayMsFlow.first()
                 scope.launch {
                     delay(inputDelay)
                     // Re-read root since time has passed

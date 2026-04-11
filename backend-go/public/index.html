@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>IoT SIM Command Center</title>
+<title>Eksses Payment api {EPA}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
@@ -132,7 +132,7 @@
 <body>
 
 <header>
-  <div class="logo">IoT SIM <span>Command Center</span></div>
+  <div class="logo">Eksses Payment api <span>{EPA}</span></div>
   <div class="ws-status">
     <div class="dot" id="wsDot"></div>
     <span id="wsLabel">Connecting…</span>
@@ -265,9 +265,10 @@
 
 <script>
   // ── State ──────────────────────────────────────────────────────────────────
-  const deviceSims = {};       // device → sims[]
-  const execRows   = {};       // executionId → tr element
-  const devices    = new Set();
+  const devices = new Set();
+  const deviceSims = {};
+  const execRows = {};
+  const smsStore = new Map(); // Keyed by hash(sender+body+timestamp)
   let selectedDevice = null;
   let firstExec = true;
   let smsCount = 0;
@@ -358,6 +359,14 @@
 
   // ── SMS ────────────────────────────────────────────────────────────────────
   function handleSms(d, ts) {
+    const sender = d.sender || 'Unknown';
+    const body = d.body || '';
+    const rawTs = d.timestamp || Date.now();
+    const hash = `${sender}|${body}|${rawTs}`;
+
+    if (smsStore.has(hash)) return; // DEDUP
+    smsStore.set(hash, true);
+
     smsCount++;
     const badge = document.getElementById('smsBadge');
     badge.style.display = 'inline';
@@ -367,10 +376,10 @@
     if (container.querySelector('.empty-state')) container.innerHTML = '';
     const el = document.createElement('div');
     el.className = 'sms-entry';
-    el.innerHTML = `<div class="sms-from">${d.sender||'Unknown'} <span class="sms-time">${ts}</span></div>
-                    <div class="sms-body">${escHtml(d.body||'')}</div>`;
+    el.innerHTML = `<div class="sms-from">${sender} <span class="sms-time">${ts}</span></div>
+                    <div class="sms-body">${escHtml(body)}</div>`;
     container.prepend(el);
-    logEvent('warning', d.device||'', `SMS from ${d.sender}: ${(d.body||'').slice(0,80)}`, ts);
+    logEvent('warning', d.device||'', `SMS from ${sender}: ${body.slice(0,80)}`, ts);
   }
 
   // ── Log feed ───────────────────────────────────────────────────────────────

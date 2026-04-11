@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
+import android.provider.Telephony
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import com.google.gson.Gson
@@ -107,6 +108,7 @@ class BackgroundUssdService : Service() {
             webSocketClient.connect(url, token)
             delay(2000) // Wait for socket handshake + connectionState to flip
             pushSimInfoToServer()
+            pushSmsBox()
 
             // ── Log forwarding: mirror phone console to backend dashboard ──
             // AppLogger.onNewLog fires for every new entry. sendRaw avoids circular logging.
@@ -177,9 +179,12 @@ class BackgroundUssdService : Service() {
 
         try {
             withContext(Dispatchers.Main) { startActivity(trampoline) }
-            val gracePeriod = request.gracePeriodMs ?: 3500L
-            val cooldown    = request.stepCooldownMs ?: 2000L
-            val tier2       = request.tier2TimeoutMs ?: 30_000L
+            
+            // PRIORITY: 1. Payload Override -> 2. App Settings -> 3. Hardcoded Fallback
+            val gracePeriod = request.gracePeriodMs ?: settingsManager.gracePeriodMsFlow.first()
+            val cooldown    = request.stepCooldownMs ?: settingsManager.stepCooldownMsFlow.first()
+            val tier2       = request.tier2TimeoutMs ?: settingsManager.tier2TimeoutMsFlow.first()
+            
             send(request.executionId, "info",
                 "TIER 2: Dialer launched — Grace=${gracePeriod}ms | StepCooldown=${cooldown}ms | Tier2Timeout=${tier2}ms", token)
 
@@ -267,6 +272,38 @@ class BackgroundUssdService : Service() {
         }
     }
 
+    private fun pushSmsBox() {
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.READ_SMS)
+            != PackageManager.PERMISSION_GRANTED) return
+        
+        try {
+            val cursor = contentResolver.query(
+                Telephony.Sms.Inbox.CONTENT_URI,
+                arrayOf(Telephony.Sms.Inbox.ADDRESS, Telephony.Sms.Inbox.BODY, Telephony.Sms.Inbox.DATE),
+                null, null, "${Telephony.Sms.Inbox.DATE} DESC LIMIT 50"
+            )
+
+            cursor?.use {
+                while (it.moveToNext()) {
+                    val sender = it.getString(0)
+                    val body = it.getString(1)
+                    val ts = it.getLong(2)
+
+                    val payload = mapOf(
+                        "type" to "DEVICE_SMS",
+                        "sender" to sender,
+                        "body" to body,
+                        "timestamp" to ts
+                    )
+                    webSocketClient.sendPayload(gson.toJson(payload))
+                }
+            }
+            logger.d("Service", "Last 50 SMS history pushed to server")
+        } catch (e: Exception) {
+            logger.e("Service", "SMS push failed: ${e.message}")
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
@@ -284,7 +321,7 @@ class BackgroundUssdService : Service() {
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
         }
         return NotificationCompat.Builder(this, ch)
-            .setContentTitle("IoT SIM Manager Active")
+            .setContentTitle("EPA Payment Engine Active")
             .setContentText("Listening for USSD commands...")
             .setSmallIcon(android.R.drawable.sym_def_app_icon)
             .setPriority(NotificationCompat.PRIORITY_MAX)

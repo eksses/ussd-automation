@@ -19,6 +19,11 @@ class WebSocketClient @Inject constructor(
     private val logger: com.iot.simmanager.utils.AppLogger
 ) {
     private var webSocket: WebSocket? = null
+    private var lastUrl: String? = null
+    private var lastToken: String? = null
+    private var isDisconnectionIntentional = false
+    private var reconnectAttempt = 0
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
 
     /**
      * Buffer of 64 — messages are stored even if nobody is collecting yet.
@@ -31,6 +36,10 @@ class WebSocketClient @Inject constructor(
     val connectionState = _connectionState.asStateFlow()
 
     fun connect(url: String, token: String) {
+        lastUrl = url
+        lastToken = token
+        isDisconnectionIntentional = false
+        
         val request = Request.Builder()
             .url(url)
             .addHeader("Authorization", "Bearer $token")
@@ -40,6 +49,7 @@ class WebSocketClient @Inject constructor(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 logger.d("WS", "✅ Connected to $url")
                 _connectionState.value = true
+                reconnectAttempt = 0
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -70,16 +80,42 @@ class WebSocketClient @Inject constructor(
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 logger.d("WS", "Closed: $reason")
                 _connectionState.value = false
+                if (!isDisconnectionIntentional) triggerReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 logger.e("WS", "❌ Connection failed: ${t.message}")
                 _connectionState.value = false
+                if (!isDisconnectionIntentional) triggerReconnect()
             }
         })
     }
 
+    private fun triggerReconnect() {
+        val url = lastUrl ?: return
+        val token = lastToken ?: return
+
+        reconnectAttempt++
+        val backoff = when (reconnectAttempt) {
+            1 -> 2000L
+            2 -> 4000L
+            3 -> 8000L
+            4 -> 16000L
+            else -> 30000L
+        }
+
+        logger.w("WS", "🔄 Reconnecting in ${backoff/1000}s... (Attempt $reconnectAttempt)")
+        
+        scope.launch {
+            kotlinx.coroutines.delay(backoff)
+            if (!connectionState.value && !isDisconnectionIntentional) {
+                connect(url, token)
+            }
+        }
+    }
+
     fun disconnect() {
+        isDisconnectionIntentional = true
         webSocket?.close(1000, "Service stopped")
         webSocket = null
         _connectionState.value = false

@@ -132,8 +132,8 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("IoT SIM Manager", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Teal)
-                            Text("Command & Configuration", fontSize = 11.sp, color = TextDim)
+                            Text("Eksses Payment api", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Teal)
+                            Text("EPA Gateway • Samir Bhuiyan", fontSize = 11.sp, color = TextDim)
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -273,17 +273,9 @@ fun DashboardTab(vm: AppViewModel, context: android.content.Context, permsOk: Bo
             QuickToggle("Screen Always On", "Keeps display lit while service runs", screenOn) {
                 vm.save { setScreenAlwaysOn(it) }
             }
-            Divider(color = BorderCol, modifier = Modifier.padding(vertical = 8.dp))
             QuickToggle("Debug Logging", "Record all internal events to console", debugOn) {
                 vm.toggleDebugLogs(it)
             }
-            Divider(color = BorderCol, modifier = Modifier.padding(vertical = 8.dp))
-            QuickToggle(
-                "Accessibility Engine",
-                if (method == "ACCESSIBILITY") "ON — captures USSD via Accessibility Service (recommended)"
-                else "OFF — silent Telephony API only (may fail on multi-step USSD)",
-                method == "ACCESSIBILITY"
-            ) { on -> vm.save { setExecutionMethod(if (on) "ACCESSIBILITY" else "TELEPHONY") } }
         }
 
         CardSection("🔧 System Settings") {
@@ -294,6 +286,15 @@ fun DashboardTab(vm: AppViewModel, context: android.content.Context, permsOk: Bo
             BtnRow("Accessibility Services") {
                 context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
+        }
+
+        Spacer(Modifier.height(24.dp))
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("Eksses Payment api {EPA}", fontSize = 11.sp, color = TextMuted)
+            Text("Developer: Samir Bhuiyan | v1.0.0", fontSize = 10.sp, color = TextMuted)
         }
     }
 }

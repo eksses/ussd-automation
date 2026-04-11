@@ -85,7 +85,7 @@ func main() {
 	// Print available local IPs
 	printLocalIPs()
 
-	fmt.Println("🚀 Go Master Backend listening on http://0.0.0.0:3000")
+	log.Println("🚀 Eksses Payment api {EPA} listening on http://0.0.0.0:3000")
 	log.Fatal(http.ListenAndServe("0.0.0.0:3000", nil))
 }
 
