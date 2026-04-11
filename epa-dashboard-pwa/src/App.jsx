@@ -38,8 +38,8 @@ const App = () => {
 
   if (!isLogin) {
     return (
-      <div className="min-h-screen flex items-center justify-center p-6 card-gradient">
-        <div className="w-full max-max-w-md glass p-8 rounded-3xl teal-glow animate-in fade-in slide-in-from-bottom-8 duration-700">
+      <div className="min-h-screen flex items-center justify-center p-6 bg-card-gradient">
+        <div className="w-full max-w-md glass p-8 rounded-3xl teal-glow animate-in fade-in slide-in-from-bottom-8 duration-700">
           <div className="flex flex-col items-center mb-8">
             <div className="w-16 h-16 bg-teal-500/20 rounded-2xl flex items-center justify-center mb-4">
               <Shield className="text-teal-400 w-8 h-8" />
@@ -103,9 +103,12 @@ const App = () => {
           <div className="p-4 rounded-2xl bg-slate-900/30 border border-white/5">
             <div className="flex items-center gap-3 mb-2">
               <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-teal-500 animate-pulse' : 'bg-red-500'}`} />
-              <span className="text-xs font-medium">{isConnected ? 'Server Online' : 'Connecting...'}</span>
+              <span className="text-xs font-medium">{isConnected ? 'System Online' : 'Connecting...'}</span>
             </div>
-            <p className="text-[10px] text-slate-500">Rust Core v1.0 • Node PWA v1.0</p>
+            <p className="text-[10px] text-slate-500 truncate mb-1" title={import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000'}>
+              Target: {import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000'}
+            </p>
+            <p className="text-[10px] text-slate-500">Rust Core v1.1 • Node PWA v1.1</p>
           </div>
         </div>
       </div>

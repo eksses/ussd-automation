@@ -10,10 +10,11 @@ use crate::models::{DeviceInfo, SmsLog, UssdResponse};
 use crate::storage::DbState;
 use crate::processor::PaymentProcessor;
 
-pub type DeviceRegistry = Arc<DashMap<String, mpsc::UnboundedSender<Message>>>;
+pub type ConnectionMap = Arc<DashMap<String, mpsc::UnboundedSender<Message>>>;
 
 pub struct GatewayState {
-    pub devices: DeviceRegistry,
+    pub devices: ConnectionMap,
+    pub ui_connections: ConnectionMap,
     pub db: Arc<DbState>,
 }
 
@@ -27,10 +28,20 @@ pub async fn device_handler(
         .map(|s| s.replace("Bearer ", ""))
         .unwrap_or_else(|| format!("unknown-{}", uuid::Uuid::new_v4()));
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state, device_id))
+    println!("[+] Device connecting: {}", device_id);
+    ws.on_upgrade(move |socket| handle_device_socket(socket, state, device_id))
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>, device_id: String) {
+pub async fn ui_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<GatewayState>>,
+) -> impl IntoResponse {
+    let ui_id = format!("ui-{}", uuid::Uuid::new_v4());
+    println!("[+] UI Dashboard connecting: {}", ui_id);
+    ws.on_upgrade(move |socket| handle_ui_socket(socket, state, ui_id))
+}
+
+async fn handle_device_socket(socket: WebSocket, state: Arc<GatewayState>, device_id: String) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
 
@@ -64,6 +75,35 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>, device_id: S
 
     state.devices.remove(&device_id);
     println!("[-] Device disconnected: {}", device_id);
+}
+
+async fn handle_ui_socket(socket: WebSocket, state: Arc<GatewayState>, ui_id: String) {
+    let (mut sender, mut receiver) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+
+    state.ui_connections.insert(ui_id.clone(), tx);
+
+    let mut send_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if sender.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut recv_task = tokio::spawn(async move {
+        while let Some(Ok(_)) = receiver.next().await {
+            // UI doesn't send much yet, just keep alive
+        }
+    });
+
+    tokio::select! {
+        _ = (&mut send_task) => recv_task.abort(),
+        _ = (&mut recv_task) => send_task.abort(),
+    };
+
+    state.ui_connections.remove(&ui_id);
+    println!("[-] UI Dashboard disconnected: {}", ui_id);
 }
 
 async fn process_device_message(state: &GatewayState, device_id: &str, text: &str) {
@@ -105,5 +145,11 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
                 let _ = state.db.log_ussd(resp).await;
             }
         }
+    }
+
+    // Broadcast event to all connected UI dashboards
+    let broadcast_msg = Message::Text(text.to_string());
+    for ui in state.ui_connections.iter() {
+        let _ = ui.value().send(broadcast_msg.clone());
     }
 }
