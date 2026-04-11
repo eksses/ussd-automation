@@ -1,30 +1,35 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap');
 
-:root {
-  --bg-dark: #0f172a;
-  --surface: #1e293b;
-  --teal: #14b8a6;
-  --border: rgba(255, 255, 255, 0.08);
+@theme {
+  --color-bg-dark: #0f172a;
+  --color-surface: #1e293b;
+  --color-teal-primary: #14b8a6;
+  --color-border-subtle: rgba(255, 255, 255, 0.08);
+  
+  --font-inter: "Inter", sans-serif;
 }
 
-body {
-  @apply bg-[#0f172a] text-slate-200 antialiased selection:bg-teal-500/30;
-  font-family: 'Inter', sans-serif;
+@layer base {
+  body {
+    @apply bg-[#0f172a] text-slate-200 antialiased selection:bg-teal-500/30 font-inter;
+  }
 }
 
-.glass {
-  @apply bg-slate-800/40 backdrop-blur-md border border-white/5;
+@layer components {
+  .glass {
+    @apply bg-slate-800/40 backdrop-blur-md border border-white/5;
+  }
+
+  .card-gradient {
+    background: linear-gradient(135deg, rgba(30, 41, 59, 0.8) 0%, rgba(15, 23, 42, 0.9) 100%);
+  }
+
+  .teal-glow {
+    box-shadow: 0 0 15px rgba(20, 184, 166, 0.15);
+  }
 }
 
-.card-gradient {
-  background: linear-gradient(135deg, rgba(30, 41, 59, 0.8) 0%, rgba(15, 23, 42, 0.9) 100%);
-}
-
-.teal-glow {
-  box-shadow: 0 0 15px rgba(20, 184, 166, 0.15);
-}
 
 /* Custom scrollbar */
 ::-webkit-scrollbar { width: 5px; }
