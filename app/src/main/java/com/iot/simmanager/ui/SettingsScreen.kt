@@ -42,8 +42,14 @@ class SettingsViewModel @Inject constructor(
     val authTokenFlow = settingsManager.authTokenFlow
     val serviceEnabledFlow = settingsManager.serviceEnabledFlow
     val enableDebugLogsFlow = settingsManager.enableDebugLogsFlow
+    val executionMethodFlow = settingsManager.executionMethodFlow
+    
     val connectionState = webSocketClient.connectionState
     val logs = appLogger.logs
+
+    fun updateExecutionMethod(method: String) = viewModelScope.launch {
+        settingsManager.setExecutionMethod(method)
+    }
 
     fun updateBackendUrl(url: String) = viewModelScope.launch {
         settingsManager.saveBackendUrl(url)
@@ -127,6 +133,31 @@ fun SettingsScreen(
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
                     Text("Crucial permissions are missing. App will not function.", modifier = Modifier.padding(16.dp))
                 }
+            } else {
+                // Dynamically fetch SIM hardware when permissions are granted
+                var simCards by remember { mutableStateOf<List<String>>(emptyList()) }
+                LaunchedEffect(Unit) {
+                    try {
+                        val subManager = context.getSystemService(android.content.Context.TELEPHONY_SUBSCRIPTION_SERVICE) as android.telephony.SubscriptionManager
+                        val subs = subManager.activeSubscriptionInfoList
+                        simCards = subs?.map { "SIM ${it.simSlotIndex}: ${it.carrierName}" } ?: emptyList()
+                    } catch (e: SecurityException) {
+                        simCards = listOf("Permission denied reading SIM array")
+                    }
+                }
+                
+                Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("Hardware Detected:", style = MaterialTheme.typography.labelSmall)
+                        if (simCards.isEmpty()) {
+                            Text("No SIM hardware found or single SIM device.", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            simCards.forEach { simName ->
+                                Text("✅ $simName", color = Color(0xFF64FFDA), style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                }
             }
 
             OutlinedTextField(
@@ -146,6 +177,27 @@ fun SettingsScreen(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Enable Background Logs")
                 Switch(checked = isLoggingEnabled, onCheckedChange = { viewModel.toggleDebugLogs(it) })
+            }
+
+            val executionMethod by viewModel.executionMethodFlow.collectAsState(initial = "TELEPHONY")
+            Row(
+                modifier = Modifier.fillMaxWidth(), 
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Execution Engine")
+                    Text(
+                        if (executionMethod == "TELEPHONY") "Silent API (Fast)" else "Accessibility Bot (Deep)",
+                        style = MaterialTheme.typography.bodySmall, color = Color.Gray
+                    )
+                }
+                Switch(
+                    checked = executionMethod == "ACCESSIBILITY",
+                    onCheckedChange = { 
+                        viewModel.updateExecutionMethod(if (it) "ACCESSIBILITY" else "TELEPHONY") 
+                    }
+                )
             }
 
             Button(

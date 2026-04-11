@@ -67,4 +67,11 @@ class WebSocketClient @Inject constructor(
         webSocket = null
         _connectionState.value = false
     }
+
+    fun sendPayload(json: String) {
+        if (_connectionState.value && webSocket != null) {
+            webSocket?.send(json)
+            logger.d("WebSocket", "Sent outbound payload")
+        }
+    }
 }
