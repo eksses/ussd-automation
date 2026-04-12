@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { ShieldCheck, LayoutGrid, ArrowRightLeft, Smartphone, Key, Terminal, Wifi, WifiOff } from 'lucide-react';
+import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { ShieldCheck } from 'lucide-react';
 import useStore from './store/useStore';
 import Sidebar from './components/layout/Sidebar';
 import BottomDock from './components/layout/BottomDock';
@@ -12,12 +13,58 @@ import Developers from './components/Developers';
 import Debug from './components/Debug';
 
 const App = () => {
-  const [activeTab, setActiveTab] = useState('dashboard');
-  const [isLogin, setIsLogin] = useState(false);
+  const [isLogin, setIsLogin] = useState(!!localStorage.getItem('token'));
   const [auth, setAuth] = useState({ user: '', pass: '' });
   const [loading, setLoading] = useState(false);
-  
-  const { isConnected, setConnected, addLog, setDevices, devices } = useStore();
+  const { 
+    isConnected, 
+    setConnected, 
+    addLog, 
+    setDevices, 
+    setPayments, 
+    setScripts, 
+    setCredentials,
+    setSyncing
+  } = useStore();
+
+  const globalSync = async () => {
+    const token = localStorage.getItem('token');
+    if (!token) return;
+
+    setSyncing(true);
+    const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+    const headers = { 'Authorization': `Bearer ${token}` };
+
+    try {
+      const [pRes, dRes, sRes, cRes] = await Promise.all([
+        fetch(`${baseUrl}/api/payments`, { headers }),
+        fetch(`${baseUrl}/api/devices`, { headers }),
+        fetch(`${baseUrl}/api/methods`, { headers }),
+        fetch(`${baseUrl}/api/credentials`, { headers }).catch(() => null) 
+      ]);
+
+      if (pRes.ok) {
+        const pData = await pRes.json();
+        setPayments([...pData].reverse());
+      }
+      if (dRes.ok) {
+        const dData = await dRes.json();
+        setDevices(Array.isArray(dData) ? dData : []);
+      }
+      if (sRes.ok) {
+        const sData = await sRes.json();
+        setScripts(Array.isArray(sData) ? sData : []);
+      }
+      if (cRes && cRes.ok) {
+        const cData = await cRes.json();
+        setCredentials(cData);
+      }
+    } catch (err) {
+      console.error("Master Sync Failure", err);
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -44,60 +91,58 @@ const App = () => {
   };
 
   useEffect(() => {
+    if (isLogin) globalSync();
+  }, [isLogin]);
+
+  useEffect(() => {
     const wsUrl = import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000';
     const ws = new WebSocket(`${wsUrl}/ui`);
-    
     ws.onopen = () => setConnected(true);
     ws.onclose = () => setConnected(false);
-    
     ws.onmessage = (e) => {
       try {
         const data = JSON.parse(e.data);
-        
-        // Live Heartbeat Handlers with functional updates to avoid dependency churn
         if (data.type === 'DEVICE_ONLINE') {
-          setDevices(prev => prev.includes(data.device_id) ? prev : [...prev, data.device_id]);
+          setDevices(prev => (prev.includes(data.device_id) ? prev : [...prev, data.device_id]));
         } else if (data.type === 'DEVICE_OFFLINE') {
           setDevices(prev => prev.filter(id => id !== data.device_id));
         }
-
         addLog(data);
       } catch (err) {
-        console.error("Link error:", err);
+        console.error('Link error:', err);
       }
     };
-
     return () => ws.close();
   }, [setConnected, setDevices, addLog]);
 
   if (!isLogin) {
     return (
-      <div className="min-h-screen bg-[var(--subtle-gray)] flex items-center justify-center p-6">
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="w-full max-w-[380px] animate-in fade-in zoom-in-95 duration-700">
            <div className="text-center mb-10">
-              <div className="w-14 h-14 bg-[var(--core-navy)] rounded-2xl mx-auto flex items-center justify-center text-white mb-5 shadow-xl">
-                <ShieldCheck size={28} strokeWidth={2.5} />
+              <div className="w-14 h-14 bg-slate-900 rounded-2xl mx-auto flex items-center justify-center text-white mb-5 shadow-xl shadow-slate-200">
+                <ShieldCheck size={28} strokeWidth={2} />
               </div>
-              <h1 className="text-2xl font-black tracking-tighter text-[var(--core-navy)] uppercase">Eksses Gate</h1>
-              <p className="label-micro mt-2">Enterprise Protocol Access</p>
+              <h1 className="text-2xl font-bold tracking-tight text-slate-900">Eksses gate</h1>
+              <p className="label-micro mt-2">Enterprise protocol access</p>
            </div>
 
            <div className="native-surface">
-             <form onSubmit={handleLogin} className="space-y-5">
+             <form onSubmit={handleLogin} className="space-y-6">
                 <div className="space-y-2">
-                  <label className="label-micro">Account Identity</label>
+                  <label className="label-micro lowercase first-letter:uppercase">Account identity</label>
                   <input 
-                    className="w-full bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 text-[11px] font-bold focus:border-[var(--action-blue)] focus:bg-white outline-none transition-all uppercase"
+                    className="w-full bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 text-xs font-bold focus:border-slate-900 focus:bg-white outline-none transition-all uppercase placeholder:opacity-30"
                     placeholder="ADMIN"
                     value={auth.user}
                     onChange={e => setAuth({...auth, user: e.target.value})}
                   />
                 </div>
                 <div className="space-y-2">
-                  <label className="label-micro">Gateway Password</label>
+                  <label className="label-micro lowercase first-letter:uppercase">Gateway password</label>
                   <input 
                     type="password"
-                    className="w-full bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 text-[11px] font-bold focus:border-[var(--action-blue)] focus:bg-white outline-none transition-all"
+                    className="w-full bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 text-xs font-bold focus:border-slate-900 focus:bg-white outline-none transition-all placeholder:opacity-30"
                     placeholder="••••••••"
                     value={auth.pass}
                     onChange={e => setAuth({...auth, pass: e.target.value})}
@@ -106,15 +151,11 @@ const App = () => {
                 <button 
                   type="submit"
                   disabled={loading}
-                  className="w-full btn-primary disabled:opacity-50 mt-4"
+                  className="w-full btn-primary mt-4"
                 >
-                  {loading ? 'INITIALIZING...' : 'AUTHORIZE SESSION'}
+                  {loading ? 'Initializing session...' : 'Authorize login'}
                 </button>
              </form>
-           </div>
-           
-           <div className="mt-12 text-center">
-              <p className="text-[10px] font-bold text-slate-300 uppercase tracking-widest">Eksses v1.2 / SaaS Production</p>
            </div>
         </div>
       </div>
@@ -122,42 +163,46 @@ const App = () => {
   }
 
   return (
-    <div className="flex min-h-screen bg-[var(--subtle-gray)]">
-      <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
-      
-      <main className="flex-1 flex flex-col pb-24 lg:pb-0 overflow-hidden">
-        {/* SaaS Viewport Header */}
-        <header className="h-16 lg:h-20 bg-white border-b border-[var(--border-subtle)] flex items-center justify-between px-6 lg:px-10 sticky top-0 z-40 w-full shrink-0">
-           <div className="flex items-center gap-3">
-              <h2 className="text-lg font-black tracking-tighter text-[var(--core-navy)] uppercase">{activeTab}</h2>
-              <div className="w-1 h-1 rounded-full bg-slate-200" />
-              <span className="label-micro opacity-40">Network Command</span>
-           </div>
+    <Router>
+      <div className="flex min-h-screen bg-slate-50">
+        <Sidebar />
+        
+        <main className="flex-1 flex flex-col pb-24 lg:pb-0 overflow-hidden">
+          <header className="h-16 lg:h-20 bg-white border-b border-slate-100 flex items-center justify-between px-6 lg:px-10 sticky top-0 z-40 w-full shrink-0">
+             <div className="flex items-center gap-3">
+                <h2 className="text-sm font-bold tracking-tight text-slate-900 uppercase">Gateway terminal</h2>
+                <div className="w-1 h-1 rounded-full bg-slate-200" />
+                <span className="label-micro opacity-40 lowercase first-letter:uppercase">Network command</span>
+             </div>
 
-           <div className="flex items-center gap-4">
-              <div className="hidden sm:flex items-center gap-2 bg-slate-50 border border-slate-100 px-3 py-1.5 rounded-full">
-                <div className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-[var(--success)] animate-pulse' : 'bg-[var(--error)]'}`} />
-                <span className="text-[9px] font-black uppercase text-slate-500">
-                  {isConnected ? 'Pulse Nominal' : 'Link Interrupted'}
-                </span>
-              </div>
-           </div>
-        </header>
+             <div className="flex items-center gap-4">
+                <div className="hidden sm:flex items-center gap-2 bg-slate-50 border border-slate-100 px-3 py-1.5 rounded-full">
+                  <div className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.4)]' : 'bg-red-500'}`} />
+                  <span className="text-[9px] font-bold uppercase text-slate-500 tracking-widest">
+                    {isConnected ? 'Pulse Nominal' : 'Link offline'}
+                  </span>
+                </div>
+             </div>
+          </header>
 
-        {/* Scalable Activity Surface */}
-        <section className="p-6 lg:p-10 max-w-7xl mx-auto w-full flex-1 overflow-y-auto">
-          {activeTab === 'dashboard' && <Dashboard />}
-          {activeTab === 'transactions' && <Transactions />}
-          {activeTab === 'fleet' && <Fleet />}
-          {activeTab === 'scripts' && <Scripts />}
-          {activeTab === 'registry' && <Registry />}
-          {activeTab === 'developer' && <Developers />}
-          {activeTab === 'debug' && <Debug />}
-        </section>
+          <section className="p-6 lg:p-10 max-w-7xl mx-auto w-full flex-1 overflow-y-auto">
+            <Routes>
+              <Route path="/" element={<Dashboard />} />
+              <Route path="/dashboard" element={<Dashboard />} />
+              <Route path="/transactions" element={<Transactions />} />
+              <Route path="/fleet" element={<Fleet />} />
+              <Route path="/scripts" element={<Scripts />} />
+              <Route path="/registry" element={<Registry />} />
+              <Route path="/developer" element={<Developers />} />
+              <Route path="/debug" element={<Debug />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </section>
 
-        <BottomDock activeTab={activeTab} setActiveTab={setActiveTab} />
-      </main>
-    </div>
+          <BottomDock />
+        </main>
+      </div>
+    </Router>
   );
 };
 

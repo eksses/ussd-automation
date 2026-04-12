@@ -75,6 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/scripts", get(api::list_scripts).post(api::save_script))
         .route("/api/trigger", post(api::trigger_script))
         .route("/api/verify", post(api::verify_payment))
+        .route("/api/credentials", get(api::get_credentials))
         
         // Middlewares
         .layer(

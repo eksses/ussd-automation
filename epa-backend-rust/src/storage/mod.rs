@@ -66,7 +66,10 @@ impl DbState {
         let coll: Collection<DeviceInfo> = self.db.collection("devices");
         let filter = doc! { "device_id": &info.device_id };
         let update = doc! { "$set": mongodb::bson::to_bson(&info)? };
-        coll.update_one(filter, update).upsert(true).await?;
+        if let Err(e) = coll.update_one(filter, update).upsert(true).await {
+            tracing::error!("Failed to save device info: {}", e);
+            return Err(e);
+        }
         Ok(())
     }
 
