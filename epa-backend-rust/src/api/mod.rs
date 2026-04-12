@@ -5,7 +5,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use crate::gateway::{GatewayState};
-use crate::models::{UssdRequest, PaymentMethod, UssdScript, TriggerRequest};
+use crate::models::{PaymentMethod, UssdScript, TriggerRequest};
 use axum::extract::ws::Message;
 use std::sync::Arc;
 use mongodb::bson::doc;
@@ -28,7 +28,7 @@ pub async fn trigger_script(
     // 1. Load from DB if script_id provided
     if let Some(sid) = req.script_id {
         let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
-        if let Ok(Some(s)) = coll.find_one(doc! { "_id": sid }, None).await {
+        if let Ok(Some(s)) = coll.find_one(doc! { "_id": sid }).await {
             final_ussd = s.ussd_code;
             final_steps = s.steps;
         }
@@ -113,18 +113,18 @@ pub async fn save_script(
     let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
     
     if let Some(id) = script.id {
-        coll.replace_one(doc! { "_id": id }, script, None).await.unwrap();
+        coll.replace_one(doc! { "_id": id }, script).await.unwrap();
         StatusCode::OK
     } else {
         script.id = Some(mongodb::bson::oid::ObjectId::new());
-        coll.insert_one(script, None).await.unwrap();
+        coll.insert_one(script).await.unwrap();
         StatusCode::CREATED
     }
 }
 
 pub async fn list_scripts(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
-    let mut cursor = coll.find(doc! {}, None).await.unwrap();
+    let mut cursor = coll.find(doc! {}).await.unwrap();
     let mut scripts = Vec::new();
     while let Some(s) = futures_util::stream::StreamExt::next(&mut cursor).await {
         scripts.push(s.unwrap());

@@ -3,7 +3,7 @@ use mongodb::bson::{doc};
 use crate::models::{DeviceInfo, SmsLog, UssdResponse, PaymentMethod, Payment};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use regex::Regex;
+// Removed unused regex::Regex
 
 pub struct DbState {
     pub db: Database,

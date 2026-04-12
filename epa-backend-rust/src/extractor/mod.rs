@@ -1,4 +1,4 @@
-use crate::models::{Payment, PaymentMethod, Extractor};
+use crate::models::{Payment, PaymentMethod};
 use regex::Regex;
 use uuid::Uuid;
 use chrono::Utc;
