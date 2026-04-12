@@ -33,9 +33,13 @@ const TestFlowModal = ({ isOpen, onClose, script }) => {
 
     try {
       const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const token = localStorage.getItem('token');
       const res = await fetch(`${baseUrl}/api/trigger`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
         body: JSON.stringify({
           device_id: selectedDevice,
           ussd_code: script.ussd_code,

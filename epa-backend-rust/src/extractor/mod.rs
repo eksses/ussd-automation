@@ -35,6 +35,8 @@ pub fn extract_payment(raw_text: &str, device_id: &str, method: &PaymentMethod) 
         amount,
         sender,
         category,
+        fee: None,
+        balance: None,
         method: method.identifier.clone(),
         status: "UNUSED".to_string(),
         raw_log: raw_text.to_string(),

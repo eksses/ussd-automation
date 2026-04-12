@@ -1,9 +1,30 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Key, Copy, RefreshCw, Code, Globe, Lock, ShieldCheck } from 'lucide-react';
 
 const Developers = () => {
-  const [apiKey, setApiKey] = useState('ek_live_8f3d2a1b9e0c7f6e5d4c3b2a1');
+  const [apiKey, setApiKey] = useState('FETCHING...');
   const [copied, setCopied] = useState(false);
+  const [webhookUrl, setWebhookUrl] = useState('');
+
+  const fetchCredentials = async () => {
+    try {
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const token = localStorage.getItem('token');
+      const res = await fetch(`${baseUrl}/api/credentials`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setApiKey(data.apiKey);
+      }
+    } catch (err) {
+      console.error("Auth Fail", err);
+    }
+  };
+
+  useEffect(() => {
+    fetchCredentials();
+  }, []);
 
   const handleCopy = () => {
     navigator.clipboard.writeText(apiKey);
@@ -60,8 +81,15 @@ const Developers = () => {
                <input 
                   placeholder="https://your-api.com/webhook"
                   className="w-full bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 text-[11px] font-bold focus:border-[var(--action-blue)] outline-none"
+                  value={webhookUrl}
+                  onChange={e => setWebhookUrl(e.target.value)}
                />
-               <button className="btn-secondary w-full">Save Configuration</button>
+               <button 
+                 onClick={() => alert('Webhook logic pending backend integration')}
+                 className="btn-secondary w-full"
+               >
+                 Save Configuration
+               </button>
             </div>
          </div>
 

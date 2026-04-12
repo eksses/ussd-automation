@@ -25,8 +25,9 @@ const Transactions = () => {
       const res = await fetch(`${baseUrl}/api/payments`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
+      if (!res.ok) throw new Error("Unauthorized");
       const data = await res.json();
-      setTransactions(data.reverse()); // Newest first
+      setTransactions([...data].reverse()); // Newest first
     } catch (err) {
       console.error("Ledger Fetch Error", err);
     } finally {
@@ -101,8 +102,8 @@ const Transactions = () => {
                       <td colSpan="6" className="py-20 text-center label-micro text-slate-300">Awaiting Settlement Activity</td>
                     </tr>
                   ) : (
-                    filtered.map((t, i) => (
-                      <tr key={i} className="hover:bg-slate-50/50 transition-colors group cursor-pointer">
+                    filtered.map((t) => (
+                      <tr key={t.internal_id} className="hover:bg-slate-50/50 transition-colors group cursor-pointer">
                         <td className="px-6 py-4">
                            <div className="flex items-center gap-3">
                               <div className={`p-2 rounded-lg ${t.category === 'CREDIT' ? 'bg-emerald-50 text-emerald-500' : 'bg-blue-50 text-blue-500'}`}>

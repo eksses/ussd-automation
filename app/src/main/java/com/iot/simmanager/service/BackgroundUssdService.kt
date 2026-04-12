@@ -76,6 +76,7 @@ class BackgroundUssdService : Service() {
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var screenWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var isNetworkCallbackRegistered = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -90,6 +91,8 @@ class BackgroundUssdService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+
         // PARTIAL_WAKE_LOCK — keeps CPU running when screen is off
         cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IotSimManager::CpuWakeLock")
         cpuWakeLock?.acquire()
@@ -103,6 +106,7 @@ class BackgroundUssdService : Service() {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         connectivityManager.registerNetworkCallback(request, networkCallback)
+        isNetworkCallbackRegistered = true
 
         startForeground(1, buildNotification())
     }
@@ -111,7 +115,8 @@ class BackgroundUssdService : Service() {
         if (intent?.action == ACTION_STOP) {
             logger.d("Service", "Stopping service via ACTION_STOP")
             webSocketClient.disconnect()
-            scope.launch { settingsManager.setServiceEnabled(false) }
+            // CRITICAL: Synchronous write before termination
+            runBlocking { settingsManager.setServiceEnabled(false) }
             stopForeground(true)
             stopSelf()
             return START_NOT_STICKY
@@ -348,9 +353,13 @@ class BackgroundUssdService : Service() {
         webSocketClient.disconnect()
         
         try {
-            val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            connectivityManager.unregisterNetworkCallback(networkCallback)
-        } catch (e: Exception) {}
+            if (isNetworkCallbackRegistered) {
+                val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                connectivityManager.unregisterNetworkCallback(networkCallback)
+            }
+        } catch (e: Exception) {
+            logger.e("Service", "NetworkCallback unregister failed: ${e.message}")
+        }
 
         if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release()
         if (screenWakeLock?.isHeld == true) screenWakeLock?.release()

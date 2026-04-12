@@ -1,4 +1,4 @@
-use mongodb::{Client, Database, Collection};
+use mongodb::{Client, Database, Collection, options::UpdateOptions};
 use mongodb::bson::{doc};
 use crate::models::{DeviceInfo, SmsLog, UssdResponse, PaymentMethod, Payment};
 use std::sync::Arc;
@@ -57,7 +57,7 @@ impl DbState {
                 success_pattern: Some("successful".to_string()),
             };
             script_coll.insert_one(default_script).await?;
-            println!("[+] SEED: bKash Enterprise Workflow Initialized");
+            tracing::info!("SEED: bKash Enterprise Workflow Initialized");
         }
         Ok(())
     }
@@ -67,7 +67,8 @@ impl DbState {
         let coll: Collection<DeviceInfo> = self.db.collection("devices");
         let filter = doc! { "device_id": &info.device_id };
         let update = doc! { "$set": mongodb::bson::to_bson(&info)? };
-        coll.update_one(filter, update).upsert(true).await?;
+        let opts = UpdateOptions::builder().upsert(true).build();
+        coll.update_one(filter, update, opts).await?;
         Ok(())
     }
 

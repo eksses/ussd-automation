@@ -8,9 +8,9 @@ const Registry = () => {
     name: 'BKASH SYSTEM', 
     identifier: 'bkash', 
     extractors: [
-      { field_name: 'AMOUNT', regex: '(?:Tk|received\\s+Tk)\\s+([\\d,.]+)', group_index: 1 },
-      { field_name: 'TRX_ID', regex: 'TrxID\\s+([A-Z0-9]+)', group_index: 1 },
-      { field_name: 'CATEGORY', regex: '(Send Money|received)', group_index: 1 }
+      { field_name: 'amount', regex: '(?:Tk|received\\s+Tk)\\s+([\\d,.]+)', group_index: 1 },
+      { field_name: 'trx_id', regex: 'TrxID\\s+([A-Z0-9]+)', group_index: 1 },
+      { field_name: 'category', regex: '(Send Money|received)', group_index: 1 }
     ], 
     active: true 
   });
@@ -27,9 +27,12 @@ const Registry = () => {
         if (match && match[ext.group_index]) {
           let val = match[ext.group_index];
           // Normalization for Category
-          if (ext.field_name === 'CATEGORY') {
-            if (val.toLowerCase().includes('send')) val = 'DEBIT';
-            if (val.toLowerCase().includes('received')) val = 'CREDIT';
+          if (ext.field_name === 'category') {
+            if (val.toLowerCase().includes('send')) {
+              val = 'DEBIT';
+            } else if (val.toLowerCase().includes('received')) {
+              val = 'CREDIT';
+            }
           }
           results[ext.field_name] = val;
         } else {
@@ -55,10 +58,10 @@ const Registry = () => {
       name: 'BKASH SMART RELAY',
       identifier: 'bkash',
       extractors: [
-        { field_name: 'AMOUNT', regex: '(?:Tk|received\\s+Tk)\\s+([\\d,.]+)', group_index: 1 },
-        { field_name: 'TRX_ID', regex: 'TrxID\\s+([A-Z0-9]+)', group_index: 1 },
-        { field_name: 'SENDER', regex: '(?:from|to)\\s+(\\d+)', group_index: 1 },
-        { field_name: 'CATEGORY', regex: '(Send Money|received)', group_index: 1 }
+        { field_name: 'amount', regex: '(?:Tk|received\\s+Tk)\\s+([\\d,.]+)', group_index: 1 },
+        { field_name: 'trx_id', regex: 'TrxID\\s+([A-Z0-9]+)', group_index: 1 },
+        { field_name: 'sender', regex: '(?:from|to)\\s+(\\d+)', group_index: 1 },
+        { field_name: 'category', regex: '(Send Money|received)', group_index: 1 }
       ]
     });
   };
@@ -67,12 +70,17 @@ const Registry = () => {
     setSaving(true);
     try {
       const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const token = localStorage.getItem('token');
       const res = await fetch(`${baseUrl}/api/methods`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
         body: JSON.stringify(activeMethod)
       });
       if (res.ok) alert('Extraction rules deployed successfully!');
+      else alert('Unauthorized or Save Failed');
     } catch (err) {
       alert('Failed to deploy rules: ' + err.message);
     } finally {

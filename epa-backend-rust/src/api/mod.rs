@@ -103,7 +103,8 @@ pub async fn add_method(
     // Perform Upsert based on identifier
     let filter = doc! { "identifier": &method.identifier };
     let update = doc! { "$set": mongodb::bson::to_bson(&method).unwrap() };
-    let _ = coll.update_one(filter, update).upsert(true).await.unwrap();
+    let opts = mongodb::options::UpdateOptions::builder().upsert(true).build();
+    let _ = coll.update_one(filter, update, opts).await.unwrap();
     
     let _ = state.db.refresh_methods().await;
     StatusCode::CREATED

@@ -13,7 +13,11 @@ const Scripts = () => {
   const fetchScripts = async () => {
     try {
       const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
-      const res = await fetch(`${baseUrl}/api/scripts`);
+      const token = localStorage.getItem('token');
+      const res = await fetch(`${baseUrl}/api/scripts`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (!res.ok) throw new Error("Unauthorized");
       const data = await res.json();
       setScripts(data || []);
       // If active script was newly saved, find its new ID in the list

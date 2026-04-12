@@ -1,6 +1,6 @@
 use axum::{
     async_trait,
-    extract::{FromRequestParts, State},
+    extract::{FromRequestParts},
     http::{request::Parts, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -10,8 +10,16 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use crate::gateway::GatewayState;
 use serde_json::json;
+use std::sync::OnceLock;
 
-pub const JWT_SECRET: &[u8] = b"eksses_enterprise_secret_2026"; // In prod, use env
+pub fn get_jwt_secret() -> &'static [u8] {
+    static SECRET: OnceLock<Vec<u8>> = OnceLock::new();
+    SECRET.get_or_init(|| {
+        std::env::var("JWT_SECRET")
+            .unwrap_or_else(|_| "eksses_enterprise_secret_2026".to_string())
+            .into_bytes()
+    })
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
@@ -30,7 +38,7 @@ pub fn create_jwt(uid: &str) -> String {
         exp: expiration as usize,
     };
 
-    encode(&Header::default(), &claims, &EncodingKey::from_secret(JWT_SECRET)).unwrap()
+    encode(&Header::default(), &claims, &EncodingKey::from_secret(get_jwt_secret())).unwrap()
 }
 
 pub struct AuthUser(pub String);
@@ -39,11 +47,10 @@ pub struct AuthUser(pub String);
 impl<S> FromRequestParts<S> for AuthUser
 where
     S: Send + Sync,
-    Arc<GatewayState>: FromRequestParts<S>,
 {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         // 1. Check for API Key (ek_live_...)
         if let Some(auth_header) = parts.headers.get("X-API-Key") {
             if let Ok(key) = auth_header.to_str() {
@@ -62,7 +69,7 @@ where
         if let Some(token) = auth_header {
             let token = &token[7..];
             let validation = Validation::default();
-            match decode::<Claims>(token, &DecodingKey::from_secret(JWT_SECRET), &validation) {
+            match decode::<Claims>(token, &DecodingKey::from_secret(get_jwt_secret()), &validation) {
                 Ok(data) => return Ok(AuthUser(data.claims.sub)),
                 Err(_) => (),
             }

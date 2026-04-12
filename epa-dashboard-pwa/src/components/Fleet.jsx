@@ -8,7 +8,11 @@ const Fleet = () => {
   const fetchDevices = async () => {
     try {
       const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
-      const res = await fetch(`${baseUrl}/api/devices`);
+      const token = localStorage.getItem('token');
+      const res = await fetch(`${baseUrl}/api/devices`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (!res.ok) throw new Error("Unauthorized");
       const data = await res.json();
       setDevices(data.devices || []);
     } catch (err) {

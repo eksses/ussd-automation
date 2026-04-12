@@ -161,15 +161,18 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
                 // USSD Report Parsing (Success Screen)
                 if resp.status == "success" {
                     let (trx, fee, bal) = extractor::extract_success_report(&resp.response);
-                    // Search for a pending payment for this device/execution and update it
-                    // For now, we'll log it as a new payment if not found
-                    if let Some(payment) = extractor::extract_payment(&resp.response, device_id, &methods[0]) {
-                         payment_found = Some(Payment {
-                             trx_id: trx.or(payment.trx_id),
-                             fee,
-                             balance: bal,
-                             ..payment
-                         });
+                    
+                    // Scope methods for USSD report matching
+                    let methods = state.db.methods.read().await;
+                    if let Some(method) = methods.first() {
+                         if let Some(payment) = extractor::extract_payment(&resp.response, device_id, method) {
+                             payment_found = Some(Payment {
+                                 trx_id: trx.or(payment.trx_id),
+                                 fee,
+                                 balance: bal,
+                                 ..payment
+                             });
+                         }
                     }
                 }
 

@@ -46,19 +46,19 @@ const App = () => {
   useEffect(() => {
     const wsUrl = import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000';
     const ws = new WebSocket(`${wsUrl}/ui`);
+    
     ws.onopen = () => setConnected(true);
     ws.onclose = () => setConnected(false);
+    
     ws.onmessage = (e) => {
       try {
         const data = JSON.parse(e.data);
         
-        // Live Heartbeat Handlers
+        // Live Heartbeat Handlers with functional updates to avoid dependency churn
         if (data.type === 'DEVICE_ONLINE') {
-          if (!devices.includes(data.device_id)) {
-            setDevices([...devices, data.device_id]);
-          }
+          setDevices(prev => prev.includes(data.device_id) ? prev : [...prev, data.device_id]);
         } else if (data.type === 'DEVICE_OFFLINE') {
-          setDevices(devices.filter(id => id !== data.device_id));
+          setDevices(prev => prev.filter(id => id !== data.device_id));
         }
 
         addLog(data);
@@ -66,8 +66,9 @@ const App = () => {
         console.error("Link error:", err);
       }
     };
+
     return () => ws.close();
-  }, [devices]);
+  }, [setConnected, setDevices, addLog]);
 
   if (!isLogin) {
     return (
