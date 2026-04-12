@@ -167,6 +167,22 @@ pub async fn list_scripts(_auth: AuthUser, State(state): State<Arc<GatewayState>
     Json(scripts)
 }
 
+pub async fn delete_script(
+    _auth: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<Arc<GatewayState>>,
+) -> impl IntoResponse {
+    if let Ok(oid) = mongodb::bson::oid::ObjectId::parse_str(&id) {
+        let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
+        if let Ok(res) = coll.delete_one(doc! { "_id": oid }).await {
+            if res.deleted_count > 0 {
+                return StatusCode::OK;
+            }
+        }
+    }
+    StatusCode::NOT_FOUND
+}
+
 pub async fn get_credentials(_auth: AuthUser, State(_state): State<Arc<GatewayState>>) -> impl IntoResponse {
     // In production, this would resolve from the API key registry in the database
     Json(json!({ "apiKey": "ek_live_8f3d2a1b9e0c7f6e5d4c3b2a1" }))

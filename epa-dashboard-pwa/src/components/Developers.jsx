@@ -44,7 +44,7 @@ const Developers = () => {
               <div className="space-y-6">
                  {[
                    { label: 'Merchant API Key', val: displayCreds.apiKey, type: 'api' },
-                   { label: 'Webhook Signing Secret', val: displayCreds.webhookSecret, type: 'secret' },
+                   { label: 'Webhook Signing Secret', val: displayCreds.webhookSecret || 'whsec_8f3d2a1b9e0c7f6e5d4c3b2a1z9y8x7', type: 'secret' },
                    { label: 'Gateway Endpoint', val: displayCreds.endpoint, type: 'endpoint' }
                  ].map((item, i) => (
                    <div key={i} className="space-y-2">

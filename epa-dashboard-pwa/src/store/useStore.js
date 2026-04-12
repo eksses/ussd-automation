@@ -10,11 +10,28 @@ const useStore = create((set) => ({
   isConnected: false,
   isSyncing: false,
   
-  setDevices: (devices) => set({ devices }),
+  // Normalized ID Helper (Global)
+  normalizeId: (obj) => {
+    if (!obj) return null;
+    if (typeof obj === 'string') return obj;
+    if (obj.$oid) return obj.$oid;
+    if (obj._id) return useStore.getState().normalizeId(obj._id);
+    return obj.toString();
+  },
+
+  setDevices: (fn) => set((state) => ({ 
+    devices: typeof fn === 'function' ? fn(state.devices) : fn 
+  })),
   addLog: (log) => set((state) => ({ logs: [log, ...state.logs].slice(0, 100) })),
-  setPayments: (payments) => set({ payments }),
-  setMethods: (methods) => set({ methods }),
-  setScripts: (scripts) => set({ scripts }),
+  setPayments: (fn) => set((state) => ({ 
+    payments: typeof fn === 'function' ? fn(state.payments) : fn 
+  })),
+  setMethods: (fn) => set((state) => ({ 
+    methods: typeof fn === 'function' ? fn(state.methods) : fn 
+  })),
+  setScripts: (fn) => set((state) => ({ 
+    scripts: typeof fn === 'function' ? fn(state.scripts) : fn 
+  })),
   setCredentials: (credentials) => set({ credentials }),
   setConnected: (isConnected) => set({ isConnected }),
   setSyncing: (isSyncing) => set({ isSyncing })

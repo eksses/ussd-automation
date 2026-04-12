@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Plus, 
   Terminal, 
@@ -8,15 +8,82 @@ import {
   ChevronRight,
   Code2,
   Database,
-  Cpu
+  Cpu,
+  X,
+  Zap,
+  Activity
 } from 'lucide-react';
 import useStore from '../store/useStore';
 import StepBuilder from './builder/StepBuilder';
 
 const Scripts = () => {
-  const { scripts, setScripts, isSyncing } = useStore();
+  const { scripts, setScripts, isSyncing, normalizeId, devices } = useStore();
   const [activeScript, setActiveScript] = useState(null);
   const [saving, setSaving] = useState(false);
+  
+  // Test Modal State
+  const [showTestModal, setShowTestModal] = useState(false);
+  const [testVars, setTestVars] = useState({});
+  const [targetNode, setTargetNode] = useState('');
+  const [executing, setExecuting] = useState(false);
+
+  const extractVariables = (script) => {
+    if (!script) return [];
+    const text = [script.ussd_code, ...(script.steps || [])].join(' ');
+    const regex = /\{\{(.*?)\}\}/g;
+    const vars = new Set();
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+      vars.add(match[1]);
+    }
+    return Array.from(vars);
+  };
+
+  const openTestModal = () => {
+    const foundVars = extractVariables(activeScript);
+    const initialVars = {};
+    foundVars.forEach(v => initialVars[v] = '');
+    setTestVars(initialVars);
+    if (devices.length > 0) setTargetNode(devices[0]);
+    setShowTestModal(true);
+  };
+
+  const executeTest = async () => {
+    if (!targetNode) {
+      alert("Please select a target node.");
+      return;
+    }
+    setExecuting(true);
+    try {
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const token = localStorage.getItem('token');
+      const res = await fetch(`${baseUrl}/api/trigger`, {
+        method: 'POST',
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          device_id: targetNode,
+          ussd_code: activeScript.ussd_code,
+          steps: activeScript.steps,
+          variables: testVars
+        })
+      });
+      
+      if (res.ok) {
+        const data = await res.json();
+        alert(`Sequence dispatched to Node ${targetNode.slice(-4)}. ID: ${data.execution_id}`);
+        setShowTestModal(false);
+      } else {
+        alert("Gateway rejected the test sequence.");
+      }
+    } catch (err) {
+      alert("Terminal fault: " + err.message);
+    } finally {
+      setExecuting(false);
+    }
+  };
 
   const saveScript = async (script) => {
     setSaving(true);
@@ -31,7 +98,9 @@ const Scripts = () => {
         },
         body: JSON.stringify(script)
       });
-      if (res.ok) alert('Protocol deployed to gateway');
+      if (res.ok) {
+        alert('Protocol deployed to gateway');
+      }
     } catch (err) {
       alert('Deployment failed: ' + err.message);
     } finally {
@@ -39,31 +108,36 @@ const Scripts = () => {
     }
   };
 
-  const deleteScript = async (id) => {
-    if (!window.confirm('Terminate this protocol?')) return;
+  const deleteScript = async (scriptObj) => {
+    const id = normalizeId(scriptObj?._id || scriptObj?.id);
+    if (!id || !window.confirm('Terminate this protocol?')) return;
+    
     try {
       const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
       const token = localStorage.getItem('token');
-      await fetch(`${baseUrl}/api/scripts/${id}`, {
+      const res = await fetch(`${baseUrl}/api/scripts/${id}`, {
         method: 'DELETE',
         headers: { 'Authorization': `Bearer ${token}` }
       });
-      setScripts(scripts.filter(s => s.id !== id));
-      setActiveScript(null);
+      
+      if (res.ok) {
+        setScripts(prev => prev.filter(s => normalizeId(s._id || s.id) !== id));
+        setActiveScript(null);
+      } else {
+        alert('Backend rejection: Protocol is active or protected.');
+      }
     } catch (err) {
       alert('Deletion failed');
     }
   };
 
   const createScript = () => {
-    const newScript = {
-      id: Date.now().toString(),
+    setActiveScript({
       name: 'Untitled Protocol',
       ussd_code: '*123#',
       steps: [''],
       rules: []
-    };
-    setActiveScript(newScript);
+    });
   };
 
   if (!activeScript) {
@@ -94,7 +168,7 @@ const Scripts = () => {
           ) : (
             scripts.map((script) => (
               <div 
-                key={script.id} 
+                key={normalizeId(script._id || script.id)} 
                 onClick={() => setActiveScript(script)}
                 className="native-surface group cursor-pointer hover:border-slate-300 transition-all"
               >
@@ -137,7 +211,7 @@ const Scripts = () => {
         </button>
         
         <div className="flex items-center gap-3">
-           <button className="btn-secondary flex items-center gap-2">
+           <button onClick={openTestModal} className="btn-secondary flex items-center gap-2">
               <Play size={14} className="text-emerald-500" />
               Pre-flight Test
            </button>
@@ -152,7 +226,7 @@ const Scripts = () => {
         </div>
       </div>
 
-      <div className="native-surface !p-0 overflow-hidden">
+      <div className="native-surface !p-0 overflow-hidden relative">
         <div className="bg-slate-50 p-8 border-b border-slate-100 flex items-center justify-between">
             <div className="space-y-1">
                <label className="label-micro lowercase first-letter:uppercase">Protocol identification</label>
@@ -164,7 +238,7 @@ const Scripts = () => {
             </div>
             <div className="text-right">
                <button 
-                 onClick={() => deleteScript(activeScript.id)}
+                 onClick={() => deleteScript(activeScript)}
                  className="text-slate-200 hover:text-red-500 transition-colors"
                >
                  <Trash size={18} />
@@ -177,6 +251,93 @@ const Scripts = () => {
           script={activeScript} 
         />
       </div>
+
+      {/* Interactive Test Modal */}
+      {showTestModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-slate-900/40 backdrop-blur-sm animate-in fade-in duration-300 font-sans">
+          <div className="w-full max-w-md bg-white rounded-[32px] overflow-hidden shadow-2xl animate-in zoom-in-95 slide-in-from-bottom-8 duration-500">
+             <div className="p-8 border-b border-slate-50 flex items-center justify-between">
+                <div>
+                   <h3 className="text-lg font-bold text-slate-900 tracking-tight">Direct Node Trigger</h3>
+                   <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1">Pre-flight variable injection</p>
+                </div>
+                <button onClick={() => setShowTestModal(false)} className="w-8 h-8 rounded-full bg-slate-50 flex items-center justify-center text-slate-400 hover:text-slate-900 transition-all">
+                   <X size={16} />
+                </button>
+             </div>
+
+             <div className="p-8 space-y-8">
+                {/* Node Selector */}
+                <div className="space-y-3">
+                   <label className="label-micro lowercase first-letter:uppercase flex items-center gap-2">
+                     <Cpu size={12} className="text-slate-900" /> Target gateway node
+                   </label>
+                   <select 
+                     className="w-full bg-slate-50 border border-slate-100 rounded-2xl px-5 py-4 text-xs font-bold text-slate-900 focus:bg-white focus:border-slate-900 outline-none transition-all appearance-none cursor-pointer"
+                     value={targetNode}
+                     onChange={e => setTargetNode(e.target.value)}
+                   >
+                     {devices.length === 0 ? (
+                        <option>No nodes online</option>
+                     ) : (
+                        devices.map(dev => (
+                          <option key={dev} value={dev}>Node {dev.slice(-8).toUpperCase()}</option>
+                        ))
+                     )}
+                   </select>
+                </div>
+
+                {/* Dynamic Variables */}
+                <div className="space-y-4">
+                   <label className="label-micro lowercase first-letter:uppercase flex items-center gap-2">
+                     <Zap size={12} className="text-amber-500" /> Parameter map
+                   </label>
+                   
+                   {Object.keys(testVars).length === 0 ? (
+                      <div className="p-5 rounded-2xl border border-dashed border-slate-200 text-center">
+                         <p className="text-[10px] font-bold text-slate-300 uppercase tracking-widest">No variables required</p>
+                         <p className="text-[9px] text-slate-400 mt-1">Static sequence detection</p>
+                      </div>
+                   ) : (
+                      <div className="space-y-4">
+                         {Object.keys(testVars).map(v => (
+                            <div key={v} className="space-y-2">
+                               <p className="text-[10px] font-bold text-slate-400 uppercase tracking-tight pl-1">{v}</p>
+                               <input 
+                                 className="w-full bg-slate-50 border border-slate-100 rounded-2xl px-5 py-3.5 text-xs font-bold text-slate-900 focus:bg-white focus:border-slate-900 outline-none transition-all"
+                                 placeholder={`Enter value for ${v}...`}
+                                 value={testVars[v]}
+                                 onChange={e => setTestVars({...testVars, [v]: e.target.value})}
+                               />
+                            </div>
+                         ))}
+                      </div>
+                   )}
+                </div>
+             </div>
+
+             <div className="p-8 bg-slate-50 border-t border-slate-100">
+                <button 
+                  onClick={executeTest}
+                  disabled={executing || !targetNode || devices.length === 0}
+                  className="w-full py-5 bg-slate-900 text-white rounded-[20px] text-[11px] font-black uppercase tracking-[0.2em] hover:bg-slate-800 disabled:opacity-30 disabled:grayscale transition-all shadow-xl shadow-slate-200 flex items-center justify-center gap-3"
+                >
+                   {executing ? (
+                      <>
+                        <Activity size={16} className="animate-pulse" />
+                        Transmitting...
+                      </>
+                   ) : (
+                      <>
+                        <Play size={16} fill="currentColor" />
+                        Execute Sequence
+                      </>
+                   )}
+                </button>
+             </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

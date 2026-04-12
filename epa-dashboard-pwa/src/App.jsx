@@ -16,16 +16,14 @@ const App = () => {
   const [isLogin, setIsLogin] = useState(!!localStorage.getItem('token'));
   const [auth, setAuth] = useState({ user: '', pass: '' });
   const [loading, setLoading] = useState(false);
-  const { 
-    isConnected, 
-    setConnected, 
-    addLog, 
-    setDevices, 
-    setPayments, 
-    setScripts, 
-    setCredentials,
-    setSyncing
-  } = useStore();
+  const setConnected = useStore(s => s.setConnected);
+  const addLog = useStore(s => s.addLog);
+  const setDevices = useStore(s => s.setDevices);
+  const setPayments = useStore(s => s.setPayments);
+  const setScripts = useStore(s => s.setScripts);
+  const setCredentials = useStore(s => s.setCredentials);
+  const setSyncing = useStore(s => s.setSyncing);
+  const isConnected = useStore(s => s.isConnected);
 
   const globalSync = async () => {
     const token = localStorage.getItem('token');
@@ -39,7 +37,7 @@ const App = () => {
       const [pRes, dRes, sRes, cRes] = await Promise.all([
         fetch(`${baseUrl}/api/payments`, { headers }),
         fetch(`${baseUrl}/api/devices`, { headers }),
-        fetch(`${baseUrl}/api/methods`, { headers }),
+        fetch(`${baseUrl}/api/scripts`, { headers }),
         fetch(`${baseUrl}/api/credentials`, { headers }).catch(() => null) 
       ]);
 
@@ -49,7 +47,8 @@ const App = () => {
       }
       if (dRes.ok) {
         const dData = await dRes.json();
-        setDevices(Array.isArray(dData) ? dData : []);
+        // Rust backend returns { "devices": [...] }
+        setDevices(Array.isArray(dData.devices) ? dData.devices : []);
       }
       if (sRes.ok) {
         const sData = await sRes.json();
@@ -113,7 +112,7 @@ const App = () => {
       }
     };
     return () => ws.close();
-  }, [setConnected, setDevices, addLog]);
+  }, [isLogin, setConnected, setDevices, addLog]);
 
   if (!isLogin) {
     return (
