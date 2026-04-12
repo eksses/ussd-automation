@@ -25,6 +25,7 @@ class SettingsManager(private val context: Context) {
         val STEP_INPUT_DELAY_MS = longPreferencesKey("step_input_delay_ms")
         val TIER2_TIMEOUT_MS    = longPreferencesKey("tier2_timeout_ms")
         val TIER1_TIMEOUT_MS    = longPreferencesKey("tier1_timeout_ms")
+        val SETTLING_DELAY_MS   = longPreferencesKey("settling_delay_ms")
 
         // ── Loading screen filter phrases (comma-separated) ──────────────
         val LOADING_PHRASES = stringPreferencesKey("loading_phrases")
@@ -46,6 +47,7 @@ class SettingsManager(private val context: Context) {
     val stepInputDelayMsFlow: Flow<Long>    = context.dataStore.data.map { it[STEP_INPUT_DELAY_MS] ?: 300L  }
     val tier2TimeoutMsFlow:   Flow<Long>    = context.dataStore.data.map { it[TIER2_TIMEOUT_MS]    ?: 30000L }
     val tier1TimeoutMsFlow:   Flow<Long>    = context.dataStore.data.map { it[TIER1_TIMEOUT_MS]    ?: 15000L }
+    val settlingDelayMsFlow:  Flow<Long>    = context.dataStore.data.map { it[SETTLING_DELAY_MS]   ?: 400L }
     val loadingPhrasesFlow:   Flow<String>  = context.dataStore.data.map {
         it[LOADING_PHRASES] ?: "Running USSD code,Please wait,Connecting,Dialing,Processing"
     }
@@ -63,5 +65,6 @@ class SettingsManager(private val context: Context) {
     suspend fun setStepInputDelayMs(v: Long) = context.dataStore.edit { it[STEP_INPUT_DELAY_MS] = v }
     suspend fun setTier2TimeoutMs(v: Long)   = context.dataStore.edit { it[TIER2_TIMEOUT_MS]    = v }
     suspend fun setTier1TimeoutMs(v: Long)   = context.dataStore.edit { it[TIER1_TIMEOUT_MS]    = v }
+    suspend fun setSettlingDelayMs(v: Long)  = context.dataStore.edit { it[SETTLING_DELAY_MS]   = v }
     suspend fun setLoadingPhrases(v: String) = context.dataStore.edit { it[LOADING_PHRASES]     = v }
 }

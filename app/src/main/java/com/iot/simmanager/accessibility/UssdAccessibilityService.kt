@@ -198,35 +198,49 @@ class UssdAccessibilityService : AccessibilityService() {
             // Lock — prevents any re-entry until we confirm delivery
             stateManager.markStepInFlight()
 
-            // Use step_cooldown_ms from payload or App Settings
-            // Blocks events while the dialog animates to next state
+            // Timeouts from payload or Settings
             val cooldown = activeRequest.stepCooldownMs ?: runBlocking { settingsManager.stepCooldownMsFlow.first() }
+            val inputDelay = activeRequest.stepInputDelayMs ?: runBlocking { settingsManager.stepInputDelayMsFlow.first() }
+            val settlingDelay = activeRequest.settlingDelayMs ?: runBlocking { settingsManager.settlingDelayMsFlow.first() }
+
+            // Blocks events while the dialog animates to next state
             stepCooldownUntil = SystemClock.elapsedRealtime() + cooldown
 
-            val entered = enterText(root, nextStep)
-
-            if (entered) {
-                // Use step_input_delay_ms from payload or App Settings
-                // Waits for UI to register input before clicking Send
-                val inputDelay = activeRequest.stepInputDelayMs ?: runBlocking { settingsManager.stepInputDelayMsFlow.first() }
-                scope.launch {
-                    delay(inputDelay)
-                    // Re-read root since time has passed
-                    val freshRoot = rootInActiveWindow
-                    if (freshRoot != null) {
-                        clickSend(freshRoot)
-                        freshRoot.recycle()
-                    }
-                    // Confirm step delivered — index advances
-                    stateManager.confirmStepDelivered()
-                    logger.d("A11y", "Step '$nextStep' delivered ✓")
+            scope.launch {
+                // 1. SETTLING DELAY: Wait for dialog animation to finish
+                if (settlingDelay > 0) {
+                    logger.d("A11y", "⏳ Settling for ${settlingDelay}ms...")
+                    delay(settlingDelay)
                 }
-            } else {
-                // Couldn't enter it — release lock without advancing
-                stateManager.markStepInFlight().also { }
-                // Actually release by calling confirm to unblock
-                stateManager.confirmStepDelivered()
-                logger.e("A11y", "Could not enter step '$nextStep' — no EditText or matching button found")
+
+                // 2. INPUT: Get fresh root and enter text
+                val inputRoot = rootInActiveWindow
+                if (inputRoot != null) {
+                    val entered = enterText(inputRoot, nextStep)
+                    inputRoot.recycle()
+
+                    if (entered) {
+                        // 3. INPUT DELAY: Wait for UI to register input
+                        delay(inputDelay)
+                        
+                        // 4. SEND: Get fresh root and click send
+                        val sendRoot = rootInActiveWindow
+                        if (sendRoot != null) {
+                            clickSend(sendRoot)
+                            sendRoot.recycle()
+                        }
+                        
+                        // Confirm step delivered — index advances
+                        stateManager.confirmStepDelivered()
+                        logger.d("A11y", "Step '$nextStep' delivered ✓")
+                    } else {
+                        stateManager.confirmStepDelivered() // Advance anyway to avoid loops
+                        logger.e("A11y", "Could not enter step '$nextStep' — field not found")
+                    }
+                } else {
+                    stateManager.confirmStepDelivered()
+                    logger.e("A11y", "Lost window focus during settling")
+                }
             }
 
         } else {
@@ -363,6 +377,18 @@ class UssdAccessibilityService : AccessibilityService() {
                     logger.d("A11y", "Clicked send: $label")
                     return
                 }
+            }
+        }
+
+        // Fallback: Generic button scan
+        val buttons = findNodesByClassName(root, "android.widget.Button")
+        if (buttons.isNotEmpty()) {
+            // Usually the right-most / last button in a USSD dialog is the "Positive" (Send) action
+            val target = buttons.last()
+            if (target.isClickable) {
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                logger.d("A11y", "Clicked fallback button: ${target.text ?: "no-text"}")
+                return
             }
         }
     }

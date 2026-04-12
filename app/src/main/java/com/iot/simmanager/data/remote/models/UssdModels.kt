@@ -25,7 +25,11 @@ data class UssdRequest(
     @SerializedName("step_input_delay_ms") val stepInputDelayMs: Long? = 300,
 
     /** How long (ms) to wait for Tier 2 (visible dialer) before Tier 3 force-scan. */
-    @SerializedName("tier2_timeout_ms") val tier2TimeoutMs: Long? = 30000
+    @SerializedName("tier2_timeout_ms") val tier2TimeoutMs: Long? = 30000,
+
+    /** How long (ms) to wait after menu detection before first input action. 
+     *  Prevents race conditions with carrier dialog animations. */
+    @SerializedName("settling_delay_ms") val settlingDelayMs: Long? = 400
 )
 
 data class UssdResponse(

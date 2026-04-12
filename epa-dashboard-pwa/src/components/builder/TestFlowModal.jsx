@@ -8,6 +8,14 @@ const TestFlowModal = ({ isOpen, onClose, script }) => {
   const [variables, setVariables] = useState({});
   const [isFiring, setIsFiring] = useState(false);
   const [result, setResult] = useState(null);
+  
+  // Timing overrides
+  const [timings, setTimings] = useState({
+    grace_period_ms: 3500,
+    settling_delay_ms: 400,
+    step_cooldown_ms: 2000,
+    step_input_delay_ms: 300
+  });
 
   // Extract {{variables}} from ussd_code and steps
   const extractVariables = () => {
@@ -32,7 +40,8 @@ const TestFlowModal = ({ isOpen, onClose, script }) => {
           device_id: selectedDevice,
           ussd_code: script.ussd_code,
           steps: script.steps,
-          variables: variables
+          variables: variables,
+          ...timings // Send overrides
         })
       });
       const data = await res.json();
@@ -122,6 +131,29 @@ const TestFlowModal = ({ isOpen, onClose, script }) => {
                  </div>
               </div>
            )}
+
+           {/* Timing Overrides */}
+           <div className="space-y-3">
+              <label className="label-micro ml-1 text-emerald-500">Timing Overrides (ms)</label>
+              <div className="grid grid-cols-2 gap-3">
+                 {[
+                   { key: 'grace_period_ms', label: 'Grace' },
+                   { key: 'settling_delay_ms', label: 'Settle' },
+                   { key: 'step_cooldown_ms', label: 'Cooldown' },
+                   { key: 'step_input_delay_ms', label: 'Input' }
+                 ].map(t => (
+                   <div key={t.key} className="space-y-1">
+                      <div className="text-[7px] font-black text-slate-400 uppercase ml-1">{t.label}</div>
+                      <input 
+                         type="number"
+                         className="w-full bg-slate-50 border border-slate-100 rounded-xl px-3 py-2 text-[10px] font-black text-[var(--core-navy)] focus:bg-white focus:border-emerald-400 outline-none transition-all"
+                         value={timings[t.key]}
+                         onChange={e => setTimings({...timings, [t.key]: parseInt(e.target.value) || 0})}
+                      />
+                   </div>
+                 ))}
+              </div>
+           </div>
 
            {/* Execution Preview */}
            <div className="p-4 rounded-2xl bg-[var(--core-navy)] text-white/90">

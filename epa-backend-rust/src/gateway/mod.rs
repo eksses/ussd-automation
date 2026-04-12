@@ -141,9 +141,9 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
         }
         _ => {
             // USSD Responses
-            if let Ok(resp) = serde_json::from_value::<UssdResponse>(json) {
-                let mut resp = resp;
-                resp.device_id = device_id.to_string();
+            if let Ok(mut resp) = serde_json::from_value::<UssdResponse>(json) {
+                resp.device_id = Some(device_id.to_string());
+                resp.timestamp = Some(chrono::Utc::now().timestamp_millis());
 
                 // Advanced Extraction Engine (USSD Screen)
                 let methods = state.db.methods.read().await;

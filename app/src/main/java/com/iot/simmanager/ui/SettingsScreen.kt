@@ -78,6 +78,7 @@ class AppViewModel @Inject constructor(
     val stepInputDelayMs = settingsManager.stepInputDelayMsFlow
     val tier1TimeoutMs   = settingsManager.tier1TimeoutMsFlow
     val tier2TimeoutMs   = settingsManager.tier2TimeoutMsFlow
+    val settlingDelayMs  = settingsManager.settlingDelayMsFlow
     val loadingPhrases   = settingsManager.loadingPhrasesFlow
     val connectionState  = webSocketClient.connectionState
     val logs             = appLogger.logs
@@ -309,6 +310,7 @@ fun TimingTab(vm: AppViewModel) {
     val delay   by vm.stepInputDelayMs.collectAsState(initial = 300L)
     val tier1   by vm.tier1TimeoutMs.collectAsState(initial = 15000L)
     val tier2   by vm.tier2TimeoutMs.collectAsState(initial = 30000L)
+    val settle  by vm.settlingDelayMs.collectAsState(initial = 400L)
     val phrases by vm.loadingPhrases.collectAsState(initial = "")
 
     Column(
@@ -332,6 +334,12 @@ fun TimingTab(vm: AppViewModel) {
         }
 
         CardSection("⌨️ Input Timing") {
+            TimingField(
+                label = "Settling Delay", value = settle, unit = "ms",
+                description = "Wait time AFTER a new menu appears but BEFORE the first input is typed. Essential for slow-to-load menus to prevent 'ghost' typing while the box is animating. Increase this if you see steps being skipped.",
+                min = 50L, max = 2000L, step = 50L
+            ) { vm.save { setSettlingDelayMs(it) } }
+            Spacer(Modifier.height(14.dp))
             TimingField(
                 label = "Input → Send Delay", value = delay, unit = "ms",
                 description = "Wait time between typing the step value and tapping Send. Gives the keyboard time to register text before the button is clicked.",

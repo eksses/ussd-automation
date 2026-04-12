@@ -29,6 +29,7 @@ pub struct UssdRequest {
     pub step_cooldown_ms: Option<i64>,
     pub step_input_delay_ms: Option<i64>,
     pub tier2_timeout_ms: Option<i64>,
+    pub settling_delay_ms: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -38,6 +39,7 @@ pub struct TriggerRequest {
     pub ussd_code: Option<String>,
     pub steps: Option<Vec<String>>,
     pub variables: Option<std::collections::HashMap<String, String>>,
+    pub settling_delay_ms: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -45,8 +47,10 @@ pub struct UssdResponse {
     pub execution_id: String,
     pub status: String,
     pub response: String,
-    pub device_id: String,
-    pub timestamp: i64,
+    #[serde(skip_deserializing)]
+    pub device_id: Option<String>,
+    #[serde(skip_deserializing)]
+    pub timestamp: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
