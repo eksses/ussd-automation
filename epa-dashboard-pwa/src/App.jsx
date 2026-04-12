@@ -34,12 +34,18 @@ const App = () => {
     const headers = { 'Authorization': `Bearer ${token}` };
 
     try {
-      const [pRes, dRes, sRes, cRes] = await Promise.all([
+      const [pRes, dRes, sRes, cRes, hRes] = await Promise.all([
         fetch(`${baseUrl}/api/payments`, { headers }),
         fetch(`${baseUrl}/api/devices`, { headers }),
         fetch(`${baseUrl}/api/scripts`, { headers }),
-        fetch(`${baseUrl}/api/credentials`, { headers }).catch(() => null) 
+        fetch(`${baseUrl}/api/credentials`, { headers }).catch(() => null),
+        fetch(`${baseUrl}/api/ussd/history`, { headers }).catch(() => null)
       ]);
+
+      if (hRes && hRes.ok) {
+        const hData = await hRes.json();
+        useStore.getState().setUssdLogs(hData || []);
+      }
 
       if (pRes.ok) {
         const pData = await pRes.json();
@@ -105,6 +111,11 @@ const App = () => {
           setDevices(prev => (prev.includes(data.device_id) ? prev : [...prev, data.device_id]));
         } else if (data.type === 'DEVICE_OFFLINE') {
           setDevices(prev => prev.filter(id => id !== data.device_id));
+        } else if (data.type === 'PAYMENT_DETECTED') {
+          setPayments(prev => [data.data, ...prev]);
+        } else if (data.type === 'USSD_RESPONSE') {
+          const { setUssdLogs } = useStore.getState();
+          setUssdLogs(prev => [data.data, ...prev]);
         }
         addLog(data);
       } catch (err) {

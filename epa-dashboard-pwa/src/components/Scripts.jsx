@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useMemo } from 'react';
 import { 
   Plus, 
   Terminal, 
@@ -11,13 +11,19 @@ import {
   Cpu,
   X,
   Zap,
-  Activity
+  Activity,
+  History,
+  CheckCircle2,
+  XCircle,
+  BarChart3,
+  RefreshCcw,
+  Clock
 } from 'lucide-react';
 import useStore from '../store/useStore';
 import StepBuilder from './builder/StepBuilder';
 
 const Scripts = () => {
-  const { scripts, setScripts, isSyncing, normalizeId, devices } = useStore();
+  const { scripts, setScripts, isSyncing, normalizeId, devices, ussdLogs, setUssdLogs } = useStore();
   const [activeScript, setActiveScript] = useState(null);
   const [saving, setSaving] = useState(false);
   
@@ -26,6 +32,29 @@ const Scripts = () => {
   const [testVars, setTestVars] = useState({});
   const [targetNode, setTargetNode] = useState('');
   const [executing, setExecuting] = useState(false);
+
+  // Analytics Calculation
+  const stats = useMemo(() => {
+    const total = ussdLogs.length;
+    const success = ussdLogs.filter(l => l.status === 'SUCCESS').length;
+    const failed = ussdLogs.filter(l => l.status === 'FAILED' || l.status === 'ERROR').length;
+    const rate = total > 0 ? ((success / total) * 100).toFixed(1) : '0.0';
+    return { total, success, failed, rate };
+  }, [ussdLogs]);
+
+  const refreshHistory = async () => {
+    try {
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const token = localStorage.getItem('token');
+      const res = await fetch(`${baseUrl}/api/ussd/history`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setUssdLogs(data || []);
+      }
+    } catch (e) {}
+  };
 
   const extractVariables = (script) => {
     if (!script) return [];
@@ -142,7 +171,7 @@ const Scripts = () => {
 
   if (!activeScript) {
     return (
-      <div className="space-y-8 animate-in fade-in duration-700">
+      <div className="space-y-10 animate-in fade-in duration-700">
         <div className="flex items-center justify-between px-1">
           <div>
              <h2 className="text-xl font-bold text-slate-900 tracking-tight">Protocol architect</h2>
@@ -152,6 +181,38 @@ const Scripts = () => {
             <Plus size={16} />
             New Protocol
           </button>
+        </div>
+
+        {/* Analytics Summary */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-6">
+           <div className="native-surface">
+              <p className="label-micro lowercase first-letter:uppercase mb-2 text-slate-400">Total runs</p>
+              <div className="flex items-baseline gap-2">
+                 <h4 className="text-2xl font-bold text-slate-900 leading-none">{stats.total}</h4>
+                 <span className="text-[10px] font-bold text-slate-300 uppercase">sequences</span>
+              </div>
+           </div>
+           <div className="native-surface border-l-4 border-l-emerald-500">
+              <p className="label-micro lowercase first-letter:uppercase mb-2 text-slate-400">Success rate</p>
+              <div className="flex items-baseline gap-2">
+                 <h4 className="text-2xl font-bold text-emerald-600 leading-none">{stats.rate}%</h4>
+                 <CheckCircle2 size={14} className="text-emerald-500" />
+              </div>
+           </div>
+           <div className="native-surface">
+              <p className="label-micro lowercase first-letter:uppercase mb-2 text-slate-400">Node activity</p>
+              <div className="flex items-baseline gap-2">
+                 <h4 className="text-2xl font-bold text-slate-900 leading-none">{devices.length}</h4>
+                 <span className="text-[10px] font-bold text-slate-300 uppercase">active nodes</span>
+              </div>
+           </div>
+           <div className="native-surface border-l-4 border-l-rose-500">
+              <p className="label-micro lowercase first-letter:uppercase mb-2 text-slate-400">Fault detection</p>
+              <div className="flex items-baseline gap-2">
+                 <h4 className="text-2xl font-bold text-rose-600 leading-none">{stats.failed}</h4>
+                 <XCircle size={14} className="text-rose-500" />
+              </div>
+           </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -181,20 +242,74 @@ const Scripts = () => {
                 
                 <h3 className="text-sm font-bold text-slate-900 mb-1">{script.name}</h3>
                 <p className="text-[11px] font-mono text-slate-400 font-bold uppercase tracking-tight mb-4">{script.ussd_code}</p>
-                
-                <div className="flex items-center gap-4 pt-4 border-t border-slate-50">
-                  <div className="flex items-center gap-1.5">
-                    <Terminal size={12} className="text-slate-300" />
-                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{script.steps?.length || 0} Stages</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <Database size={12} className="text-slate-300" />
-                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{script.rules?.length || 0} Selectors</span>
-                  </div>
-                </div>
               </div>
             ))
           )}
+        </div>
+
+        {/* Global Activity Ledger */}
+        <div className="space-y-6">
+           <div className="flex items-center justify-between px-1">
+              <div className="flex items-center gap-3">
+                 <h3 className="text-xs font-black text-slate-900 uppercase tracking-[0.1em] flex items-center gap-2">
+                    <History size={16} /> Activity Ledger
+                 </h3>
+                 <span className="bg-slate-900 text-white text-[9px] font-black px-2 py-0.5 rounded-full">REALTIME</span>
+              </div>
+              <button 
+                onClick={refreshHistory}
+                className="w-8 h-8 rounded-full border border-slate-100 flex items-center justify-center text-slate-400 hover:text-slate-900 hover:border-slate-300 transition-all"
+              >
+                 <RefreshCcw size={14} />
+              </button>
+           </div>
+
+           <div className="native-surface !p-0 overflow-hidden">
+              <table className="w-full text-left border-collapse">
+                 <thead>
+                    <tr className="bg-slate-50/50 border-b border-slate-100">
+                       <th className="p-4 px-8 text-[10px] font-black text-slate-400 uppercase tracking-widest">Moment</th>
+                       <th className="p-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Node</th>
+                       <th className="p-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Final response</th>
+                       <th className="p-4 px-8 text-right text-[10px] font-black text-slate-400 uppercase tracking-widest">Resolution</th>
+                    </tr>
+                 </thead>
+                 <tbody className="divide-y divide-slate-50">
+                    {ussdLogs.length === 0 ? (
+                       <tr>
+                          <td colSpan="4" className="p-20 text-center">
+                             <p className="text-[10px] font-bold text-slate-300 uppercase tracking-widest">No activity history recorded</p>
+                          </td>
+                       </tr>
+                    ) : (
+                       ussdLogs.slice(0, 10).map((log, i) => (
+                          <tr key={i} className="group hover:bg-slate-50/30 transition-colors">
+                             <td className="p-4 px-8">
+                                <span className="text-[11px] font-medium text-slate-900">{new Date(log.timestamp ? (log.timestamp > 10000000000 ? log.timestamp : log.timestamp * 1000) : Date.now()).toLocaleTimeString()}</span>
+                             </td>
+                             <td className="p-4">
+                                <div className="flex items-center gap-2">
+                                   <div className="w-1.5 h-1.5 rounded-full bg-slate-300 group-hover:bg-slate-900 transition-colors" />
+                                   <span className="text-[10px] font-bold text-slate-500 uppercase">#{normalizeId(log.device_id)?.slice(-6) || 'N/A'}</span>
+                                </div>
+                             </td>
+                             <td className="p-4">
+                                <p className="text-[11px] font-medium text-slate-500 max-w-[400px] truncate">{log.response || 'No carrier payload'}</p>
+                             </td>
+                             <td className="p-4 px-8 text-right">
+                                <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[9px] font-black uppercase tracking-widest ${
+                                  log.status === 'SUCCESS' ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'
+                                }`}>
+                                   {log.status === 'SUCCESS' ? <CheckCircle2 size={10} /> : <XCircle size={10} />}
+                                   {log.status}
+                                </div>
+                             </td>
+                          </tr>
+                       ))
+                    )}
+                 </tbody>
+              </table>
+           </div>
         </div>
       </div>
     );

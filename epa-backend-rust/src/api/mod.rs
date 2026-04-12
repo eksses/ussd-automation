@@ -183,6 +183,16 @@ pub async fn delete_script(
     StatusCode::NOT_FOUND
 }
 
+pub async fn get_ussd_history(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
+    let coll = state.db.db.collection::<Value>("ussd_logs");
+    let mut cursor = coll.find(doc! {}).await.unwrap();
+    let mut history = Vec::new();
+    while let Some(h) = futures_util::stream::StreamExt::next(&mut cursor).await {
+        history.push(h.unwrap());
+    }
+    Json(history)
+}
+
 pub async fn get_credentials(_auth: AuthUser, State(_state): State<Arc<GatewayState>>) -> impl IntoResponse {
     // In production, this would resolve from the API key registry in the database
     Json(json!({ "apiKey": "ek_live_8f3d2a1b9e0c7f6e5d4c3b2a1" }))

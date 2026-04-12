@@ -6,6 +6,7 @@ const useStore = create((set) => ({
   payments: [],
   methods: [],
   scripts: [],
+  ussdLogs: [],
   credentials: null,
   isConnected: false,
   isSyncing: false,
@@ -31,6 +32,9 @@ const useStore = create((set) => ({
   })),
   setScripts: (fn) => set((state) => ({ 
     scripts: typeof fn === 'function' ? fn(state.scripts) : fn 
+  })),
+  setUssdLogs: (fn) => set((state) => ({ 
+    ussdLogs: typeof fn === 'function' ? fn(state.ussdLogs) : fn 
   })),
   setCredentials: (credentials) => set({ credentials }),
   setConnected: (isConnected) => set({ isConnected }),
