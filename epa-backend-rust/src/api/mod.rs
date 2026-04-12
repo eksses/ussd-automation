@@ -192,7 +192,7 @@ pub async fn get_ussd_history(_auth: AuthUser, State(state): State<Arc<GatewaySt
         .limit(100)
         .build();
 
-    let mut cursor = coll.find(doc! {}, find_options).await.unwrap();
+    let mut cursor = coll.find(doc! {}).with_options(find_options).await.unwrap();
     let mut history = Vec::new();
     while let Some(h) = futures_util::stream::StreamExt::next(&mut cursor).await {
         history.push(h.unwrap());
