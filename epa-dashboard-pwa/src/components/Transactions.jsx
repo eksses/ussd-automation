@@ -128,7 +128,8 @@ const Transactions = () => {
                        </div>
                     </td>
                   </tr>
-                ))
+                    );
+                })
               )}
             </tbody>
           </table>
