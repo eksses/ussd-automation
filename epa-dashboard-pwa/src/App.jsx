@@ -34,12 +34,13 @@ const App = () => {
     const headers = { 'Authorization': `Bearer ${token}` };
 
     try {
-      const [pRes, dRes, sRes, cRes, hRes] = await Promise.all([
+      const [pRes, dRes, sRes, cRes, hRes, mRes] = await Promise.all([
         fetch(`${baseUrl}/api/payments`, { headers }),
         fetch(`${baseUrl}/api/devices`, { headers }),
         fetch(`${baseUrl}/api/scripts`, { headers }),
         fetch(`${baseUrl}/api/credentials`, { headers }).catch(() => null),
-        fetch(`${baseUrl}/api/ussd/history`, { headers }).catch(() => null)
+        fetch(`${baseUrl}/api/ussd/history`, { headers }).catch(() => null),
+        fetch(`${baseUrl}/api/methods`, { headers }).catch(() => null)
       ]);
 
       if (mRes.ok) {

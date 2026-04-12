@@ -152,17 +152,15 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
                 let _ = state.db.log_sms(log).await;
             }
         }
-        _ => {
-            // USSD Responses
+        Some("USSD_RESPONSE") => {
             if let Ok(mut resp) = serde_json::from_value::<UssdResponse>(json) {
                 resp.device_id = Some(device_id.to_string());
                 resp.timestamp = Some(chrono::Utc::now().timestamp_millis());
 
                 // USSD Report Parsing (Success Screen)
-                if resp.status == "success" {
+                if resp.status == "success" || resp.status == "SUCCESS" {
                     let (trx, fee, bal) = extractor::extract_success_report(&resp.response);
                     
-                    // Scope methods for USSD report matching
                     let methods = state.db.methods.read().await;
                     if let Some(method) = methods.first() {
                          if let Some(payment) = extractor::extract_payment(&resp.response, device_id, method) {
@@ -179,6 +177,10 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
                 let _ = state.db.log_ussd(resp).await;
             }
         }
+        Some("HEARTBEAT") => {
+            // Telemery only - no persistent logging to USSD ledger
+        }
+        _ => {}
     }
 
     // Handled Extracted Payments

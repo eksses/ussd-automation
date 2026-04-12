@@ -291,7 +291,9 @@ const Scripts = () => {
                           </td>
                        </tr>
                     ) : (
-                       ussdLogs.slice(0, 10).map((log) => (
+                       ussdLogs
+                        .filter(log => log.status !== 'heartbeat' && log.status !== 'HEARTBEAT')
+                        .slice(0, 10).map((log) => (
                           <tr key={normalizeId(log._id || log.execution_id)} className="group hover:bg-slate-50/30 transition-colors">
                              <td className="p-4 px-8">
                                 <span className="text-[11px] font-medium text-slate-900">{new Date(log.timestamp ? (log.timestamp > 10000000000 ? log.timestamp : log.timestamp * 1000) : Date.now()).toLocaleTimeString()}</span>
