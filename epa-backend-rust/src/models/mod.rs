@@ -100,6 +100,7 @@ pub struct Payment {
     pub trx_id: Option<String>,
     pub amount: String,
     pub sender: String,
+    pub category: String, // "CREDIT", "DEBIT", "UNKNOWN"
     pub method: String, // "bkash", "nagad"
     pub status: String, // "PENDING", "COMPLETED", "FAILED"
     pub raw_log: String,

@@ -26,6 +26,7 @@ pub fn extract_payment(raw_text: &str, device_id: &str, method: &PaymentMethod) 
     let amount = extracted_fields.get("amount").cloned().unwrap_or_else(|| "0.00".to_string());
     let trx_id = extracted_fields.get("trx_id").cloned();
     let sender = extracted_fields.get("sender").cloned().unwrap_or_else(|| "UNKNOWN".to_string());
+    let category = extracted_fields.get("category").cloned().unwrap_or_else(|| "UNKNOWN".to_string());
 
     let payment = Payment {
         id: None,
@@ -33,6 +34,7 @@ pub fn extract_payment(raw_text: &str, device_id: &str, method: &PaymentMethod) 
         trx_id,
         amount,
         sender,
+        category,
         method: method.identifier.clone(),
         status: "UNUSED".to_string(),
         raw_log: raw_text.to_string(),

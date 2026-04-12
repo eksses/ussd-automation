@@ -5,13 +5,18 @@ import useStore from '../store/useStore';
 const Registry = () => {
   const { methods, setMethods } = useStore();
   const [activeMethod, setActiveMethod] = useState({ 
-    name: 'BKASH PERSONAL', 
+    name: 'BKASH SYSTEM', 
     identifier: 'bkash', 
-    extractors: [], 
+    extractors: [
+      { field_name: 'AMOUNT', regex: '(?:Tk|received\\s+Tk)\\s+([\\d,.]+)', group_index: 1 },
+      { field_name: 'TRX_ID', regex: 'TrxID\\s+([A-Z0-9]+)', group_index: 1 },
+      { field_name: 'CATEGORY', regex: '(Send Money|received)', group_index: 1 }
+    ], 
     active: true 
   });
-  const [testText, setTestText] = useState('Cash-in received. Amount: Tk 500.00. TrxID: 9J28Z8A1. Balance: Tk 12500.50.');
+  const [testText, setTestText] = useState('Send Money Tk 1.00 to 01721626116 successful. Ref test. Fee Tk 0.00. Balance Tk 4.36. TrxID DDC53KQED9 at 12/04/2026 11:06');
   const [testResult, setTestResult] = useState({});
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     const results = {};
@@ -20,7 +25,13 @@ const Registry = () => {
         const re = new RegExp(ext.regex);
         const match = testText.match(re);
         if (match && match[ext.group_index]) {
-          results[ext.field_name] = match[ext.group_index];
+          let val = match[ext.group_index];
+          // Normalization for Category
+          if (ext.field_name === 'CATEGORY') {
+            if (val.toLowerCase().includes('send')) val = 'DEBIT';
+            if (val.toLowerCase().includes('received')) val = 'CREDIT';
+          }
+          results[ext.field_name] = val;
         } else {
           results[ext.field_name] = 'NO MATCH';
         }
@@ -38,8 +49,35 @@ const Registry = () => {
     });
   };
 
+  const prefillBkash = () => {
+    setActiveMethod({
+      ...activeMethod,
+      name: 'BKASH SMART RELAY',
+      identifier: 'bkash',
+      extractors: [
+        { field_name: 'AMOUNT', regex: '(?:Tk|received\\s+Tk)\\s+([\\d,.]+)', group_index: 1 },
+        { field_name: 'TRX_ID', regex: 'TrxID\\s+([A-Z0-9]+)', group_index: 1 },
+        { field_name: 'SENDER', regex: '(?:from|to)\\s+(\\d+)', group_index: 1 },
+        { field_name: 'CATEGORY', regex: '(Send Money|received)', group_index: 1 }
+      ]
+    });
+  };
+
   const saveMethod = async () => {
-    console.log("Saving Extractor config", activeMethod);
+    setSaving(true);
+    try {
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const res = await fetch(`${baseUrl}/api/methods`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(activeMethod)
+      });
+      if (res.ok) alert('Extraction rules deployed successfully!');
+    } catch (err) {
+      alert('Failed to deploy rules: ' + err.message);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -48,12 +86,21 @@ const Registry = () => {
       {/* High-Density Workshop Header */}
       <div className="native-surface border-none !p-0">
         <div className="flex items-center justify-between gap-4">
-           <div>
-              <h4 className="label-micro !text-[var(--core-navy)]">Extraction Workshop</h4>
-              <p className="text-[8px] font-black text-[var(--slate-400)] uppercase tracking-widest">Logic Designer</p>
+           <div className="flex items-center gap-3">
+              <div>
+                <h4 className="label-micro !text-[var(--core-navy)]">Extraction Workshop</h4>
+                <p className="text-[8px] font-black text-[var(--slate-400)] uppercase tracking-widest">Logic Designer</p>
+              </div>
+              <button 
+                onClick={prefillBkash}
+                className="ml-4 px-3 py-1 bg-pink-50 text-pink-500 rounded-lg text-[8px] font-black uppercase hover:bg-pink-100 transition-colors flex items-center gap-2"
+              >
+                <RefreshCw size={10} />
+                Quick-Start bKash
+              </button>
            </div>
-           <button onClick={saveMethod} className="btn-primary !py-2 !px-4">
-             DEPLOY
+           <button onClick={saveMethod} disabled={saving} className="btn-primary !py-2 !px-4 disabled:opacity-50">
+             {saving ? 'WIRING...' : 'DEPLOY'}
            </button>
         </div>
       </div>

@@ -80,7 +80,12 @@ pub async fn add_method(
     Json(method): Json<PaymentMethod>,
 ) -> impl IntoResponse {
     let coll = state.db.db.collection::<PaymentMethod>("payment_methods");
-    coll.insert_one(method).await.unwrap();
+    
+    // Perform Upsert based on identifier
+    let filter = doc! { "identifier": &method.identifier };
+    let update = doc! { "$set": mongodb::bson::to_bson(&method).unwrap() };
+    let _ = coll.update_one(filter, update).upsert(true).await.unwrap();
+    
     let _ = state.db.refresh_methods().await;
     StatusCode::CREATED
 }
