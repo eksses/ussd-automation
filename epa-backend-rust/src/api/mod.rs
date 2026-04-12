@@ -102,11 +102,20 @@ pub async fn add_method(
     
     // Perform Upsert based on identifier
     let filter = doc! { "identifier": &method.identifier };
-    let update = doc! { "$set": mongodb::bson::to_bson(&method).unwrap() };
-    let _ = coll.update_one(filter, update).upsert(true).await.unwrap();
+    
+    let bson_data = match mongodb::bson::to_bson(&method) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Serialization failed: {}", e)}))).into_response(),
+    };
+    
+    let update = doc! { "$set": bson_data };
+    
+    if let Err(e) = coll.update_one(filter, update).upsert(true).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Database update failed: {}", e)}))).into_response();
+    }
     
     let _ = state.db.refresh_methods().await;
-    StatusCode::CREATED
+    StatusCode::CREATED.into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -158,3 +167,7 @@ pub async fn list_scripts(_auth: AuthUser, State(state): State<Arc<GatewayState>
     Json(scripts)
 }
 
+pub async fn get_credentials(_auth: AuthUser, State(_state): State<Arc<GatewayState>>) -> impl IntoResponse {
+    // In production, this would resolve from the API key registry in the database
+    Json(json!({ "apiKey": "ek_live_8f3d2a1b9e0c7f6e5d4c3b2a1" }))
+}

@@ -1,137 +1,140 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   Zap, 
   Activity, 
-  ArrowUpRight, 
   ShieldCheck, 
   BarChart3, 
   History,
-  TrendingUp,
-  Cpu
+  Cpu,
+  ArrowUpRight
 } from 'lucide-react';
 import useStore from '../store/useStore';
+import LogProcessor from './common/LogProcessor';
 
 const Dashboard = () => {
-  const { logs, devices, isConnected } = useStore();
+  const { logs, devices, isConnected, payments, setPayments } = useStore();
+  const [loading, setLoading] = useState(!payments.length);
+
+  const fetchPayments = async () => {
+    try {
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const token = localStorage.getItem('token');
+      const res = await fetch(`${baseUrl}/api/payments`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setPayments(data);
+      }
+    } catch (err) {
+      console.error("Metric sync failed", err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchPayments();
+  }, [setPayments]);
+
+  // Calculate Real Metrics
+  const paymentList = Array.isArray(payments) ? payments : [];
+  const totalVolume = paymentList.reduce((acc, curr) => acc + (parseFloat(curr.amount) || 0), 0);
+  const successCount = paymentList.filter(p => (p.status || '').toUpperCase() === 'SUCCESS').length;
+  const integrity = paymentList.length > 0 ? (successCount / paymentList.length * 100).toFixed(1) : '100';
 
   const metrics = [
-    { label: 'Settlement Volume', val: '৳148,200', change: '+12.5%', icon: BarChart3, color: 'text-blue-500' },
-    { label: 'Active Nodes', val: devices.length, change: isConnected ? 'Pulse Active' : 'Link Out', icon: Zap, color: 'text-emerald-500' },
-    { label: 'Integrity Rate', val: '99.8%', change: 'Nominal', icon: ShieldCheck, color: 'text-blue-600' }
+    { label: 'Settlement volume', val: `৳${totalVolume.toLocaleString()}`, status: 'Live', icon: BarChart3, color: 'text-slate-900' },
+    { label: 'Active nodes', val: Array.isArray(devices) ? devices.length : 0, status: isConnected ? 'Operational' : 'Link offline', icon: Zap, color: isConnected ? 'text-emerald-600' : 'text-rose-500' },
+    { label: 'Integrity rate', val: `${integrity}%`, status: 'System nominal', icon: ShieldCheck, color: 'text-slate-900' }
   ];
 
   return (
-    <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-1000">
-      
-      {/* Metrics Row */}
+    <div className="space-y-8 animate-in fade-in duration-700">
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         {metrics.map((m, i) => (
           <div key={i} className="native-surface">
             <div className="flex items-center justify-between mb-4">
-               <div className="p-2.5 rounded-xl bg-slate-50 text-[var(--core-navy)]">
-                  <m.icon size={18} strokeWidth={2.5} />
+               <div className="p-2.5 rounded-xl bg-slate-50 text-slate-900 border border-slate-100">
+                  <m.icon size={16} strokeWidth={2} />
                </div>
-               <span className={`text-[9px] font-black uppercase px-2 py-1 rounded-md ${m.color === 'text-emerald-500' ? 'text-emerald-600 bg-emerald-50' : 'text-blue-600 bg-blue-50'}`}>
-                  {m.change}
+               <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-md ${m.status === 'Operational' || m.status === 'System nominal' || m.status === 'Live' ? 'text-emerald-600 bg-emerald-50' : 'text-slate-400 bg-slate-50'}`}>
+                  {m.status}
                </span>
             </div>
-            <h4 className="label-micro mb-1">{m.label}</h4>
-            <p className="text-2xl font-black tracking-tighter text-[var(--core-navy)]">{m.val}</p>
+            <div className="space-y-1">
+               <p className="label-micro tracking-widest">{m.label}</p>
+               <h3 className={`text-2xl font-bold tracking-tight ${m.color}`}>{m.val}</h3>
+            </div>
           </div>
         ))}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-        
-        {/* Activity Stream */}
-        <div className="lg:col-span-8 space-y-4">
-           <div className="flex items-center justify-between px-1">
-              <div className="flex items-center gap-2">
-                 <div className="w-1.5 h-1.5 rounded-full bg-[var(--success)] animate-pulse" />
-                 <h3 className="text-sm font-black uppercase tracking-tight text-[var(--core-navy)]">Activity Pulse</h3>
-              </div>
-              <button className="text-[9px] font-black text-[var(--slate-400)] hover:text-[var(--core-navy)] uppercase tracking-wider flex items-center gap-2">
-                 <History size={12} />
-                 Live Stream
-              </button>
-           </div>
-           
-           <div className="native-surface !p-0 overflow-hidden divide-y divide-slate-50">
-             {logs.length === 0 ? (
-               <div className="py-24 text-center bg-white">
-                  <Activity size={32} className="mx-auto mb-4 text-slate-100" />
-                  <p className="label-micro !text-slate-300">Listening to Protocol Signals...</p>
+        <div className="lg:col-span-8 space-y-6">
+            <div className="flex items-center justify-between px-1">
+               <div className="flex items-center gap-2">
+                  <Activity size={14} className="text-slate-900" />
+                  <h3 className="text-xs font-bold text-slate-900">Live traffic signals</h3>
                </div>
-             ) : (
-               logs.slice(-6).reverse().map((log, i) => (
-                 <div key={i} className="flex items-center gap-4 p-5 hover:bg-slate-50 transition-colors">
-                    <div className="w-8 h-8 rounded-lg bg-slate-50 border border-slate-100 flex items-center justify-center text-[var(--slate-400)] text-[10px] font-black">
-                       {log.type?.[0] || 'P'}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                       <p className="text-[10px] font-bold text-[var(--slate-400)] truncate uppercase mb-0.5">
-                          {log.type || 'PROTOCOL_EVENT'}
-                       </p>
-                       <p className="text-[11px] font-black text-[var(--core-navy)] truncate leading-tight font-mono tracking-tight">
-                          {log.body || log.response || JSON.stringify(log.data || log)}
-                       </p>
-                    </div>
-                    <div className="text-right shrink-0">
-                       <p className="text-[10px] font-black text-[var(--core-navy)]">
-                          {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                       </p>
-                       <span className="text-[8px] font-bold text-[var(--success)] uppercase">Verified</span>
-                    </div>
-                 </div>
-               ))
-             )}
-           </div>
-        </div>
-
-        {/* Fleet Sidebar */}
-        <div className="lg:col-span-4 space-y-6">
-           <div className="flex items-center justify-between px-1">
-              <h3 className="text-sm font-black uppercase tracking-tight text-[var(--core-navy)]">Fleet Integrity</h3>
-              <Cpu size={14} className="text-slate-300" />
-           </div>
-           
-           <div className="native-surface space-y-3">
-              {devices.length === 0 ? (
-                <div className="py-10 text-center label-micro !text-slate-200 border-2 border-dashed border-slate-50 rounded-xl">
-                   No Nodes Linked
+               <button className="text-[10px] font-bold text-slate-400 hover:text-slate-900 transition-colors uppercase tracking-widest">
+                  View full logs
+               </button>
+            </div>
+            
+            <div className="native-surface !p-0 overflow-hidden divide-y divide-slate-50">
+              {logs.length === 0 ? (
+                <div className="py-20 text-center bg-white">
+                   <Activity size={24} className="mx-auto mb-3 text-slate-100" />
+                   <p className="text-[10px] font-bold text-slate-300 uppercase tracking-widest">Listening for signals...</p>
                 </div>
               ) : (
-                devices.map(dev => (
-                  <div key={dev} className="flex items-center justify-between p-3.5 bg-slate-50/50 rounded-xl border border-slate-100">
-                     <div className="flex items-center gap-3">
-                        <div className="w-1.5 h-1.5 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.4)]" />
-                        <span className="text-[11px] font-black text-[var(--core-navy)] uppercase tracking-tight">
-                           {dev.slice(-8)}
-                        </span>
-                     </div>
-                     <span className="text-[8px] font-black text-emerald-600 uppercase">Active</span>
-                  </div>
+                logs.slice(0, 6).map((log, i) => (
+                  <LogProcessor key={i} log={log} />
                 ))
               )}
-           </div>
+            </div>
+         </div>
 
-           <div className="native-surface !bg-[var(--core-navy)] !text-white border-none relative overflow-hidden group">
-              <div className="absolute top-0 right-0 p-8 opacity-5 group-hover:opacity-10 transition-opacity">
-                 <ShieldCheck size={64} fill="white" />
-              </div>
-              <p className="label-micro !text-blue-200/40 mb-2">Protocol Shield</p>
-              <h4 className="text-lg font-black mb-4 leading-tight tracking-tighter uppercase">End-to-End Enterprise Security Active</h4>
-              <div className="flex items-center gap-2">
-                 <div className="w-1.5 h-1.5 rounded-full bg-blue-400" />
-                 <span className="text-[9px] font-black text-blue-200/60 uppercase">E2EE Protected</span>
-              </div>
-           </div>
-        </div>
+        <div className="lg:col-span-4 space-y-6">
+            <div className="flex items-center justify-between px-1">
+               <h3 className="text-xs font-bold text-slate-900">Fleet integrity</h3>
+               <Cpu size={14} className="text-slate-200" />
+            </div>
+            
+            <div className="native-surface space-y-3">
+               {devices.length === 0 ? (
+                 <div className="py-10 text-center text-[10px] font-bold uppercase text-slate-200 border border-dashed border-slate-100 rounded-xl">
+                    No nodes active
+                 </div>
+               ) : (
+                 devices.map(dev => (
+                   <div key={dev} className="flex items-center justify-between p-3 bg-slate-50 border border-slate-100 rounded-xl">
+                      <div className="flex items-center gap-3">
+                         <div className="w-1.5 h-1.5 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.4)]" />
+                         <span className="text-[11px] font-bold text-slate-900 uppercase">
+                            {dev.slice(-8)}
+                         </span>
+                      </div>
+                      <span className="text-[9px] font-bold text-emerald-600 uppercase">Live link</span>
+                   </div>
+                 ))
+               )}
+            </div>
 
+            <div className="native-surface bg-slate-900 border-none text-white relative h-32 flex flex-col justify-center overflow-hidden">
+               <div className="absolute top-0 right-0 p-4 opacity-10">
+                  <ShieldCheck size={64} />
+               </div>
+               <div className="relative z-10">
+                  <p className="text-[9px] font-bold text-slate-500 uppercase tracking-widest mb-1">Encrypted Gateway</p>
+                  <h4 className="text-sm font-bold tracking-tight">Access control active</h4>
+               </div>
+            </div>
+         </div>
       </div>
     </div>
   );
 };
 
 export default Dashboard;
-

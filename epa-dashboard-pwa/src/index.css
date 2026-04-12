@@ -1,21 +1,24 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap');
 @import "tailwindcss";
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;700&display=swap');
+/* Modular Stylesheet v2.0 - Corporate Minimalist */
 
 @theme {
   --color-core-navy: #0f172a;
   --color-action-blue: #2563eb;
   --color-base-white: #ffffff;
-  --color-subtle-gray: #f9fafb;
+  --color-subtle-gray: #f8fafc;
   --color-success: #10b981;
   --color-error: #ef4444;
-  --color-slate-600: #475569;
-  --color-slate-400: #94a3b8;
-  --color-slate-200: #e2e8f0;
   --color-warning: #f59e0b;
-  --color-border-subtle: #f1f5f9;
+  --color-slate-50: #f8fafc;
+  --color-slate-100: #f1f5f9;
+  --color-slate-200: #e2e8f0;
+  --color-slate-300: #cbd5e1;
+  --color-slate-400: #94a3b8;
+  --color-slate-500: #64748b;
+  --color-slate-600: #475569;
   
-  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 }
 
 :root {
@@ -25,67 +28,60 @@
   --subtle-gray: var(--color-subtle-gray);
   --success: var(--color-success);
   --error: var(--color-error);
-  --slate-600: var(--color-slate-600);
-  --slate-400: var(--color-slate-400);
-  --slate-200: var(--color-slate-200);
   --warning: var(--color-warning);
-  --border-subtle: var(--color-border-subtle);
+  --slate-600: var(--color-slate-600);
+  --slate-500: var(--color-slate-500);
+  --slate-400: var(--color-slate-400);
+  --slate-300: var(--color-slate-300);
+  --slate-200: var(--color-slate-200);
+  --slate-100: var(--color-slate-100);
+  --border-subtle: var(--color-slate-100);
   
-  --mobile-px: 1.25rem;
+  --mobile-px: 1.5rem;
   --mobile-py: 1.5rem;
   --desktop-px: 2.5rem;
 }
 
 @layer base {
   body {
-    @apply bg-[var(--subtle-gray)] text-[var(--color-core-navy)] font-sans antialiased;
-    background-color: var(--subtle-gray) !important;
-    -webkit-tap-highlight-color: transparent;
+    @apply bg-slate-50 text-slate-900 font-sans antialiased;
+    background-color: #f8fafc !important;
   }
 
-  #root {
-    width: 100%;
-    min-height: 100vh;
+  h1, h2, h3, h4 {
+    @apply tracking-tighter;
   }
 
   .label-micro {
-    @apply text-[10px] font-extrabold uppercase tracking-widest text-[var(--slate-400)];
+    @apply text-[9px] font-bold uppercase tracking-widest text-slate-400 opacity-80;
   }
 }
 
 @layer components {
   .native-surface {
-    @apply bg-white border border-[var(--border-subtle)] rounded-xl p-6 shadow-[0_1px_3px_0_rgba(0,0,0,0.02)];
-    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-  }
-
-  .native-surface:hover {
-    @apply border-[var(--slate-200)] shadow-[0_10px_40px_-10px_rgba(0,0,0,0.03)];
+    @apply bg-white border border-slate-100 rounded-2xl p-6 shadow-sm;
   }
 
   .btn-primary {
-    @apply bg-[var(--core-navy)] text-white px-5 py-3 rounded-xl font-bold
-           text-[11px] uppercase tracking-wider transition-all duration-200 
-           active:scale-[0.97] disabled:opacity-50;
+    @apply bg-slate-900 text-white px-6 py-3 rounded-xl font-bold text-[11px] uppercase tracking-wide transition-all active:scale-[0.98] disabled:opacity-50;
   }
 
   .btn-secondary {
-    @apply border border-[var(--border-subtle)] bg-white text-[var(--slate-600)] 
-           px-4 py-2.5 rounded-xl font-bold text-[10px] uppercase tracking-wider
-           transition-all duration-200 active:bg-slate-50;
+    @apply bg-white border border-slate-200 text-slate-600 px-5 py-2.5 rounded-xl font-bold text-[10px] uppercase tracking-wide transition-all hover:bg-slate-50;
   }
 
-  .list-item-native {
-    @apply flex items-center gap-4 p-4 rounded-xl transition-all hover:bg-slate-50;
+  .sidebar-link {
+    @apply flex items-center gap-3 px-4 py-2.5 rounded-xl text-[11px] font-semibold text-slate-500 transition-all hover:bg-slate-50 hover:text-slate-900;
+  }
+
+  .sidebar-link.active {
+    @apply bg-slate-100/80 text-slate-900 font-bold;
   }
 }
 
 ::-webkit-scrollbar {
-  width: 6px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
+  width: 5px;
 }
 ::-webkit-scrollbar-thumb {
-  @apply bg-[var(--slate-200)] rounded-full;
+  @apply bg-slate-200 rounded-full;
 }
