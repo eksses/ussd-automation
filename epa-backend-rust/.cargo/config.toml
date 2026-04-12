@@ -1,0 +1,9 @@
+# Standalone Windows Binary Configuration
+# This forces the Rust compiler to embed the C runtime (VCRUNTIME140.dll) 
+# directly into the .exe, making it portable across all Windows systems.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

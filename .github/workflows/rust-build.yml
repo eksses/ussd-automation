@@ -1,23 +1,26 @@
-name: Build EPA Rust Engine
+name: Production Artifact Engine
 
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
-  workflow_dispatch: # Allow manual trigger
+  workflow_dispatch:
 
 jobs:
   build:
-    name: Build for ${{ matrix.target }}
+    name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            artifact_name: epa-engine-linux
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+            artifact_name: epa-engine-windows
 
     steps:
       - uses: actions/checkout@v4
@@ -27,19 +30,49 @@ jobs:
         with:
           targets: ${{ matrix.target }}
           
-      - name: Rust Cache
+      - name: Cache Build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: epa-backend-rust
           
-      - name: Build Binary
-        run: cargo build --release --target ${{ matrix.target }}
+      - name: Compile Profile (Release)
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" == "windows-latest" ]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          else
+            export RUSTFLAGS="-C strip=symbols"
+          fi
+          cargo build --release --target ${{ matrix.target }}
         working-directory: epa-backend-rust
-        
-      - name: Upload Artifact
+
+      - name: Prepare Artifacts (Unix)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cd epa-backend-rust/target/${{ matrix.target }}/release
+          chmod +x epa-backend-rust
+          mv epa-backend-rust epa-engine
+
+      - name: Prepare Artifacts (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          cd epa-backend-rust/target/${{ matrix.target }}/release
+          Move-Item epa-backend-rust.exe epa-engine.exe
+
+      - name: Compress Binaries (UPX)
+        uses: svenstaro/upx-action@v2
+        with:
+          files: |
+            epa-backend-rust/target/${{ matrix.target }}/release/epa-engine
+            epa-backend-rust/target/${{ matrix.target }}/release/epa-engine.exe
+          args: --best --lzma
+          strip: true
+
+      - name: Archive Bundle
         uses: actions/upload-artifact@v4
         with:
-          name: epa-engine-${{ matrix.target }}
+          name: ${{ matrix.artifact_name }}
           path: |
-            epa-backend-rust/target/${{ matrix.target }}/release/epa-backend-rust
-            epa-backend-rust/target/${{ matrix.target }}/release/epa-backend-rust.exe
+            epa-backend-rust/target/${{ matrix.target }}/release/epa-engine
+            epa-backend-rust/target/${{ matrix.target }}/release/epa-engine.exe
