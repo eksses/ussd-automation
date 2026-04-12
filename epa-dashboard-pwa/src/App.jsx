@@ -119,9 +119,10 @@ const App = () => {
           setDevices(prev => prev.filter(id => id !== data.device_id));
         } else if (data.type === 'PAYMENT_DETECTED') {
           setPayments(prev => [data.data, ...prev]);
-        } else if (data.type === 'USSD_RESPONSE') {
+        } else if (data.type === 'USSD_RESPONSE' || data.type === 'HEARTBEAT' || data.status) {
           const { setUssdLogs } = useStore.getState();
-          setUssdLogs(prev => [data.data, ...prev]);
+          const logPayload = data.type === 'USSD_RESPONSE' ? data.data : data;
+          setUssdLogs(prev => [logPayload, ...prev]);
         }
         addLog(data);
       } catch (err) {
