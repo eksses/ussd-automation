@@ -11,9 +11,9 @@ import {
 import useStore from '../store/useStore';
 
 const Transactions = () => {
+  const { payments: transactions, isSyncing, normalizeId } = useStore();
   const [filter, setFilter] = useState('ALL');
   const [search, setSearch] = useState('');
-  const { payments: transactions, isSyncing } = useStore();
   const loading = isSyncing && !transactions.length;
 
   const filtered = transactions.filter(t => {
@@ -98,7 +98,7 @@ const Transactions = () => {
                 filtered.map((t, i) => {
                   const dateObj = new Date(t.timestamp ? t.timestamp * 1000 : Date.now());
                   return (
-                    <tr key={i} className="hover:bg-slate-50/50 transition-colors group">
+                    <tr key={normalizeId(t._id || t.id) || i} className="hover:bg-slate-50/50 transition-colors group">
                       <td className="p-4 px-6">
                          <p className="text-[11px] font-medium text-slate-900">{dateObj.toLocaleDateString()}</p>
                          <p className="text-[9px] font-bold text-slate-400 lowercase">{dateObj.toLocaleTimeString()}</p>

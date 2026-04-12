@@ -16,16 +16,14 @@ const App = () => {
   const [isLogin, setIsLogin] = useState(!!localStorage.getItem('token'));
   const [auth, setAuth] = useState({ user: '', pass: '' });
   const [loading, setLoading] = useState(false);
-  const { 
-    isConnected, 
-    setConnected, 
-    addLog, 
-    setDevices, 
-    setPayments, 
-    setScripts, 
-    setCredentials,
-    setSyncing
-  } = useStore();
+  const setConnected = useStore(s => s.setConnected);
+  const addLog = useStore(s => s.addLog);
+  const setDevices = useStore(s => s.setDevices);
+  const setPayments = useStore(s => s.setPayments);
+  const setScripts = useStore(s => s.setScripts);
+  const setCredentials = useStore(s => s.setCredentials);
+  const setSyncing = useStore(s => s.setSyncing);
+  const isConnected = useStore(s => s.isConnected);
 
   const globalSync = async () => {
     const token = localStorage.getItem('token');
@@ -36,12 +34,23 @@ const App = () => {
     const headers = { 'Authorization': `Bearer ${token}` };
 
     try {
-      const [pRes, dRes, sRes, cRes] = await Promise.all([
+      const [pRes, dRes, sRes, cRes, hRes] = await Promise.all([
         fetch(`${baseUrl}/api/payments`, { headers }),
         fetch(`${baseUrl}/api/devices`, { headers }),
-        fetch(`${baseUrl}/api/methods`, { headers }),
-        fetch(`${baseUrl}/api/credentials`, { headers }).catch(() => null) 
+        fetch(`${baseUrl}/api/scripts`, { headers }),
+        fetch(`${baseUrl}/api/credentials`, { headers }).catch(() => null),
+        fetch(`${baseUrl}/api/ussd/history`, { headers }).catch(() => null)
       ]);
+
+      if (mRes.ok) {
+        const mData = await mRes.json();
+        const { setMethods } = useStore.getState();
+        setMethods(mData || []);
+      }
+      if (hRes && hRes.ok) {
+        const hData = await hRes.json();
+        useStore.getState().setUssdLogs(hData || []);
+      }
 
       if (pRes.ok) {
         const pData = await pRes.json();
@@ -49,7 +58,8 @@ const App = () => {
       }
       if (dRes.ok) {
         const dData = await dRes.json();
-        setDevices(Array.isArray(dData) ? dData : []);
+        // Rust backend returns { "devices": [...] }
+        setDevices(Array.isArray(dData.devices) ? dData.devices : []);
       }
       if (sRes.ok) {
         const sData = await sRes.json();
@@ -106,6 +116,11 @@ const App = () => {
           setDevices(prev => (prev.includes(data.device_id) ? prev : [...prev, data.device_id]));
         } else if (data.type === 'DEVICE_OFFLINE') {
           setDevices(prev => prev.filter(id => id !== data.device_id));
+        } else if (data.type === 'PAYMENT_DETECTED') {
+          setPayments(prev => [data.data, ...prev]);
+        } else if (data.type === 'USSD_RESPONSE') {
+          const { setUssdLogs } = useStore.getState();
+          setUssdLogs(prev => [data.data, ...prev]);
         }
         addLog(data);
       } catch (err) {
@@ -113,7 +128,7 @@ const App = () => {
       }
     };
     return () => ws.close();
-  }, [setConnected, setDevices, addLog]);
+  }, [isLogin, setConnected, setDevices, addLog]);
 
   if (!isLogin) {
     return (

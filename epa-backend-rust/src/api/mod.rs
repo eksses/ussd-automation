@@ -167,6 +167,73 @@ pub async fn list_scripts(_auth: AuthUser, State(state): State<Arc<GatewayState>
     Json(scripts)
 }
 
+pub async fn delete_script(
+    _auth: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<Arc<GatewayState>>,
+) -> impl IntoResponse {
+    if let Ok(oid) = mongodb::bson::oid::ObjectId::parse_str(&id) {
+        let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
+        if let Ok(res) = coll.delete_one(doc! { "_id": oid }).await {
+            if res.deleted_count > 0 {
+                return StatusCode::OK;
+            }
+        }
+    }
+    StatusCode::NOT_FOUND
+}
+
+pub async fn get_ussd_history(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let coll = state.db.db.collection::<Value>("ussd_logs");
+    
+    let find_options = mongodb::options::FindOptions::builder()
+        .sort(doc! { "_id": -1 })
+        .limit(100)
+        .build();
+
+    let mut cursor = coll.find(doc! {}).with_options(find_options).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+
+    let mut history = Vec::new();
+    while let Some(res) = futures_util::stream::StreamExt::next(&mut cursor).await {
+        match res {
+            Ok(h) => history.push(h),
+            Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))),
+        }
+    }
+    Ok(Json(history))
+}
+
+pub async fn get_methods(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let coll = state.db.db.collection::<PaymentMethod>("payment_methods");
+    let mut cursor = coll.find(doc! {}).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+
+    let mut methods = Vec::new();
+    while let Some(res) = futures_util::stream::StreamExt::next(&mut cursor).await {
+        match res {
+            Ok(m) => methods.push(m),
+            Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))),
+        }
+    }
+    Ok(Json(methods))
+}
+
+pub async fn delete_method(
+    _auth: AuthUser,
+    axum::extract::Path(identifier): axum::extract::Path<String>,
+    State(state): State<Arc<GatewayState>>,
+) -> impl IntoResponse {
+    let coll = state.db.db.collection::<PaymentMethod>("payment_methods");
+    if let Ok(res) = coll.delete_one(doc! { "identifier": identifier }).await {
+        if res.deleted_count > 0 {
+            let _ = state.db.refresh_methods().await;
+            return StatusCode::OK;
+        }
+    }
+    StatusCode::NOT_FOUND
+}
+
 pub async fn get_credentials(_auth: AuthUser, State(_state): State<Arc<GatewayState>>) -> impl IntoResponse {
     // In production, this would resolve from the API key registry in the database
     Json(json!({ "apiKey": "ek_live_8f3d2a1b9e0c7f6e5d4c3b2a1" }))

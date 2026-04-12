@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use axum::{
-    routing::{get, post},
+    routing::{get, post, delete},
     Router,
 };
 use tower_http::cors::CorsLayer;
@@ -71,11 +71,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/login", post(api::login))
         .route("/api/devices", get(api::list_devices))
         .route("/api/payments", get(api::get_payments))
-        .route("/api/methods", post(api::add_method))
+        .route("/api/methods", get(api::get_methods).post(api::add_method))
+        .route("/api/methods/:identifier", delete(api::delete_method))
         .route("/api/scripts", get(api::list_scripts).post(api::save_script))
+        .route("/api/scripts/:id", delete(api::delete_script))
         .route("/api/trigger", post(api::trigger_script))
         .route("/api/verify", post(api::verify_payment))
         .route("/api/credentials", get(api::get_credentials))
+        .route("/api/ussd/history", get(api::get_ussd_history))
         
         // Middlewares
         .layer(
