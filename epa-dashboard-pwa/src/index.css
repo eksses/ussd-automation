@@ -25,8 +25,9 @@
   --error: var(--color-error);
   --slate-600: var(--color-slate-600);
   --slate-400: var(--color-slate-400);
+  --slate-200: #e2e8f0;
   --border-subtle: var(--color-border-subtle);
-  
+
   --mobile-px: 1.25rem;
   --mobile-py: 1.5rem;
   --desktop-px: 2.5rem;
@@ -46,6 +47,10 @@
 
   .label-micro {
     @apply text-[10px] font-extrabold uppercase tracking-widest text-[var(--slate-400)];
+  }
+
+  .text-finance {
+    @apply text-[var(--action-blue)];
   }
 }
 
@@ -73,6 +78,15 @@
 
   .list-item-native {
     @apply flex items-center gap-4 p-4 rounded-xl transition-all hover:bg-slate-50;
+  }
+
+  .sidebar-link {
+    @apply flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all cursor-pointer
+           text-[var(--slate-600)] hover:bg-slate-50 hover:text-[var(--core-navy)];
+  }
+
+  .sidebar-link.active {
+    @apply bg-[var(--core-navy)] text-white;
   }
 }
 

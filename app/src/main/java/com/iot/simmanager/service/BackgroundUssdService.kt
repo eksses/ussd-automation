@@ -91,6 +91,7 @@ class BackgroundUssdService : Service() {
     override fun onCreate() {
         super.onCreate()
         // PARTIAL_WAKE_LOCK — keeps CPU running when screen is off
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IotSimManager::CpuWakeLock")
         cpuWakeLock?.acquire()
 
@@ -110,8 +111,8 @@ class BackgroundUssdService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             logger.d("Service", "Stopping service via ACTION_STOP")
+            runBlocking { settingsManager.setServiceEnabled(false) }
             webSocketClient.disconnect()
-            scope.launch { settingsManager.setServiceEnabled(false) }
             stopForeground(true)
             stopSelf()
             return START_NOT_STICKY

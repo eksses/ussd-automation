@@ -132,7 +132,7 @@ class WebSocketClient @Inject constructor(
         val token = lastToken ?: return
         if (!connectionState.value && !isDisconnectionIntentional) {
             logger.d("WS", "⚡ Manual reconnect triggered by connectivity monitor")
-            connect(url, token)
+            triggerReconnect()
         }
     }
 

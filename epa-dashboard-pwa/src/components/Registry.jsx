@@ -29,7 +29,7 @@ const Registry = () => {
           // Normalization for Category
           if (ext.field_name === 'CATEGORY') {
             if (val.toLowerCase().includes('send')) val = 'DEBIT';
-            if (val.toLowerCase().includes('received')) val = 'CREDIT';
+            else if (val.toLowerCase().includes('received')) val = 'CREDIT';
           }
           results[ext.field_name] = val;
         } else {
@@ -67,12 +67,22 @@ const Registry = () => {
     setSaving(true);
     try {
       const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const token = localStorage.getItem('token');
+      if (!token) {
+        alert('Authentication required. Please log in.');
+        setSaving(false);
+        return;
+      }
       const res = await fetch(`${baseUrl}/api/methods`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
         body: JSON.stringify(activeMethod)
       });
       if (res.ok) alert('Extraction rules deployed successfully!');
+      else alert('Failed to deploy rules: ' + (await res.text()));
     } catch (err) {
       alert('Failed to deploy rules: ' + err.message);
     } finally {

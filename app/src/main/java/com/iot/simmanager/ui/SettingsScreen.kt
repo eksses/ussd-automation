@@ -104,6 +104,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val isConnected by viewModel.connectionState.collectAsState()
+    val serviceEnabled by viewModel.serviceEnabled.collectAsState(initial = false)
     var selectedTab by remember { mutableStateOf(0) }
     var permissionsGranted by remember { mutableStateOf(false) }
 
@@ -203,7 +204,7 @@ fun SettingsScreen(
                 ) {
                     Button(
                         onClick = {
-                            if (isConnected) {
+                            if (serviceEnabled) {
                                 val stopIntent = Intent(context, com.iot.simmanager.service.BackgroundUssdService::class.java).apply {
                                     action = com.iot.simmanager.service.BackgroundUssdService.ACTION_STOP
                                 }
@@ -217,16 +218,16 @@ fun SettingsScreen(
                         enabled = permissionsGranted,
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (!permissionsGranted) TextMuted else (if (isConnected) RedFg else Teal),
+                            containerColor = if (!permissionsGranted) TextMuted else (if (serviceEnabled) RedFg else Teal),
                             contentColor = BgDark
                         ),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Icon(if (isConnected) Icons.Filled.Stop else Icons.Filled.PlayArrow, null, modifier = Modifier.size(16.dp))
+                        Icon(if (serviceEnabled) Icons.Filled.Stop else Icons.Filled.PlayArrow, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            if (!permissionsGranted) "Grant Permissions" 
-                            else if (isConnected) "Stop Engine" 
+                            if (!permissionsGranted) "Grant Permissions"
+                            else if (serviceEnabled) "Stop Engine"
                             else "Start Engine",
                             fontWeight = FontWeight.Bold
                         )

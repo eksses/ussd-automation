@@ -25,8 +25,12 @@ const Transactions = () => {
       const res = await fetch(`${baseUrl}/api/payments`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
+      if (!res.ok) {
+        console.error("Ledger Fetch Error: HTTP", res.status);
+        return;
+      }
       const data = await res.json();
-      setTransactions(data.reverse()); // Newest first
+      setTransactions([...data].reverse()); // Newest first
     } catch (err) {
       console.error("Ledger Fetch Error", err);
     } finally {
