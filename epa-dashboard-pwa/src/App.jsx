@@ -106,7 +106,11 @@ const App = () => {
   }, [isLogin]);
 
   useEffect(() => {
-    const wsUrl = import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000';
+    let wsUrl = import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000';
+    // Dynamic protocol negotiation (Upgrade to WSS if on HTTPS)
+    if (window.location.protocol === 'https:') {
+      wsUrl = wsUrl.replace('ws://', 'wss://');
+    }
     const ws = new WebSocket(`${wsUrl}/ui`);
     ws.onopen = () => setConnected(true);
     ws.onclose = () => setConnected(false);
