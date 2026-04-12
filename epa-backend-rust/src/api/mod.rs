@@ -185,12 +185,34 @@ pub async fn delete_script(
 
 pub async fn get_ussd_history(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let coll = state.db.db.collection::<Value>("ussd_logs");
-    let mut cursor = coll.find(doc! {}).await.unwrap();
+    
+    // Sort by _id descending (newest first) and limit to 100
+    let find_options = mongodb::options::FindOptions::builder()
+        .sort(doc! { "_id": -1 })
+        .limit(100)
+        .build();
+
+    let mut cursor = coll.find(doc! {}, find_options).await.unwrap();
     let mut history = Vec::new();
     while let Some(h) = futures_util::stream::StreamExt::next(&mut cursor).await {
         history.push(h.unwrap());
     }
     Json(history)
+}
+
+pub async fn delete_method(
+    _auth: AuthUser,
+    axum::extract::Path(identifier): axum::extract::Path<String>,
+    State(state): State<Arc<GatewayState>>,
+) -> impl IntoResponse {
+    let coll = state.db.db.collection::<PaymentMethod>("payment_methods");
+    if let Ok(res) = coll.delete_one(doc! { "identifier": identifier }).await {
+        if res.deleted_count > 0 {
+            let _ = state.db.refresh_methods().await;
+            return StatusCode::OK;
+        }
+    }
+    StatusCode::NOT_FOUND
 }
 
 pub async fn get_credentials(_auth: AuthUser, State(_state): State<Arc<GatewayState>>) -> impl IntoResponse {

@@ -44,6 +44,7 @@ const Registry = () => {
         },
         body: JSON.stringify(activeMethod)
       });
+      
       if (res.ok) {
         alert('Extraction logic synced to gateway');
         setMethods(prev => {
@@ -52,9 +53,36 @@ const Registry = () => {
           return [...prev, activeMethod];
         });
         setEditMode(false);
+      } else {
+        const msg = res.status === 401 
+          ? 'Unauthorized: Account identity validation failed.'
+          : `Sync rejected: ${res.status} ${res.statusText}`;
+        alert(msg);
       }
     } catch (err) {
-      alert('Sync failure');
+      alert('Sync failure: ' + err.message);
+    }
+  };
+
+  const purgeMethod = async () => {
+    if (!activeMethod.identifier || !window.confirm(`Permanently purge "${activeMethod.name}" logic?`)) return;
+
+    try {
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const token = localStorage.getItem('token');
+      const res = await fetch(`${baseUrl}/api/methods/${activeMethod.identifier}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+
+      if (res.ok) {
+        setMethods(prev => prev.filter(m => m.identifier !== activeMethod.identifier));
+        setEditMode(false);
+      } else {
+        alert('Purge rejected: Logic is protected or active.');
+      }
+    } catch (err) {
+      alert('Purge failure: ' + err.message);
     }
   };
 
@@ -63,6 +91,12 @@ const Registry = () => {
       ...activeMethod,
       extractors: [...activeMethod.extractors, { field_name: '', regex: '', group_index: 1 }]
     });
+  };
+
+  const removeExtractor = (index) => {
+    const next = [...activeMethod.extractors];
+    next.splice(index, 1);
+    setActiveMethod({ ...activeMethod, extractors: next });
   };
 
   const runTest = () => {
@@ -74,9 +108,11 @@ const Registry = () => {
         if (match && match[ext.group_index]) {
           results[ext.field_name || 'unnamed'] = match[ext.group_index];
         } else {
-          results[ext.field_name || 'unnamed'] = 'INVALID REGEX';
+          // Valid regex but no match found
+          results[ext.field_name || 'unnamed'] = 'NO MATCH';
         }
       } catch (e) {
+        // Syntax error in regex
         results[ext.field_name || 'unnamed'] = 'INVALID REGEX';
       }
     });
@@ -91,7 +127,10 @@ const Registry = () => {
              <h2 className="text-xl font-bold text-slate-900 tracking-tight">Extraction workshop</h2>
              <p className="text-xs font-medium text-slate-400">Logic parser for USSD & SMS payload extraction</p>
           </div>
-          <button onClick={() => setEditMode(true)} className="btn-primary flex items-center gap-2">
+          <button onClick={() => {
+             setActiveMethod({ name: 'New Connection', extractors: [], webhook_url: '', active: true, identifier: '' });
+             setEditMode(true);
+          }} className="btn-primary flex items-center gap-2">
             <Plus size={16} />
             New Logic
           </button>
@@ -143,7 +182,10 @@ const Registry = () => {
             ← Exit Workshop
          </button>
          <div className="flex items-center gap-3">
-            <button className="btn-secondary text-red-500 border-red-50 flex items-center gap-2">
+            <button 
+              onClick={purgeMethod}
+              className="btn-secondary text-red-500 border-red-50 flex items-center gap-2"
+            >
                <Trash size={14} />
                Purge
             </button>
@@ -155,7 +197,7 @@ const Registry = () => {
       </div>
 
       <div className="lg:col-span-5 space-y-6">
-         <div className="native-surface">
+         <div className="native-surface border-slate-200">
             <h3 className="text-xs font-bold text-slate-900 uppercase tracking-widest mb-6 flex items-center gap-2">
                <Settings2 size={14} /> Connection Identity
             </h3>
@@ -210,12 +252,15 @@ const Registry = () => {
                </button>
 
                {testResult && (
-                  <div className="pt-4 space-y-3">
+                  <div className="pt-4 space-y-3 animate-in slide-in-from-top-2 duration-300">
                      <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Extracted Results</p>
                      {Object.entries(testResult).map(([k, v]) => (
-                        <div key={k} className="flex items-center justify-between bg-slate-50 p-3 rounded-lg">
+                        <div key={k} className="flex items-center justify-between bg-slate-50 p-3 rounded-lg border border-slate-100">
                            <span className="text-[10px] font-bold text-slate-500 uppercase">{k}</span>
-                           <span className={`text-[11px] font-mono font-bold ${v === 'INVALID REGEX' ? 'text-red-500' : 'text-slate-900'}`}>{v}</span>
+                           <span className={`text-[11px] font-mono font-bold ${
+                             v === 'INVALID REGEX' ? 'text-red-500' : 
+                             v === 'NO MATCH' ? 'text-amber-500' : 'text-slate-900'
+                           }`}>{v}</span>
                         </div>
                      ))}
                   </div>
@@ -238,7 +283,10 @@ const Registry = () => {
             <div className="space-y-6">
                {activeMethod.extractors.map((ext, i) => (
                   <div key={i} className="p-6 bg-slate-50 rounded-2xl border border-slate-100 space-y-6 group relative">
-                    <button className="absolute top-4 right-4 text-slate-200 hover:text-red-500 transition-colors">
+                    <button 
+                      onClick={() => removeExtractor(i)}
+                      className="absolute top-4 right-4 text-slate-200 hover:text-red-500 transition-colors"
+                    >
                       <Trash size={14} />
                     </button>
 
