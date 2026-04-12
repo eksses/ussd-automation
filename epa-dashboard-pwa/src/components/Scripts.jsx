@@ -254,69 +254,83 @@ const Scripts = () => {
 
       {/* Interactive Test Modal */}
       {showTestModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-slate-900/40 backdrop-blur-sm animate-in fade-in duration-300 font-sans">
-          <div className="w-full max-w-md bg-white rounded-[32px] overflow-hidden shadow-2xl animate-in zoom-in-95 slide-in-from-bottom-8 duration-500">
-             <div className="p-8 border-b border-slate-50 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-slate-900/40 backdrop-blur-sm animate-in fade-in duration-300 font-sans">
+          <div className="w-full max-w-md sm:max-w-4xl bg-white rounded-[24px] sm:rounded-[40px] overflow-hidden shadow-2xl animate-in zoom-in-95 slide-in-from-bottom-8 duration-500 max-h-[90vh] flex flex-col">
+             <div className="p-6 sm:p-10 border-b border-slate-50 flex items-center justify-between flex-shrink-0">
                 <div>
-                   <h3 className="text-lg font-bold text-slate-900 tracking-tight">Direct Node Trigger</h3>
+                   <h3 className="text-xl font-bold text-slate-900 tracking-tight">Direct Node Trigger</h3>
                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1">Pre-flight variable injection</p>
                 </div>
-                <button onClick={() => setShowTestModal(false)} className="w-8 h-8 rounded-full bg-slate-50 flex items-center justify-center text-slate-400 hover:text-slate-900 transition-all">
-                   <X size={16} />
+                <button onClick={() => setShowTestModal(false)} className="w-10 h-10 rounded-full bg-slate-50 flex items-center justify-center text-slate-400 hover:text-slate-900 transition-all">
+                   <X size={20} />
                 </button>
              </div>
 
-             <div className="p-8 space-y-8">
-                {/* Node Selector */}
-                <div className="space-y-3">
-                   <label className="label-micro lowercase first-letter:uppercase flex items-center gap-2">
-                     <Cpu size={12} className="text-slate-900" /> Target gateway node
-                   </label>
-                   <select 
-                     className="w-full bg-slate-50 border border-slate-100 rounded-2xl px-5 py-4 text-xs font-bold text-slate-900 focus:bg-white focus:border-slate-900 outline-none transition-all appearance-none cursor-pointer"
-                     value={targetNode}
-                     onChange={e => setTargetNode(e.target.value)}
-                   >
-                     {devices.length === 0 ? (
-                        <option>No nodes online</option>
-                     ) : (
-                        devices.map(dev => (
-                          <option key={dev} value={dev}>Node {dev.slice(-8).toUpperCase()}</option>
-                        ))
-                     )}
-                   </select>
-                </div>
+             <div className="p-6 sm:p-10 space-y-10 overflow-y-auto flex-grow">
+                {/* Two Column Layout on Desktop */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-10">
+                   {/* Left Column: Config */}
+                   <div className="space-y-8">
+                     <div className="space-y-4">
+                        <label className="label-micro lowercase first-letter:uppercase flex items-center gap-2">
+                           <Cpu size={14} className="text-slate-900" /> Target gateway node
+                        </label>
+                        <select 
+                           className="w-full bg-slate-50 border border-slate-100 rounded-[20px] px-6 py-4 text-xs font-bold text-slate-900 focus:bg-white focus:border-slate-900 outline-none transition-all appearance-none cursor-pointer"
+                           value={targetNode}
+                           onChange={e => setTargetNode(e.target.value)}
+                        >
+                           {devices.length === 0 ? (
+                              <option>No nodes online</option>
+                           ) : (
+                              devices.map(dev => (
+                                <option key={dev} value={dev}>Node {dev.slice(-8).toUpperCase()}</option>
+                              ))
+                           )}
+                        </select>
+                     </div>
 
-                {/* Dynamic Variables */}
-                <div className="space-y-4">
-                   <label className="label-micro lowercase first-letter:uppercase flex items-center gap-2">
-                     <Zap size={12} className="text-amber-500" /> Parameter map
-                   </label>
-                   
-                   {Object.keys(testVars).length === 0 ? (
-                      <div className="p-5 rounded-2xl border border-dashed border-slate-200 text-center">
-                         <p className="text-[10px] font-bold text-slate-300 uppercase tracking-widest">No variables required</p>
-                         <p className="text-[9px] text-slate-400 mt-1">Static sequence detection</p>
-                      </div>
-                   ) : (
-                      <div className="space-y-4">
-                         {Object.keys(testVars).map(v => (
-                            <div key={v} className="space-y-2">
-                               <p className="text-[10px] font-bold text-slate-400 uppercase tracking-tight pl-1">{v}</p>
-                               <input 
-                                 className="w-full bg-slate-50 border border-slate-100 rounded-2xl px-5 py-3.5 text-xs font-bold text-slate-900 focus:bg-white focus:border-slate-900 outline-none transition-all"
-                                 placeholder={`Enter value for ${v}...`}
-                                 value={testVars[v]}
-                                 onChange={e => setTestVars({...testVars, [v]: e.target.value})}
-                               />
-                            </div>
-                         ))}
-                      </div>
-                   )}
+                     <div className="p-6 rounded-[24px] bg-slate-50 border border-slate-100">
+                        <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3 flex items-center gap-2">
+                           <Activity size={12} /> Execution Context
+                        </h4>
+                        <p className="text-[11px] text-slate-500 leading-relaxed font-medium">
+                           You are initiating a direct USSD sequence. This test bypasses the database and transmits the logic residing in your active editor.
+                        </p>
+                     </div>
+                   </div>
+
+                   {/* Right Column: Parameters */}
+                   <div className="space-y-4">
+                      <label className="label-micro lowercase first-letter:uppercase flex items-center gap-2">
+                         <Zap size={14} className="text-amber-500" /> Parameter map
+                      </label>
+                      
+                      {Object.keys(testVars).length === 0 ? (
+                         <div className="p-8 rounded-[24px] border border-dashed border-slate-200 text-center">
+                            <p className="text-[10px] font-bold text-slate-300 uppercase tracking-widest">No variables required</p>
+                            <p className="text-[9px] text-slate-400 mt-1">Static sequence detection</p>
+                         </div>
+                      ) : (
+                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-4">
+                            {Object.keys(testVars).map(v => (
+                               <div key={v} className="space-y-2">
+                                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-tight pl-2">{v}</p>
+                                  <input 
+                                    className="w-full bg-slate-50 border border-slate-100 rounded-[20px] px-6 py-3.5 text-xs font-bold text-slate-900 focus:bg-white focus:border-slate-900 outline-none transition-all"
+                                    placeholder={`Enter ${v}...`}
+                                    value={testVars[v]}
+                                    onChange={e => setTestVars({...testVars, [v]: e.target.value})}
+                                  />
+                               </div>
+                            ))}
+                         </div>
+                      )}
+                   </div>
                 </div>
              </div>
 
-             <div className="p-8 bg-slate-50 border-t border-slate-100">
+             <div className="p-6 sm:p-10 bg-slate-50 border-t border-slate-100 flex-shrink-0">
                 <button 
                   onClick={executeTest}
                   disabled={executing || !targetNode || devices.length === 0}
