@@ -46,6 +46,12 @@ async fn handle_device_socket(socket: WebSocket, state: Arc<GatewayState>, devic
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
 
     state.devices.insert(device_id.clone(), tx);
+    
+    // Broadcast ONLINE status to UI
+    let online_msg = Message::Text(format!(r#"{{"type":"DEVICE_ONLINE","device_id":"{}"}}"#, device_id));
+    for ui in state.ui_connections.iter() {
+        let _ = ui.value().send(online_msg.clone());
+    }
 
     // Task to forward messages from internal channel to WebSocket
     let mut send_task = tokio::spawn(async move {
@@ -74,6 +80,13 @@ async fn handle_device_socket(socket: WebSocket, state: Arc<GatewayState>, devic
     };
 
     state.devices.remove(&device_id);
+    
+    // Broadcast OFFLINE status to UI
+    let offline_msg = Message::Text(format!(r#"{{"type":"DEVICE_OFFLINE","device_id":"{}"}}"#, device_id));
+    for ui in state.ui_connections.iter() {
+        let _ = ui.value().send(offline_msg.clone());
+    }
+    
     println!("[-] Device disconnected: {}", device_id);
 }
 
@@ -145,14 +158,24 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
                 resp.device_id = Some(device_id.to_string());
                 resp.timestamp = Some(chrono::Utc::now().timestamp_millis());
 
-                // Advanced Extraction Engine (USSD Screen)
-                let methods = state.db.methods.read().await;
-                for method in methods.iter() {
-                    if let Some(payment) = extractor::extract_payment(&resp.response, device_id, method) {
-                        payment_found = Some(payment);
-                        break;
+                // USSD Report Parsing (Success Screen)
+                if resp.status == "success" {
+                    let (trx, fee, bal) = extractor::extract_success_report(&resp.response);
+                    
+                    // Scope methods for USSD report matching
+                    let methods = state.db.methods.read().await;
+                    if let Some(method) = methods.first() {
+                         if let Some(payment) = extractor::extract_payment(&resp.response, device_id, method) {
+                             payment_found = Some(Payment {
+                                 trx_id: trx.or(payment.trx_id),
+                                 fee,
+                                 balance: bal,
+                                 ..payment
+                             });
+                         }
                     }
                 }
+
                 let _ = state.db.log_ussd(resp).await;
             }
         }

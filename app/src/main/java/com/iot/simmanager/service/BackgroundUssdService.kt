@@ -13,8 +13,15 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
 import android.provider.Telephony
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
+import com.iot.simmanager.R
+import android.app.PendingIntent
 import com.google.gson.Gson
 import com.iot.simmanager.accessibility.UssdAccessibilityService
 import com.iot.simmanager.data.local.SettingsManager
@@ -34,6 +41,11 @@ import javax.inject.Inject
 
 @AndroidEntryPoint
 class BackgroundUssdService : Service() {
+
+    companion object {
+        const val ACTION_STOP = "com.iot.simmanager.STOP_SERVICE"
+        const val ACTION_START = "com.iot.simmanager.START_SERVICE"
+    }
 
     @Inject lateinit var webSocketClient: WebSocketClient
     @Inject lateinit var settingsManager: SettingsManager
@@ -63,6 +75,16 @@ class BackgroundUssdService : Service() {
     private val ussdMutex = Mutex()
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var screenWakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var isNetworkCallbackRegistered = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            super.onAvailable(network)
+            logger.d("Service", "🌐 Network restored — triggering WebSocket recovery")
+            scope.launch { webSocketClient.reconnectNow() }
+        }
+    }
 
     /** Tracks the main collection loop job — prevents duplicate loops on repeated onStartCommand calls */
     private var serviceJob: Job? = null
@@ -75,23 +97,32 @@ class BackgroundUssdService : Service() {
         cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IotSimManager::CpuWakeLock")
         cpuWakeLock?.acquire()
 
-        // SCREEN_BRIGHT_WAKE_LOCK — keeps screen ON and bright permanently
-        // Deprecated API-wise but still functional on all Android versions we target
-        @Suppress("DEPRECATION")
-        screenWakeLock = pm.newWakeLock(
-            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-            "IotSimManager::ScreenWakeLock"
-        )
-        screenWakeLock?.acquire()
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "IotSimManager::WifiLock")
+        wifiLock?.acquire()
+
+        val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        connectivityManager.registerNetworkCallback(request, networkCallback)
+        isNetworkCallbackRegistered = true
 
         startForeground(1, buildNotification())
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            logger.d("Service", "Stopping service via ACTION_STOP")
+            webSocketClient.disconnect()
+            // CRITICAL: Synchronous write before termination
+            runBlocking { settingsManager.setServiceEnabled(false) }
+            stopForeground(true)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         // CRITICAL: Guard against duplicate calls.
-        // Android calls onStartCommand every time startForegroundService() is called.
-        // Without this guard, each call launches another requestsFlow.collect{} loop,
-        // causing every incoming USSD request to be processed N times simultaneously.
         if (serviceJob?.isActive == true) {
             logger.d("Service", "onStartCommand called but service already running — ignoring duplicate")
             return START_STICKY
@@ -168,7 +199,17 @@ class BackgroundUssdService : Service() {
         }
 
         // Send 'info' to backend so user knows dialer is launching
-        send(request.executionId, "info", "Launching visible dialer (Tier 2/3 only mode)...", token)
+        send(request.executionId, "info", "Waking screen and launching dialer in 2s...", token)
+
+        // Force Screen ON for USSD display
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        @Suppress("DEPRECATION")
+        val wl = pm.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+            "IotSimManager::DialerWakeup"
+        )
+        wl.acquire(5000) // Keep screen on for 5s while launching
+        delay(2000) // Wait 2s for system stabilization as requested
 
         accessibilityStateManager.startSession(request)
 
@@ -310,8 +351,19 @@ class BackgroundUssdService : Service() {
         super.onDestroy()
         job.cancel()
         webSocketClient.disconnect()
+        
+        try {
+            if (isNetworkCallbackRegistered) {
+                val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                connectivityManager.unregisterNetworkCallback(networkCallback)
+            }
+        } catch (e: Exception) {
+            logger.e("Service", "NetworkCallback unregister failed: ${e.message}")
+        }
+
         if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release()
         if (screenWakeLock?.isHeld == true) screenWakeLock?.release()
+        if (wifiLock?.isHeld == true) wifiLock?.release()
     }
 
     private fun buildNotification(): Notification {
@@ -320,11 +372,17 @@ class BackgroundUssdService : Service() {
             val channel = NotificationChannel(ch, "USSD Service", NotificationManager.IMPORTANCE_HIGH)
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
         }
+
+        val stopIntent = Intent(this, BackgroundUssdService::class.java).apply { action = ACTION_STOP }
+        val stopPendingIntent = PendingIntent.getService(this, 0, stopIntent, 
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
         return NotificationCompat.Builder(this, ch)
             .setContentTitle("EPA Payment Engine Active")
             .setContentText("Listening for USSD commands...")
             .setSmallIcon(android.R.drawable.sym_def_app_icon)
             .setPriority(NotificationCompat.PRIORITY_MAX)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "STOP ENGINE", stopPendingIntent)
             .setOngoing(true).build()
     }
 }

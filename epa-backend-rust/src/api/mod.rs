@@ -6,11 +6,28 @@ use axum::{
 use serde_json::{json, Value};
 use crate::gateway::{GatewayState};
 use crate::models::{PaymentMethod, UssdScript, TriggerRequest};
+use crate::auth::{AuthUser, create_jwt};
 use axum::extract::ws::Message;
 use std::sync::Arc;
 use mongodb::bson::doc;
 
-pub async fn list_devices(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
+#[derive(serde::Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn login(Json(req): Json<LoginRequest>) -> impl IntoResponse {
+    // Standard Production Check (replace with DB lookup for multi-user)
+    if req.username == "admin" && req.password == "admin123" {
+        let token = create_jwt(&req.username);
+        (StatusCode::OK, Json(json!({ "token": token })))
+    } else {
+        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "INVALID_CREDENTIALS" })))
+    }
+}
+
+pub async fn list_devices(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let mut devs = Vec::new();
     for dev in state.devices.iter() {
         devs.push(dev.key().clone());
@@ -19,6 +36,7 @@ pub async fn list_devices(State(state): State<Arc<GatewayState>>) -> impl IntoRe
 }
 
 pub async fn trigger_script(
+    _auth: AuthUser,
     State(state): State<Arc<GatewayState>>,
     Json(req): Json<TriggerRequest>,
 ) -> impl IntoResponse {
@@ -65,7 +83,7 @@ pub async fn trigger_script(
 }
 
 
-pub async fn get_payments(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
+pub async fn get_payments(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let coll = state.db.db.collection::<Value>("payments");
     let mut cursor = coll.find(doc! {}).await.unwrap();
     let mut payments = Vec::new();
@@ -76,11 +94,18 @@ pub async fn get_payments(State(state): State<Arc<GatewayState>>) -> impl IntoRe
 }
 
 pub async fn add_method(
+    _auth: AuthUser,
     State(state): State<Arc<GatewayState>>,
     Json(method): Json<PaymentMethod>,
 ) -> impl IntoResponse {
     let coll = state.db.db.collection::<PaymentMethod>("payment_methods");
-    coll.insert_one(method).await.unwrap();
+    
+    // Perform Upsert based on identifier
+    let filter = doc! { "identifier": &method.identifier };
+    let update = doc! { "$set": mongodb::bson::to_bson(&method).unwrap() };
+    let opts = mongodb::options::UpdateOptions::builder().upsert(true).build();
+    let _ = coll.update_one(filter, update, opts).await.unwrap();
+    
     let _ = state.db.refresh_methods().await;
     StatusCode::CREATED
 }
@@ -93,6 +118,7 @@ pub struct VerifyRequest {
 }
 
 pub async fn verify_payment(
+    _auth: AuthUser,
     State(state): State<Arc<GatewayState>>,
     Json(req): Json<VerifyRequest>,
 ) -> impl IntoResponse {
@@ -107,6 +133,7 @@ pub async fn verify_payment(
 
 
 pub async fn save_script(
+    _auth: AuthUser,
     State(state): State<Arc<GatewayState>>,
     Json(mut script): Json<UssdScript>,
 ) -> impl IntoResponse {
@@ -122,7 +149,7 @@ pub async fn save_script(
     }
 }
 
-pub async fn list_scripts(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
+pub async fn list_scripts(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
     let coll = state.db.db.collection::<UssdScript>("ussd_scripts");
     let mut cursor = coll.find(doc! {}).await.unwrap();
     let mut scripts = Vec::new();

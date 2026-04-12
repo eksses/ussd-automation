@@ -117,9 +117,23 @@ class WebSocketClient @Inject constructor(
 
     fun disconnect() {
         isDisconnectionIntentional = true
+        logger.d("WS", "Disconnecting intentionally — auto-reconnect DISABLED")
         webSocket?.close(1000, "Service stopped")
         webSocket = null
         _connectionState.value = false
+    }
+
+    /**
+     * Instantly triggers a reconnection attempt if not already connected.
+     * Bypasses the exponential backoff timer.
+     */
+    fun reconnectNow() {
+        val url = lastUrl ?: return
+        val token = lastToken ?: return
+        if (!connectionState.value && !isDisconnectionIntentional) {
+            logger.d("WS", "⚡ Manual reconnect triggered by connectivity monitor")
+            connect(url, token)
+        }
     }
 
     fun sendPayload(json: String): Boolean {

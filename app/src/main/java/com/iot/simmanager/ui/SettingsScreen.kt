@@ -202,19 +202,32 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = onStartService,
+                        onClick = {
+                            if (isConnected) {
+                                val stopIntent = Intent(context, com.iot.simmanager.service.BackgroundUssdService::class.java).apply {
+                                    action = com.iot.simmanager.service.BackgroundUssdService.ACTION_STOP
+                                }
+                                context.startService(stopIntent)
+                                viewModel.save { setServiceEnabled(false) }
+                            } else {
+                                viewModel.save { setServiceEnabled(true) }
+                                onStartService()
+                            }
+                        },
                         enabled = permissionsGranted,
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (permissionsGranted) Teal else TextMuted,
+                            containerColor = if (!permissionsGranted) TextMuted else (if (isConnected) RedFg else Teal),
                             contentColor = BgDark
                         ),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(16.dp))
+                        Icon(if (isConnected) Icons.Filled.Stop else Icons.Filled.PlayArrow, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            if (permissionsGranted) "Start Engine" else "Grant Permissions",
+                            if (!permissionsGranted) "Grant Permissions" 
+                            else if (isConnected) "Stop Engine" 
+                            else "Start Engine",
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -280,8 +293,19 @@ fun DashboardTab(vm: AppViewModel, context: android.content.Context, permsOk: Bo
         }
 
         CardSection("🔧 System Settings") {
+            Row(
+                modifier = Modifier.fillMaxWidth().background(TealDim, RoundedCornerShape(8.dp)).padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Filled.FlashOn, null, tint = Teal, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Set to 'Unrestricted' for 24/7 background uptime.", fontSize = 10.sp, color = Teal)
+            }
+            Spacer(Modifier.height(8.dp))
             BtnRow("Battery Optimization") {
-                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
             }
             Spacer(Modifier.height(8.dp))
             BtnRow("Accessibility Services") {
