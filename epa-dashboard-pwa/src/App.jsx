@@ -42,6 +42,11 @@ const App = () => {
         fetch(`${baseUrl}/api/ussd/history`, { headers }).catch(() => null)
       ]);
 
+      if (mRes.ok) {
+        const mData = await mRes.json();
+        const { setMethods } = useStore.getState();
+        setMethods(mData || []);
+      }
       if (hRes && hRes.ok) {
         const hData = await hRes.json();
         useStore.getState().setUssdLogs(hData || []);

@@ -8,11 +8,15 @@ const Developers = () => {
   
   const displayCreds = credentials || {
     apiKey: 'epk_live_*************************',
-    webhookSecret: 'whsec_*************************',
+    webhookSecret: null,
     endpoint: 'https://api.eksses.com/v1/gateway'
   };
 
   const copyToClipboard = (text, type) => {
+    if (!text || text.includes('*')) {
+        alert('Credential mask active: Secret not available in this session.');
+        return;
+    }
     navigator.clipboard.writeText(text);
     setCopiedKey(type);
     setTimeout(() => setCopiedKey(null), 2000);
@@ -44,23 +48,24 @@ const Developers = () => {
               <div className="space-y-6">
                  {[
                    { label: 'Merchant API Key', val: displayCreds.apiKey, type: 'api' },
-                   { label: 'Webhook Signing Secret', val: displayCreds.webhookSecret || 'whsec_8f3d2a1b9e0c7f6e5d4c3b2a1z9y8x7', type: 'secret' },
+                   { label: 'Webhook Signing Secret', val: displayCreds.webhookSecret || '—', type: 'secret' },
                    { label: 'Gateway Endpoint', val: displayCreds.endpoint, type: 'endpoint' }
                  ].map((item, i) => (
-                   <div key={i} className="space-y-2">
-                     <label className="label-micro lowercase first-letter:uppercase">{item.label}</label>
-                     <div className="flex gap-2">
-                        <div className="flex-1 bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 font-mono text-xs font-bold text-slate-600 truncate flex items-center">
-                           {copiedKey === item.type ? '******** (Copied)' : item.val}
-                        </div>
-                        <button 
-                          onClick={() => copyToClipboard(item.val, item.type)}
-                          className="w-12 h-12 bg-white border border-slate-100 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-900 hover:border-slate-300 transition-all shadow-sm active:scale-95"
-                        >
-                          {copiedKey === item.type ? <Check size={16} className="text-emerald-500" /> : <Copy size={16} />}
-                        </button>
-                     </div>
-                   </div>
+                    <div key={i} className="space-y-2">
+                      <label className="label-micro lowercase first-letter:uppercase">{item.label}</label>
+                      <div className="flex gap-2">
+                         <div className="flex-1 bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 font-mono text-xs font-bold text-slate-600 truncate flex items-center">
+                            {copiedKey === item.type ? '******** (Copied)' : item.val}
+                         </div>
+                         <button 
+                           onClick={() => copyToClipboard(item.val, item.type)}
+                           className="w-12 h-12 bg-white border border-slate-100 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-900 hover:border-slate-300 transition-all shadow-sm active:scale-95 disabled:opacity-30"
+                           disabled={!item.val || item.val === '—'}
+                         >
+                           {copiedKey === item.type ? <Check size={16} className="text-emerald-500" /> : <Copy size={16} />}
+                         </button>
+                      </div>
+                    </div>
                  ))}
               </div>
 

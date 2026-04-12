@@ -103,16 +103,27 @@ const Registry = () => {
     const results = {};
     activeMethod.extractors.forEach(ext => {
       try {
-        const regex = new RegExp(ext.regex);
+        let pattern = ext.regex;
+        let flags = 'g';
+        
+        // POSIX Bridge: Convert inline flags to JS flags
+        if (pattern.startsWith('(?i)')) {
+          pattern = pattern.slice(4);
+          flags += 'i';
+        }
+        if (pattern.startsWith('(?m)')) {
+          pattern = pattern.slice(4);
+          flags += 'm';
+        }
+        
+        const regex = new RegExp(pattern, flags);
         const match = testInput.match(regex);
         if (match && match[ext.group_index]) {
           results[ext.field_name || 'unnamed'] = match[ext.group_index];
         } else {
-          // Valid regex but no match found
           results[ext.field_name || 'unnamed'] = 'NO MATCH';
         }
       } catch (e) {
-        // Syntax error in regex
         results[ext.field_name || 'unnamed'] = 'INVALID REGEX';
       }
     });
@@ -129,6 +140,7 @@ const Registry = () => {
           </div>
           <button onClick={() => {
              setActiveMethod({ name: 'New Connection', extractors: [], webhook_url: '', active: true, identifier: '' });
+             setTestResult(null);
              setEditMode(true);
           }} className="btn-primary flex items-center gap-2">
             <Plus size={16} />

@@ -128,6 +128,15 @@ const Scripts = () => {
         body: JSON.stringify(script)
       });
       if (res.ok) {
+        // Capture the saved object (to get the new _id if it's new)
+        const savedScript = await res.json();
+        setScripts(prev => {
+          const sid = normalizeId(savedScript._id || savedScript.id);
+          const exists = prev.find(s => normalizeId(s._id || s.id) === sid);
+          if (exists) return prev.map(s => normalizeId(s._id || s.id) === sid ? savedScript : s);
+          return [...prev, savedScript];
+        });
+        setActiveScript(savedScript); // Update active context with new ID
         alert('Protocol deployed to gateway');
       }
     } catch (err) {
@@ -282,8 +291,8 @@ const Scripts = () => {
                           </td>
                        </tr>
                     ) : (
-                       ussdLogs.slice(0, 10).map((log, i) => (
-                          <tr key={i} className="group hover:bg-slate-50/30 transition-colors">
+                       ussdLogs.slice(0, 10).map((log) => (
+                          <tr key={normalizeId(log._id || log.execution_id)} className="group hover:bg-slate-50/30 transition-colors">
                              <td className="p-4 px-8">
                                 <span className="text-[11px] font-medium text-slate-900">{new Date(log.timestamp ? (log.timestamp > 10000000000 ? log.timestamp : log.timestamp * 1000) : Date.now()).toLocaleTimeString()}</span>
                              </td>

@@ -183,21 +183,40 @@ pub async fn delete_script(
     StatusCode::NOT_FOUND
 }
 
-pub async fn get_ussd_history(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
+pub async fn get_ussd_history(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     let coll = state.db.db.collection::<Value>("ussd_logs");
     
-    // Sort by _id descending (newest first) and limit to 100
     let find_options = mongodb::options::FindOptions::builder()
         .sort(doc! { "_id": -1 })
         .limit(100)
         .build();
 
-    let mut cursor = coll.find(doc! {}).with_options(find_options).await.unwrap();
+    let mut cursor = coll.find(doc! {}).with_options(find_options).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+
     let mut history = Vec::new();
-    while let Some(h) = futures_util::stream::StreamExt::next(&mut cursor).await {
-        history.push(h.unwrap());
+    while let Some(res) = futures_util::stream::StreamExt::next(&mut cursor).await {
+        match res {
+            Ok(h) => history.push(h),
+            Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))),
+        }
     }
-    Json(history)
+    Ok(Json(history))
+}
+
+pub async fn get_methods(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let coll = state.db.db.collection::<PaymentMethod>("payment_methods");
+    let mut cursor = coll.find(doc! {}).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+
+    let mut methods = Vec::new();
+    while let Some(res) = futures_util::stream::StreamExt::next(&mut cursor).await {
+        match res {
+            Ok(m) => methods.push(m),
+            Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))),
+        }
+    }
+    Ok(Json(methods))
 }
 
 pub async fn delete_method(
