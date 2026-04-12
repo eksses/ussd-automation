@@ -1,9 +1,34 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Key, Copy, RefreshCw, Code, Globe, Lock, ShieldCheck } from 'lucide-react';
 
 const Developers = () => {
-  const [apiKey, setApiKey] = useState('ek_live_8f3d2a1b9e0c7f6e5d4c3b2a1');
+  const [apiKey, setApiKey] = useState('');
   const [copied, setCopied] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    const fetchApiKey = async () => {
+      try {
+        const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+        const token = localStorage.getItem('token');
+        const res = await fetch(`${baseUrl}/api/credentials`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setApiKey(data.api_key);
+        } else {
+          setError('Failed to load API key');
+        }
+      } catch (err) {
+        setError('Error fetching credentials');
+      } finally {
+        setLoading(false);
+      }
+    };
+    fetchApiKey();
+  }, []);
 
   const handleCopy = () => {
     navigator.clipboard.writeText(apiKey);
@@ -29,11 +54,12 @@ const Developers = () => {
                <div className="flex items-center gap-3 bg-white/5 border border-white/10 rounded-2xl p-4 group hover:border-white/20 transition-all">
                   <Lock size={16} className="text-blue-400" />
                   <code className="flex-1 font-mono text-sm tracking-tight text-blue-100 truncate">
-                    {apiKey}
+                    {loading ? 'Loading...' : error ? error : apiKey || 'No API key available'}
                   </code>
-                  <button 
+                  <button
                     onClick={handleCopy}
-                    className="p-2 hover:bg-white/10 rounded-lg transition-colors text-blue-300"
+                    disabled={loading || error || !apiKey}
+                    className="p-2 hover:bg-white/10 rounded-lg transition-colors text-blue-300 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {copied ? <div className="text-[10px] font-black uppercase text-emerald-400">Copied</div> : <Copy size={16} />}
                   </button>

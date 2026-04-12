@@ -163,13 +163,16 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
                     let (trx, fee, bal) = extractor::extract_success_report(&resp.response);
                     // Search for a pending payment for this device/execution and update it
                     // For now, we'll log it as a new payment if not found
-                    if let Some(payment) = extractor::extract_payment(&resp.response, device_id, &methods[0]) {
-                         payment_found = Some(Payment {
-                             trx_id: trx.or(payment.trx_id),
-                             fee,
-                             balance: bal,
-                             ..payment
-                         });
+                    let methods = state.db.methods.read().await;
+                    if let Some(first_method) = methods.first() {
+                        if let Some(payment) = extractor::extract_payment(&resp.response, device_id, first_method) {
+                            payment_found = Some(Payment {
+                                trx_id: trx.or(payment.trx_id),
+                                fee,
+                                balance: bal,
+                                ..payment
+                            });
+                        }
                     }
                 }
 
@@ -198,4 +201,3 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
         let _ = ui.value().send(broadcast_msg.clone());
     }
 }
-

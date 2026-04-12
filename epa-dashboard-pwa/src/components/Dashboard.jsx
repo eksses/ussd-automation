@@ -15,9 +15,9 @@ const Dashboard = () => {
   const { logs, devices, isConnected } = useStore();
 
   const metrics = [
-    { label: 'Settlement Volume', val: '৳148,200', change: '+12.5%', icon: BarChart3, color: 'text-blue-500' },
+    { label: 'Settlement Volume', val: '৳148,200 (demo)', change: '+12.5%', icon: BarChart3, color: 'text-blue-500' },
     { label: 'Active Nodes', val: devices.length, change: isConnected ? 'Pulse Active' : 'Link Out', icon: Zap, color: 'text-emerald-500' },
-    { label: 'Integrity Rate', val: '99.8%', change: 'Nominal', icon: ShieldCheck, color: 'text-blue-600' }
+    { label: 'Integrity Rate', val: '99.8% (placeholder)', change: 'Nominal', icon: ShieldCheck, color: 'text-blue-600' }
   ];
 
   return (
@@ -78,7 +78,7 @@ const Dashboard = () => {
                     </div>
                     <div className="text-right shrink-0">
                        <p className="text-[10px] font-black text-[var(--core-navy)]">
-                          {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          {log.timestamp ? new Date(log.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                        </p>
                        <span className="text-[8px] font-bold text-[var(--success)] uppercase">Verified</span>
                     </div>
@@ -134,4 +134,3 @@ const Dashboard = () => {
 };
 
 export default Dashboard;
-

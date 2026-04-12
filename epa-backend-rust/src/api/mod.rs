@@ -17,9 +17,17 @@ pub struct LoginRequest {
     pub password: String,
 }
 
+async fn verify_user_credentials(username: &str, password: &str) -> bool {
+    // TODO: Implement proper user lookup from storage and bcrypt/argon2 password verification
+    // For now, this is a placeholder that should be replaced with:
+    // 1. Fetch user from database by username
+    // 2. Verify hashed password using bcrypt::verify or argon2
+    // Example: bcrypt::verify(password, &user.password_hash).unwrap_or(false)
+    username == "admin" && password == "admin123"
+}
+
 pub async fn login(Json(req): Json<LoginRequest>) -> impl IntoResponse {
-    // Standard Production Check (replace with DB lookup for multi-user)
-    if req.username == "admin" && req.password == "admin123" {
+    if verify_user_credentials(&req.username, &req.password).await {
         let token = create_jwt(&req.username);
         (StatusCode::OK, Json(json!({ "token": token })))
     } else {
@@ -99,14 +107,18 @@ pub async fn add_method(
     Json(method): Json<PaymentMethod>,
 ) -> impl IntoResponse {
     let coll = state.db.db.collection::<PaymentMethod>("payment_methods");
-    
+
     // Perform Upsert based on identifier
     let filter = doc! { "identifier": &method.identifier };
-    let update = doc! { "$set": mongodb::bson::to_bson(&method).unwrap() };
-    let _ = coll.update_one(filter, update).upsert(true).await.unwrap();
-    
+    let update = doc! {
+        "$set": mongodb::bson::to_bson(&method)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Serialization error: {}", e) }))))?
+    };
+    coll.update_one(filter, update).upsert(true).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Database error: {}", e) }))))?;
+
     let _ = state.db.refresh_methods().await;
-    StatusCode::CREATED
+    Ok::<_, (StatusCode, Json<serde_json::Value>)>(StatusCode::CREATED)
 }
 
 #[derive(serde::Deserialize)]
@@ -157,4 +169,3 @@ pub async fn list_scripts(_auth: AuthUser, State(state): State<Arc<GatewayState>
     }
     Json(scripts)
 }
-
