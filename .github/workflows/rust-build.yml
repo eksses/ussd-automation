@@ -36,11 +36,15 @@ jobs:
           workspaces: epa-backend-rust
           
       - name: Compile Profile (Release)
-        run: cargo build --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" == "windows-latest" ]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          else
+            export RUSTFLAGS="-C strip=symbols"
+          fi
+          cargo build --release --target ${{ matrix.target }}
         working-directory: epa-backend-rust
-        env:
-          # Optimization flags for enterprise-grade binaries
-          RUSTFLAGS: "-C strip=symbols"
 
       - name: Prepare Artifacts (Unix)
         if: matrix.os == 'ubuntu-latest'
