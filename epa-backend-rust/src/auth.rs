@@ -7,8 +7,6 @@ use axum::{
 };
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use crate::gateway::GatewayState;
 use serde_json::json;
 use std::sync::OnceLock;
 
