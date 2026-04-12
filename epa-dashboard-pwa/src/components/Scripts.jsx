@@ -14,8 +14,46 @@ import useStore from '../store/useStore';
 import StepBuilder from './builder/StepBuilder';
 
 const Scripts = () => {
-  const { scripts, setScripts } = useStore();
+  const { scripts, setScripts, isSyncing } = useStore();
   const [activeScript, setActiveScript] = useState(null);
+  const [saving, setSaving] = useState(false);
+
+  const saveScript = async (script) => {
+    setSaving(true);
+    try {
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const token = localStorage.getItem('token');
+      const res = await fetch(`${baseUrl}/api/scripts`, {
+        method: 'POST',
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify(script)
+      });
+      if (res.ok) alert('Protocol deployed to gateway');
+    } catch (err) {
+      alert('Deployment failed: ' + err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deleteScript = async (id) => {
+    if (!window.confirm('Terminate this protocol?')) return;
+    try {
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+      const token = localStorage.getItem('token');
+      await fetch(`${baseUrl}/api/scripts/${id}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      setScripts(scripts.filter(s => s.id !== id));
+      setActiveScript(null);
+    } catch (err) {
+      alert('Deletion failed');
+    }
+  };
 
   const createScript = () => {
     const newScript = {
@@ -25,7 +63,6 @@ const Scripts = () => {
       steps: [''],
       rules: []
     };
-    setScripts([...scripts, newScript]);
     setActiveScript(newScript);
   };
 
@@ -44,7 +81,11 @@ const Scripts = () => {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {scripts.length === 0 ? (
+          {isSyncing && !scripts.length ? (
+             <div className="col-span-full py-20 text-center text-[10px] font-bold text-slate-300 uppercase tracking-widest">
+                Loading protocols...
+             </div>
+          ) : scripts.length === 0 ? (
             <div className="col-span-full py-20 text-center native-surface border-dashed border-slate-200 bg-slate-50/50">
                <Cpu size={32} className="mx-auto mb-4 text-slate-200" />
                <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">No protocols defined</p>
@@ -100,9 +141,13 @@ const Scripts = () => {
               <Play size={14} className="text-emerald-500" />
               Pre-flight Test
            </button>
-           <button className="btn-primary flex items-center gap-2 shadow-lg shadow-slate-200">
+           <button 
+             onClick={() => saveScript(activeScript)}
+             disabled={saving}
+             className="btn-primary flex items-center gap-2 shadow-lg shadow-slate-200 disabled:opacity-50"
+           >
               <Save size={14} />
-              Deploy Changes
+              {saving ? 'Wiring...' : 'Deploy Changes'}
            </button>
         </div>
       </div>
@@ -119,10 +164,7 @@ const Scripts = () => {
             </div>
             <div className="text-right">
                <button 
-                 onClick={() => {
-                   setScripts(scripts.filter(s => s.id !== activeScript.id));
-                   setActiveScript(null);
-                 }}
+                 onClick={() => deleteScript(activeScript.id)}
                  className="text-slate-200 hover:text-red-500 transition-colors"
                >
                  <Trash size={18} />

@@ -186,7 +186,7 @@ const Registry = () => {
                           {Object.entries(testResult).map(([key, val]) => (
                             <div key={key} className="flex items-center justify-between border-b border-white/5 pb-2">
                                <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{key}</span>
-                               <span className={`text-[11px] font-bold ${val === 'NO MATCH' ? 'text-red-400' : 'text-emerald-400'}`}>
+                               <span className={`text-[11px] font-bold ${val === 'NO MATCH' || val === 'INVALID REGEX' ? 'text-rose-400' : 'text-emerald-400'}`}>
                                   {val}
                                </span>
                             </div>

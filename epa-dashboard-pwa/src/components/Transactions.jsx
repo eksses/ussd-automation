@@ -13,31 +13,8 @@ import useStore from '../store/useStore';
 const Transactions = () => {
   const [filter, setFilter] = useState('ALL');
   const [search, setSearch] = useState('');
-  const { payments: transactions, setPayments } = useStore();
-  const [loading, setLoading] = useState(!transactions.length);
-
-  const fetchTransactions = async () => {
-    try {
-      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${baseUrl}/api/payments`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const paymentData = Array.isArray(data) ? data : [];
-        setPayments([...paymentData].reverse());
-      }
-    } catch (err) {
-      console.error("Ledger Fetch Error", err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchTransactions();
-  }, [setPayments]);
+  const { payments: transactions, isSyncing } = useStore();
+  const loading = isSyncing && !transactions.length;
 
   const filtered = transactions.filter(t => {
     const matchesSearch = t.trx_id?.toLowerCase().includes(search.toLowerCase()) || 
@@ -118,12 +95,14 @@ const Transactions = () => {
                   </td>
                 </tr>
               ) : (
-                filtered.map((t, i) => (
-                  <tr key={i} className="hover:bg-slate-50/50 transition-colors group">
-                    <td className="p-4 px-6">
-                       <p className="text-[11px] font-medium text-slate-900">{new Date(t.timestamp || Date.now()).toLocaleDateString()}</p>
-                       <p className="text-[9px] font-bold text-slate-400 lowercase">{new Date(t.timestamp || Date.now()).toLocaleTimeString()}</p>
-                    </td>
+                filtered.map((t, i) => {
+                  const dateObj = new Date(t.timestamp ? t.timestamp * 1000 : Date.now());
+                  return (
+                    <tr key={i} className="hover:bg-slate-50/50 transition-colors group">
+                      <td className="p-4 px-6">
+                         <p className="text-[11px] font-medium text-slate-900">{dateObj.toLocaleDateString()}</p>
+                         <p className="text-[9px] font-bold text-slate-400 lowercase">{dateObj.toLocaleTimeString()}</p>
+                      </td>
                     <td className="p-4">
                        <span className="text-[10px] font-mono font-bold text-slate-600 uppercase tracking-tight">#{t.trx_id?.slice(-10) || 'UNTITLED'}</span>
                     </td>

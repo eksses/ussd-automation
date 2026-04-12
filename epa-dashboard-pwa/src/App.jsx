@@ -16,7 +16,55 @@ const App = () => {
   const [isLogin, setIsLogin] = useState(!!localStorage.getItem('token'));
   const [auth, setAuth] = useState({ user: '', pass: '' });
   const [loading, setLoading] = useState(false);
-  const { isConnected, setConnected, addLog, setDevices } = useStore();
+  const { 
+    isConnected, 
+    setConnected, 
+    addLog, 
+    setDevices, 
+    setPayments, 
+    setScripts, 
+    setCredentials,
+    setSyncing
+  } = useStore();
+
+  const globalSync = async () => {
+    const token = localStorage.getItem('token');
+    if (!token) return;
+
+    setSyncing(true);
+    const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+    const headers = { 'Authorization': `Bearer ${token}` };
+
+    try {
+      const [pRes, dRes, sRes, cRes] = await Promise.all([
+        fetch(`${baseUrl}/api/payments`, { headers }),
+        fetch(`${baseUrl}/api/devices`, { headers }),
+        fetch(`${baseUrl}/api/methods`, { headers }),
+        fetch(`${baseUrl}/api/credentials`, { headers }).catch(() => null) 
+      ]);
+
+      if (pRes.ok) {
+        const pData = await pRes.json();
+        setPayments([...pData].reverse());
+      }
+      if (dRes.ok) {
+        const dData = await dRes.json();
+        setDevices(Array.isArray(dData) ? dData : []);
+      }
+      if (sRes.ok) {
+        const sData = await sRes.json();
+        setScripts(Array.isArray(sData) ? sData : []);
+      }
+      if (cRes && cRes.ok) {
+        const cData = await cRes.json();
+        setCredentials(cData);
+      }
+    } catch (err) {
+      console.error("Master Sync Failure", err);
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -41,6 +89,10 @@ const App = () => {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (isLogin) globalSync();
+  }, [isLogin]);
 
   useEffect(() => {
     const wsUrl = import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000';

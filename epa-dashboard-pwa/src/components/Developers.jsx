@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
 import { Key, Copy, Check, ShieldCheck, Zap, Terminal, Code2, Lock } from 'lucide-react';
+import useStore from '../store/useStore';
 
 const Developers = () => {
   const [copiedKey, setCopiedKey] = useState(null);
+  const { credentials, isSyncing } = useStore();
   
-  const credentials = {
-    apiKey: 'epk_live_51P8X2jL9s1N0vR4qW5m3n',
-    webhookSecret: 'whsec_9b2c8f1a7d4e3f5g6h7i8j9k0l',
+  const displayCreds = credentials || {
+    apiKey: 'epk_live_*************************',
+    webhookSecret: 'whsec_*************************',
     endpoint: 'https://api.eksses.com/v1/gateway'
   };
 
@@ -35,15 +37,15 @@ const Developers = () => {
                  </div>
                  <div className="flex items-center gap-2 text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest">
                     <ShieldCheck size={12} />
-                    Verified session
+                    {isSyncing ? 'Syncing...' : 'Verified session'}
                  </div>
               </div>
 
               <div className="space-y-6">
                  {[
-                   { label: 'Merchant API Key', val: credentials.apiKey, type: 'api' },
-                   { label: 'Webhook Signing Secret', val: credentials.webhookSecret, type: 'secret' },
-                   { label: 'Gateway Endpoint', val: credentials.endpoint, type: 'endpoint' }
+                   { label: 'Merchant API Key', val: displayCreds.apiKey, type: 'api' },
+                   { label: 'Webhook Signing Secret', val: displayCreds.webhookSecret, type: 'secret' },
+                   { label: 'Gateway Endpoint', val: displayCreds.endpoint, type: 'endpoint' }
                  ].map((item, i) => (
                    <div key={i} className="space-y-2">
                      <label className="label-micro lowercase first-letter:uppercase">{item.label}</label>

@@ -12,30 +12,7 @@ import useStore from '../store/useStore';
 import LogProcessor from './common/LogProcessor';
 
 const Dashboard = () => {
-  const { logs, devices, isConnected, payments, setPayments } = useStore();
-  const [loading, setLoading] = useState(!payments.length);
-
-  const fetchPayments = async () => {
-    try {
-      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${baseUrl}/api/payments`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setPayments(data);
-      }
-    } catch (err) {
-      console.error("Metric sync failed", err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchPayments();
-  }, [setPayments]);
+  const { logs, devices, isConnected, payments } = useStore();
 
   // Calculate Real Metrics
   const paymentList = Array.isArray(payments) ? payments : [];

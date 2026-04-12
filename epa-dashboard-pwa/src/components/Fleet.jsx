@@ -3,27 +3,7 @@ import { Smartphone, Signal, Box, Activity, ShieldCheck, Zap } from 'lucide-reac
 import useStore from '../store/useStore';
 
 const Fleet = () => {
-  const { devices, setDevices, isConnected } = useStore();
-
-  const fetchDevices = async () => {
-    try {
-      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${baseUrl}/api/devices`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setDevices(Array.isArray(data) ? data : []);
-      }
-    } catch (err) {
-      console.error("Discovery Error", err);
-    }
-  };
-
-  useEffect(() => {
-    fetchDevices();
-  }, [setDevices]);
+  const { devices, isConnected } = useStore();
 
   return (
     <div className="space-y-8 animate-in fade-in duration-700">
