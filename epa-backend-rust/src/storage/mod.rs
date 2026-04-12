@@ -1,9 +1,8 @@
-use mongodb::{Client, Database, Collection, options::UpdateOptions};
+use mongodb::{Client, Database, Collection};
 use mongodb::bson::{doc};
 use crate::models::{DeviceInfo, SmsLog, UssdResponse, PaymentMethod, Payment};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-// Removed unused regex::Regex
 
 pub struct DbState {
     pub db: Database,
@@ -67,8 +66,7 @@ impl DbState {
         let coll: Collection<DeviceInfo> = self.db.collection("devices");
         let filter = doc! { "device_id": &info.device_id };
         let update = doc! { "$set": mongodb::bson::to_bson(&info)? };
-        let opts = UpdateOptions::builder().upsert(true).build();
-        coll.update_one(filter, update, opts).await?;
+        coll.update_one(filter, update).upsert(true).await?;
         Ok(())
     }
 
