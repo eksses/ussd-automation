@@ -90,6 +90,7 @@ pub struct UssdScript {
     pub name: String,
     pub ussd_code: String,
     pub steps: Vec<String>,
+    pub success_pattern: Option<String>, // Regex to mark as SUCCESS
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -100,11 +101,30 @@ pub struct Payment {
     pub trx_id: Option<String>,
     pub amount: String,
     pub sender: String,
-    pub category: String, // "CREDIT", "DEBIT", "UNKNOWN"
+    pub category: String, // "CREDIT" (In), "DEBIT" (Out)
     pub method: String, // "bkash", "nagad"
-    pub status: String, // "PENDING", "COMPLETED", "FAILED"
+    pub status: String, // "PENDING", "SUCCESS", "FAILED"
     pub raw_log: String,
     pub device_id: String,
     pub timestamp: i64,
+    pub fee: Option<String>,
+    pub balance: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct User {
+    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub username: String,
+    pub password_hash: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ApiKey {
+    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub key: String, // ek_live_...
+    pub name: String,
+    pub created_at: i64,
 }
 

@@ -12,6 +12,7 @@ mod storage;
 mod gateway;
 mod api;
 mod extractor;
+mod auth;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -44,6 +45,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 4. Initialize In-Memory & Persistence State
     let db_state = storage::DbState::new(&config.database_url).await?;
+    db_state.seed_defaults().await?; // Add this
+    
     let gateway_state = Arc::new(gateway::GatewayState {
         devices: Arc::new(DashMap::new()),
         ui_connections: Arc::new(DashMap::new()),
@@ -65,6 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/ui", get(gateway::ui_handler))
         
         // Admin & External REST API
+        .route("/api/login", post(api::login))
         .route("/api/devices", get(api::list_devices))
         .route("/api/payments", get(api::get_payments))
         .route("/api/methods", post(api::add_method))
@@ -78,6 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .allow_headers([
                     axum::http::header::AUTHORIZATION,
                     axum::http::header::CONTENT_TYPE,
+                    axum::http::header::HeaderName::from_static("x-api-key"),
                     // Critical for WebSockets
                     axum::http::header::UPGRADE,
                     axum::http::header::CONNECTION,

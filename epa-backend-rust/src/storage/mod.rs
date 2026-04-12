@@ -38,6 +38,30 @@ impl DbState {
         Ok(())
     }
 
+    pub async fn seed_defaults(&self) -> mongodb::error::Result<()> {
+        let script_coll: Collection<crate::models::UssdScript> = self.db.collection("ussd_scripts");
+        let count = script_coll.count_documents(doc! { "name": "bKash Enterprise Send" }).await?;
+        
+        if count == 0 {
+            let default_script = crate::models::UssdScript {
+                id: Some(mongodb::bson::oid::ObjectId::new()),
+                name: "bKash Enterprise Send".to_string(),
+                ussd_code: "*247#".to_string(),
+                steps: vec![
+                    "1".to_string(),            // Send Money
+                    "{{RECIPIENT}}".to_string(), // To: Number
+                    "{{AMOUNT}}".to_string(),    // Amount: Tk
+                    "{{REFERENCE}}".to_string(), // Ref: Text
+                    "{{PIN}}".to_string(),       // PIN: Number
+                ],
+                success_pattern: Some("successful".to_string()),
+            };
+            script_coll.insert_one(default_script).await?;
+            println!("[+] SEED: bKash Enterprise Workflow Initialized");
+        }
+        Ok(())
+    }
+
 
     pub async fn save_device_info(&self, info: DeviceInfo) -> mongodb::error::Result<()> {
         let coll: Collection<DeviceInfo> = self.db.collection("devices");
