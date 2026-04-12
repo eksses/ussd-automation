@@ -58,6 +58,25 @@ impl DbState {
             script_coll.insert_one(default_script).await?;
             tracing::info!("SEED: bKash Enterprise Workflow Initialized");
         }
+
+        let method_coll: Collection<crate::models::PaymentMethod> = self.db.collection("payment_methods");
+        let m_count = method_coll.count_documents(doc! { "identifier": "bkash" }).await?;
+        if m_count == 0 {
+            let default_method = crate::models::PaymentMethod {
+                id: Some(mongodb::bson::oid::ObjectId::new()),
+                name: "bKash Logic".to_string(),
+                identifier: "bkash".to_string(),
+                extractors: vec![
+                    crate::models::Extractor { field_name: "amount".to_string(), regex: "Tk ([\\d\\.]+)".to_string(), group_index: 1 },
+                    crate::models::Extractor { field_name: "trx_id".to_string(), regex: "TrxID ([A-Z0-9]+)".to_string(), group_index: 1 },
+                    crate::models::Extractor { field_name: "sender".to_string(), regex: "from ([0-9]+)".to_string(), group_index: 1 },
+                ],
+                webhook_url: Some("".to_string()),
+                active: true,
+            };
+            method_coll.insert_one(default_method).await?;
+            tracing::info!("SEED: bKash Extraction Logic Initialized");
+        }
         Ok(())
     }
 

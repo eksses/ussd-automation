@@ -34,12 +34,13 @@ const App = () => {
     const headers = { 'Authorization': `Bearer ${token}` };
 
     try {
-      const [pRes, dRes, sRes, cRes, hRes] = await Promise.all([
+      const [pRes, dRes, sRes, cRes, hRes, mRes] = await Promise.all([
         fetch(`${baseUrl}/api/payments`, { headers }),
         fetch(`${baseUrl}/api/devices`, { headers }),
         fetch(`${baseUrl}/api/scripts`, { headers }),
         fetch(`${baseUrl}/api/credentials`, { headers }).catch(() => null),
-        fetch(`${baseUrl}/api/ussd/history`, { headers }).catch(() => null)
+        fetch(`${baseUrl}/api/ussd/history`, { headers }).catch(() => null),
+        fetch(`${baseUrl}/api/methods`, { headers }).catch(() => null)
       ]);
 
       if (mRes.ok) {
@@ -105,7 +106,11 @@ const App = () => {
   }, [isLogin]);
 
   useEffect(() => {
-    const wsUrl = import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000';
+    let wsUrl = import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3000';
+    // Dynamic protocol negotiation (Upgrade to WSS if on HTTPS)
+    if (window.location.protocol === 'https:') {
+      wsUrl = wsUrl.replace('ws://', 'wss://');
+    }
     const ws = new WebSocket(`${wsUrl}/ui`);
     ws.onopen = () => setConnected(true);
     ws.onclose = () => setConnected(false);
@@ -118,9 +123,10 @@ const App = () => {
           setDevices(prev => prev.filter(id => id !== data.device_id));
         } else if (data.type === 'PAYMENT_DETECTED') {
           setPayments(prev => [data.data, ...prev]);
-        } else if (data.type === 'USSD_RESPONSE') {
+        } else if (data.type === 'USSD_RESPONSE' || data.type === 'HEARTBEAT' || data.status) {
           const { setUssdLogs } = useStore.getState();
-          setUssdLogs(prev => [data.data, ...prev]);
+          const logPayload = data.type === 'USSD_RESPONSE' ? data.data : data;
+          setUssdLogs(prev => [logPayload, ...prev]);
         }
         addLog(data);
       } catch (err) {

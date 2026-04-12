@@ -126,6 +126,7 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
     };
 
     let mut payment_found: Option<Payment> = None;
+    let mut webhook_url: Option<String> = None;
 
     match json["type"].as_str() {
         Some("DEVICE_INFO") => {
@@ -140,11 +141,11 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
             if let Ok(mut log) = serde_json::from_value::<SmsLog>(json) {
                 log.device_id = device_id.to_string();
                 
-                // Advanced Extraction Engine (SMS)
                 let methods = state.db.methods.read().await;
                 for method in methods.iter() {
                     if let Some(payment) = extractor::extract_payment(&log.body, device_id, method) {
                         payment_found = Some(payment);
+                        webhook_url = method.webhook_url.clone();
                         log.is_payment = true;
                         break;
                     }
@@ -152,17 +153,14 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
                 let _ = state.db.log_sms(log).await;
             }
         }
-        _ => {
-            // USSD Responses
+        Some("USSD_RESPONSE") => {
             if let Ok(mut resp) = serde_json::from_value::<UssdResponse>(json) {
                 resp.device_id = Some(device_id.to_string());
                 resp.timestamp = Some(chrono::Utc::now().timestamp_millis());
 
-                // USSD Report Parsing (Success Screen)
-                if resp.status == "success" {
+                if resp.status == "success" || resp.status == "SUCCESS" {
                     let (trx, fee, bal) = extractor::extract_success_report(&resp.response);
                     
-                    // Scope methods for USSD report matching
                     let methods = state.db.methods.read().await;
                     if let Some(method) = methods.first() {
                          if let Some(payment) = extractor::extract_payment(&resp.response, device_id, method) {
@@ -172,6 +170,7 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
                                  balance: bal,
                                  ..payment
                              });
+                             webhook_url = method.webhook_url.clone();
                          }
                     }
                 }
@@ -179,6 +178,10 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
                 let _ = state.db.log_ussd(resp).await;
             }
         }
+        Some("HEARTBEAT") => {
+            // Telemery only - no persistent logging
+        }
+        _ => {}
     }
 
     // Handled Extracted Payments
@@ -192,6 +195,20 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
             for ui in state.ui_connections.iter() {
                 let _ = ui.value().send(msg.clone());
             }
+
+            // DISPATCH HTTP WEBHOOK
+            if let Some(url) = webhook_url {
+                if !url.is_empty() {
+                    tokio::spawn(async move {
+                        let client = reqwest::Client::new();
+                        let _ = client.post(&url)
+                            .json(&payment)
+                            .header("X-Gateway-Event", "payment.captured")
+                            .send()
+                            .await;
+                    });
+                }
+            }
         }
     }
 
@@ -201,4 +218,3 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
         let _ = ui.value().send(broadcast_msg.clone());
     }
 }
-

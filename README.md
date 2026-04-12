@@ -99,20 +99,60 @@ When structuring the real backend for production orchestration, replicate these 
 
 ---
 
+## 🛠 Developer Integration Guide
+
+The IoT SIM Manager platform is designed to be fully headless. You can orchestrate USSD sequences and verify payments programmatically using our REST and Webhook APIs.
+
+### 1. Triggering USSD Sequences
+Execute sequential carrier commands (e.g., Send Money, Buy Data) directly from your backend.
+
+**Endpoint**: `POST /api/trigger`
+**Auth**: `Authorization: Bearer <YOUR_API_KEY>`
+
+```json
+{
+  "device_id": "node_7fb12", 
+  "ussd_code": "*247#",
+  "steps": ["1", "017xxxxxxxx", "500", "1234"],
+  "variables": {
+    "RECIPIENT": "017xxxxxxxx",
+    "AMOUNT": "500"
+  }
+}
+```
+
+### 2. Payment Verification API
+Automate payment reconciliation by checking user-submitted transaction IDs against real-time gateway logs.
+
+**Endpoint**: `POST /api/verify`
+
+```json
+{
+  "trx_id": "8JANX9B2",
+  "amount": "1200.00"
+}
+```
+**Response**: `200 OK` if the payment is valid and unclaimed.
+
+### 3. Real-time Webhooks
+Configured extraction rules automatically reach out to your external servers when a carrier message matches your regex logic.
+
+**Protocol**: HTTP POST (JSON)
+**Custom Header**: `X-Gateway-Event: payment.captured`
+
+```json
+{
+  "internal_id": "pay_981273x",
+  "status": "SUCCESS",
+  "method": "bkash",
+  "amount": "1200.00",
+  "trx_id": "9BJS92LK",
+  "sender": "017xxxxxxxx",
+  "timestamp": 1712839210000
+}
+```
+
+---
+
 ## 🚧 Roadmap & Future Scaling Architecture
-
-To scale this codebase to manage 10,000+ deployed physical nodes, the environment needs distinct future modifications:
-
-**1. Flash SMS and Broadcast Catchers**
-* Certain Indian/African carrier platforms prefer pushing USSD responses back as "Flash SMS" class-0 arrays. The app already requests `RECEIVE_SMS`, but a `BroadcastReceiver` will need to definitively intercept `android.provider.Telephony.SMS_RECEIVED` events and pipe the payload text back alongside USSD errors.
-
-**2. Machine Learning UI Traversal**
-* The `UssdAccessibilityService.kt` currently uses literal string lookups to detect text nodes containing `"Send"` or `"Ok"`. In a globalized deployment across different languages, incorporating an edge heuristic model (or generic resource-ID analysis) will be critical to navigating unknown localized popups safely.
-
-**3. Health Metrics & Heartbeats**
-* The background service should continuously sample Battery Health %, thermal operating temperatures, network signal strength (`RSSI`), and local IP. Delivering this to the dashboard enables an operator to detect degrading physical phone locations proactively.
-
-**4. Remote OTA Updates**
-* Embedding a background `.apk` binary updater into the codebase to pull new compiled variants generated directly from this GitHub Actions pipeline.
-
-Happy Hacking! Build resilient networks.
+...
