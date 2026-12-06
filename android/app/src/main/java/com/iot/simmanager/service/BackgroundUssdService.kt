@@ -16,9 +16,11 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Telephony
+import android.telecom.TelecomManager
 import android.telephony.SubscriptionManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -46,6 +48,7 @@ import com.iot.simmanager.ui.UssdDialerActivity
 import com.iot.simmanager.utils.AppLogger
 import com.iot.simmanager.utils.DeviceTelemetry
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -63,6 +66,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 
@@ -94,6 +98,25 @@ data class ConnectionDiagnostics(
     val nextRetryAtMs: Long? = null
 )
 
+data class ActiveUssdUiState(
+    val executionId: String = "",
+    val ussdCode: String = "",
+    val phase: String = "",
+    val totalSteps: Int = 0,
+    val startedAtMs: Long = 0L,
+    val isRunning: Boolean = false,
+    val queuedCount: Int = 0,
+    val queuedCodes: List<String> = emptyList()
+)
+
+data class SmsSyncUiState(
+    val syncing: Boolean = false,
+    val syncedCount: Int = 0,
+    val totalCount: Int = 0,
+    val lastMessage: String? = null,
+    val lastSyncedAtMs: Long? = null
+)
+
 @AndroidEntryPoint
 class BackgroundUssdService : Service() {
 
@@ -105,8 +128,18 @@ class BackgroundUssdService : Service() {
 
     private val tag = "GatewayService"
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val commandQueue = Channel<UssdRequest>(capacity = MAX_QUEUE_SIZE)
+    private val queueLock = Any()
+    private val pendingQueue = ArrayDeque<UssdRequest>()
+    private val queueSignal = Channel<Unit>(capacity = Channel.CONFLATED)
     private val queuedCount = AtomicInteger(0)
+    private val smsFullSyncRunning = AtomicBoolean(false)
+
+    @Volatile private var currentExecId: String? = null
+    @Volatile private var currentExecCode: String = ""
+    @Volatile private var currentExecSteps: Int = 0
+    @Volatile private var currentExecStartedAt: Long = 0L
+    @Volatile private var currentExecPhase: String = ""
+    @Volatile private var currentExecJob: Job? = null
 
     // Bounded LRU of already-seen execution_ids (prevents double-execution on retry/reconnect)
     private val seenExecutionIds = Collections.synchronizedMap(
@@ -143,6 +176,10 @@ class BackgroundUssdService : Service() {
             synchronized(seenExecutionIds) {
                 for (id in saved) seenExecutionIds[id] = now
             }
+            // Auto-fail any orphaned running/queued local rows left behind by a previous crash/kill
+            runCatching {
+                repository.failStaleLocalRuns("Previous session interrupted — marked failed.")
+            }
         }
         startQueueWorker()
         listenToWsStreams()
@@ -162,6 +199,16 @@ class BackgroundUssdService : Service() {
                 serviceScope.launch { syncRecentSms(forceLookbackMinutes = 120) }
                 return START_STICKY
             }
+            ACTION_SYNC_ALL_SMS -> {
+                if (!_isServiceRunning.value) {
+                    startForegroundCompat(buildMinimalNotification("EPA · Syncing SMS"))
+                }
+                serviceScope.launch {
+                    syncAllInboxSms()
+                    if (!_isServiceRunning.value) stopSelf()
+                }
+                return START_STICKY
+            }
             ACTION_WAKE_HOME -> {
                 serviceScope.launch { performWakeAndHome() }
                 return START_STICKY
@@ -170,6 +217,18 @@ class BackgroundUssdService : Service() {
                 serviceScope.launch {
                     AppLogger.i(tag, "Manual retry requested", localOnly = true)
                     configureAndStartTransport()
+                }
+                return START_STICKY
+            }
+            ACTION_CANCEL_ACTIVE -> {
+                serviceScope.launch {
+                    forceCancelActiveUssd("Force-closed by user on phone.")
+                }
+                return START_STICKY
+            }
+            ACTION_CLEAR_QUEUE -> {
+                serviceScope.launch {
+                    forceCancelAll("Queue cleared & force-closed by user on phone.")
                 }
                 return START_STICKY
             }
@@ -185,6 +244,13 @@ class BackgroundUssdService : Service() {
     }
 
     override fun onDestroy() {
+        // Cancel any active or queued USSD cleanly so dialogs close and nothing lingers
+        AccessibilityStateManager.cancelActiveSession("Gateway service stopped.")
+        currentExecJob?.cancel()
+        synchronized(queueLock) { pendingQueue.clear() }
+        queuedCount.set(0)
+        currentExecId = null
+        _activeUssd.value = null
         unregisterNetworkRecovery()
         releaseChargeWakeLock()
         AppLogger.remoteSink = null
@@ -367,12 +433,15 @@ class BackgroundUssdService : Service() {
         AppLogger.i(tag, "Remote action: $action", localOnly = true)
         when (action.lowercase()) {
             "sync_sms" -> syncRecentSms(forceLookbackMinutes = 120)
+            "sync_all_sms" -> syncAllInboxSms()
             "refresh_sims", "ping" -> pushTelemetryNow(includeSims = true)
             "wake_home" -> {
                 performWakeAndHome()
                 delay(450L)
                 pushTelemetryNow(includeSims = false)
             }
+            "cancel_ussd" -> forceCancelActiveUssd("Force-closed remotely from dashboard.")
+            "clear_queue" -> forceCancelAll("Queue cleared remotely from dashboard.")
             "reconnect" -> configureAndStartTransport()
         }
     }
@@ -621,8 +690,19 @@ class BackgroundUssdService : Service() {
                 val latest = settingsManager.getConfig()
                 _isPaused.value = latest.paused
                 val pollStart = System.currentTimeMillis()
-                val poll = httpClient.pollPendingCommands(latest.serverUrl, latest.deviceId, latest.deviceToken)
+                val urgentActions = mutableListOf<String>()
+                val poll = httpClient.pollPendingCommands(
+                    latest.serverUrl,
+                    latest.deviceId,
+                    latest.deviceToken,
+                    onUrgentActions = { list -> urgentActions.addAll(list) }
+                )
                 val pollMs = (System.currentTimeMillis() - pollStart).coerceAtLeast(0L)
+                if (urgentActions.isNotEmpty()) {
+                    for (act in urgentActions) {
+                        handleRemoteAction(act)
+                    }
+                }
                 poll.onSuccess { tasks ->
                     val finishedAt = System.currentTimeMillis()
                     consecutiveErrors = 0
@@ -753,10 +833,18 @@ class BackgroundUssdService : Service() {
             )
             return
         }
-        // 4. Bounded queue cap against floods
-        val offered = commandQueue.trySend(req)
-        if (offered.isSuccess) {
-            queuedCount.incrementAndGet()
+        // 4. Bounded queue cap against floods (inspectable ArrayDeque so queue can be cleared anytime)
+        val added = synchronized(queueLock) {
+            if (pendingQueue.size < MAX_QUEUE_SIZE) {
+                pendingQueue.addLast(req)
+                true
+            } else {
+                false
+            }
+        }
+        if (added) {
+            updateActiveUssdUiState()
+            queueSignal.trySend(Unit)
         } else {
             AppLogger.w(tag, "Queue full (${MAX_QUEUE_SIZE}); rejected ${req.executionId}")
             repository.recordAndSendResponse(
@@ -768,14 +856,90 @@ class BackgroundUssdService : Service() {
         }
     }
 
+    private fun updateActiveUssdUiState() {
+        val snapshotCodes: List<String>
+        val pendingSize: Int
+        synchronized(queueLock) {
+            pendingSize = pendingQueue.size
+            snapshotCodes = pendingQueue.take(5).map { it.ussdCode }
+        }
+        val activeId = currentExecId
+        val total = pendingSize + if (activeId != null) 1 else 0
+        queuedCount.set(total)
+        _activeUssd.value = if (activeId == null && pendingSize == 0) {
+            null
+        } else {
+            ActiveUssdUiState(
+                executionId = activeId.orEmpty(),
+                ussdCode = if (activeId != null) currentExecCode else snapshotCodes.firstOrNull().orEmpty(),
+                phase = if (activeId != null) currentExecPhase else "Queued ($pendingSize waiting)",
+                totalSteps = if (activeId != null) currentExecSteps else 0,
+                startedAtMs = if (activeId != null) currentExecStartedAt else System.currentTimeMillis(),
+                isRunning = activeId != null,
+                queuedCount = pendingSize,
+                queuedCodes = snapshotCodes
+            )
+        }
+    }
+
+    private suspend fun forceCancelActiveUssd(reason: String) {
+        val activeId = currentExecId
+        val activeCode = currentExecCode
+        val cancelledSessionId = AccessibilityStateManager.cancelActiveSession(reason)
+        if (cancelledSessionId == null) {
+            AccessibilityStateManager.getService()?.forceDismissUssdDialogAsync(returnHome = false)
+        }
+        val targetId = activeId ?: cancelledSessionId
+        if (targetId != null) {
+            AppLogger.w(tag, "Force-closing active USSD $targetId: $reason")
+            currentExecJob?.cancel(CancellationException(reason))
+            if (activeId == null) {
+                repository.recordAndSendResponse(targetId, activeCode, "cancelled", reason)
+            }
+        }
+        updateActiveUssdUiState()
+    }
+
+    private suspend fun forceCancelAll(reason: String) {
+        val drained = mutableListOf<UssdRequest>()
+        synchronized(queueLock) {
+            while (pendingQueue.isNotEmpty()) {
+                drained.add(pendingQueue.removeFirst())
+            }
+        }
+        for (req in drained) {
+            AppLogger.w(tag, "Removed queued USSD ${req.executionId} (${req.ussdCode})")
+            repository.recordAndSendResponse(req.executionId, req.ussdCode, "cancelled", reason)
+        }
+        forceCancelActiveUssd(reason)
+        updateActiveUssdUiState()
+    }
+
     private fun startQueueWorker() {
         workerJob = serviceScope.launch {
-            for (req in commandQueue) {
-                try {
+            while (isActive) {
+                val req = synchronized(queueLock) {
+                    if (pendingQueue.isNotEmpty()) pendingQueue.removeFirst() else null
+                }
+                if (req == null) {
+                    updateActiveUssdUiState()
+                    queueSignal.receive()
+                    continue
+                }
+                currentExecId = req.executionId
+                currentExecCode = req.ussdCode
+                currentExecSteps = req.steps.orEmpty().count { it.isNotBlank() }
+                currentExecStartedAt = System.currentTimeMillis()
+                currentExecPhase = "Preparing..."
+                updateActiveUssdUiState()
+
+                val job = serviceScope.launch {
                     val cfg = settingsManager.getConfig()
                     // Carrier MMI teardown cooldown between consecutive USSD sessions
                     val elapsedSinceLast = System.currentTimeMillis() - lastCommandFinishedAtMs
                     if (lastCommandFinishedAtMs > 0 && elapsedSinceLast < cfg.interCommandDelayMs) {
+                        currentExecPhase = "Carrier cooldown..."
+                        updateActiveUssdUiState()
                         delay(cfg.interCommandDelayMs - elapsedSinceLast)
                     }
                     // Re-check expiry if command waited inside local device queue
@@ -787,21 +951,21 @@ class BackgroundUssdService : Service() {
                             "timeout",
                             "Command expired while queued on device."
                         )
-                        continue
+                        return@launch
                     }
                     executeUssdCommand(req, cfg)
-                } catch (e: Exception) {
-                    AppLogger.e(tag, "Error ${req.executionId}", e)
-                    repository.recordAndSendResponse(
-                        req.executionId,
-                        req.ussdCode,
-                        "error",
-                        "Device error: ${e.message}"
-                    )
+                }
+                currentExecJob = job
+                try {
+                    job.join()
                 } finally {
+                    currentExecJob = null
+                    currentExecId = null
+                    currentExecCode = ""
+                    currentExecSteps = 0
+                    currentExecPhase = ""
                     lastCommandFinishedAtMs = System.currentTimeMillis()
-                    val rem = queuedCount.decrementAndGet()
-                    if (rem < 0) queuedCount.set(0)
+                    updateActiveUssdUiState()
                     updateNotification(if (_isPaused.value) "EPA · Paused" else "EPA · Online")
                 }
             }
@@ -816,9 +980,8 @@ class BackgroundUssdService : Service() {
             .coerceIn(3_000L, 120_000L)
 
         lastActivityAtMs = System.currentTimeMillis()
-        updateNotification("EPA · Busy")
-        AppLogger.i(tag, "Run ${req.ussdCode} (${steps.size} steps)")
-        repository.recordAndSendResponse(req.executionId, req.ussdCode, "running", "Dialing ${req.ussdCode}...")
+        updateNotification("EPA · Running ${req.ussdCode}")
+        AppLogger.i(tag, "Smart Run ${req.ussdCode} (${steps.size} steps, mode=$mode)")
 
         val isInteractive = mode == "ACCESSIBILITY" || (mode == "AUTO" && steps.isNotEmpty())
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -832,10 +995,15 @@ class BackgroundUssdService : Service() {
         }
         val wakeLock = pm?.newWakeLock(wakeFlags, "epa:ussd_exec")?.apply {
             setReferenceCounted(false)
-            acquire(timeoutMs + 8_000L)
+            acquire(timeoutMs + 15_000L)
         }
 
+        var terminalReported = false
         try {
+            currentExecPhase = if (isInteractive) "Checking screen & lock..." else "Dialing ${req.ussdCode}..."
+            updateActiveUssdUiState()
+            repository.recordAndSendResponse(req.executionId, req.ussdCode, "running", currentExecPhase)
+
             val result = when (mode) {
                 "TELEPHONY" -> {
                     if (steps.isNotEmpty()) {
@@ -870,14 +1038,140 @@ class BackgroundUssdService : Service() {
                 is UssdExecutionResult.Success -> {
                     val st = if (result.forced) "success_forced" else "success"
                     repository.recordAndSendResponse(req.executionId, req.ussdCode, st, result.message)
+                    terminalReported = true
+                    AppLogger.i(tag, "Done ${req.ussdCode} [$st]: ${result.message.take(80)}")
                 }
                 is UssdExecutionResult.Failure -> {
                     repository.recordAndSendResponse(req.executionId, req.ussdCode, result.status, result.reason)
+                    terminalReported = true
+                    AppLogger.w(tag, "Ended ${req.ussdCode} [${result.status}]: ${result.reason}")
                 }
+            }
+        } catch (ce: CancellationException) {
+            val reason = ce.message?.takeIf { it.isNotBlank() } ?: "Force-closed by operator."
+            AccessibilityStateManager.clearSession(req.executionId)
+            AccessibilityStateManager.getService()?.forceDismissUssdDialogAsync(returnHome = false)
+            if (!terminalReported) {
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    repository.recordAndSendResponse(req.executionId, req.ussdCode, "cancelled", reason)
+                }
+            }
+            throw ce
+        } catch (e: Exception) {
+            AppLogger.e(tag, "Error ${req.executionId}", e)
+            AccessibilityStateManager.clearSession(req.executionId)
+            AccessibilityStateManager.getService()?.forceDismissUssdDialogAsync(returnHome = false)
+            if (!terminalReported) {
+                repository.recordAndSendResponse(
+                    req.executionId,
+                    req.ussdCode,
+                    "failed",
+                    "Device error: ${e.message ?: e.javaClass.simpleName}"
+                )
             }
         } finally {
             runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
             lastActivityAtMs = System.currentTimeMillis()
+        }
+    }
+
+    /**
+     * Smart Mode pre-flight gate: checks whether the phone is awake and unlocked before dialing.
+     * - If already awake & unlocked: returns null (ready immediately).
+     * - If asleep or locked: wakes screen, launches unlock trampoline, attempts swipe-up gesture
+     *   for non-secure lockscreens, and polls up to 5s.
+     * - If securely locked (PIN/pattern/biometric) or still locked after wake: returns clear error
+     *   so the execution auto-fails immediately instead of hanging in "running"/"dialing".
+     */
+    private suspend fun ensurePhoneAwakeAndUnlocked(req: UssdRequest, cfg: GatewayConfig): String? {
+        val initiallyAwake = DeviceTelemetry.isScreenOn(this) == true
+        val initiallyLocked = DeviceTelemetry.isKeyguardLocked(this) == true
+        if (initiallyAwake && !initiallyLocked) {
+            AppLogger.i(tag, "Smart check OK: screen awake & unlocked", localOnly = true)
+            return null
+        }
+
+        val secure = DeviceTelemetry.isDeviceSecure(this)
+        currentExecPhase = if (initiallyLocked) "Waking & unlocking phone..." else "Waking phone screen..."
+        updateActiveUssdUiState()
+        repository.recordAndSendResponse(req.executionId, req.ussdCode, "running", currentExecPhase)
+        AppLogger.i(
+            tag,
+            "Smart check: awake=$initiallyAwake locked=$initiallyLocked secure=$secure — waking...",
+            localOnly = true
+        )
+
+        // Launch wake-only trampoline to turn screen on & call requestDismissKeyguard
+        withContext(Dispatchers.Main) {
+            runCatching {
+                startActivity(
+                    Intent(this@BackgroundUssdService, UssdDialerActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                        putExtra(UssdDialerActivity.EXTRA_WAKE_ONLY, true)
+                        putExtra(UssdDialerActivity.EXTRA_WAKE_AND_HOME, false)
+                    }
+                )
+            }
+        }
+
+        var swipeAttempted = false
+        val maxWaitMs = if (secure && initiallyLocked) 2_500L else 5_000L
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            delay(250L)
+            val awakeNow = DeviceTelemetry.isScreenOn(this) == true
+            val lockedNow = DeviceTelemetry.isKeyguardLocked(this) == true
+            if (awakeNow && !lockedNow) {
+                AppLogger.i(tag, "Smart check OK: phone woke & unlocked", localOnly = true)
+                delay(200L)
+                return null
+            }
+            if (awakeNow && lockedNow && !secure && !swipeAttempted &&
+                (maxWaitMs - (deadline - System.currentTimeMillis())) >= 1_100L
+            ) {
+                swipeAttempted = true
+                AppLogger.i(tag, "Attempting Accessibility swipe-up unlock", localOnly = true)
+                AccessibilityStateManager.getService()?.performUnlockSwipe()
+            }
+        }
+
+        val finalAwake = DeviceTelemetry.isScreenOn(this) == true
+        val finalLocked = DeviceTelemetry.isKeyguardLocked(this) == true
+        if (finalLocked && DeviceTelemetry.isDeviceSecure(this)) {
+            return "Phone is locked with PIN/pattern — unlock phone or set Screen Lock to None/Swipe for Smart Mode."
+        }
+        if (finalLocked) {
+            return "Could not unlock phone screen automatically — unlock phone and retry."
+        }
+        if (!finalAwake && cfg.autoWakeAndHome) {
+            return "Could not wake phone screen — allow 'Display over other apps' permission."
+        }
+        return null
+    }
+
+    private fun tryDirectPlaceCall(ussdCode: String, simSlot: Int?): String? {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            return "CALL_PHONE permission missing."
+        }
+        val telecom = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            ?: return "Telecom service unavailable."
+        val uri = Uri.parse("tel:${Uri.encode(ussdCode)}")
+        val handle = if (simSlot != null && simSlot >= 0) {
+            UssdDialerActivity.resolvePhoneAccountHandle(this, simSlot)
+        } else null
+        val extras = Bundle().apply {
+            if (handle != null) putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
+            if (simSlot != null && simSlot >= 0) {
+                putInt("com.android.phone.extra.slot", simSlot)
+                putInt("simSlot", simSlot)
+            }
+        }
+        return runCatching {
+            @Suppress("MissingPermission")
+            telecom.placeCall(uri, extras)
+            null
+        }.getOrElse { e ->
+            "Background dial blocked (${e.message ?: e.javaClass.simpleName}) — grant 'Display over other apps'."
         }
     }
 
@@ -893,12 +1187,34 @@ class BackgroundUssdService : Service() {
         if (!AccessibilityStateManager.isServiceBound.value) {
             return UssdExecutionResult.Failure("Enable 'EPA USSD Automation' Accessibility service.", "error")
         }
-        if (DeviceTelemetry.isKeyguardLocked(this) == true && DeviceTelemetry.isDeviceSecure(this)) {
-            AppLogger.w(tag, "Warning: device has a secure lock screen; interactive USSD may be blocked")
+
+        // Smart Mode pre-flight: ensure phone is awake & unlocked BEFORE dialing
+        val preflightErr = ensurePhoneAwakeAndUnlocked(req, cfg)
+        if (preflightErr != null) {
+            return UssdExecutionResult.Failure(preflightErr, "failed")
         }
 
-        val tier2Timeout = (req.tier2TimeoutMs ?: req.timeout ?: cfg.tier2TimeoutMs)
-            .coerceIn(5_000L, 120_000L)
+        // Dismiss any leftover carrier dialog before placing a new call
+        AccessibilityStateManager.getService()?.let { svc ->
+            if (svc.dismissStaleUssdDialog()) {
+                delay(250L)
+            }
+        }
+
+        // Protect PINs / sensitive steps from progress text & clipboard paste
+        val sensitiveSet = buildSet {
+            req.sensitiveIndices.orEmpty().forEach { add(it) }
+            if (steps.size >= 2) {
+                val lastIdx = steps.lastIndex
+                val last = steps[lastIdx]
+                if (last.length in 4..8 && last.all { it.isDigit() }) add(lastIdx)
+            }
+        }
+
+        val baseTimeout = (req.tier2TimeoutMs ?: req.timeout ?: cfg.tier2TimeoutMs)
+            .coerceIn(10_000L, 120_000L)
+        val totalTimeout = maxOf(baseTimeout, (steps.size + 1) * 18_000L).coerceAtMost(120_000L)
+        val perStepTimeout = minOf(totalTimeout, 22_000L)
 
         val session = ActiveUssdSession(
             executionId = req.executionId,
@@ -908,48 +1224,84 @@ class BackgroundUssdService : Service() {
             dismissAfterUssd = cfg.dismissAfterUssd,
             gracePeriodMs = (req.gracePeriodMs ?: cfg.gracePeriodMs).coerceIn(300L, 15_000L),
             stepCooldownMs = (req.stepCooldownMs ?: cfg.stepCooldownMs).coerceIn(300L, 15_000L),
-            stepInputDelayMs = (req.stepInputDelayMs ?: cfg.stepInputDelayMs).coerceIn(50L, 5_000L),
-            settlingDelayMs = (req.settlingDelayMs ?: cfg.settlingDelayMs).coerceIn(0L, 5_000L),
+            stepInputDelayMs = (req.stepInputDelayMs ?: cfg.stepInputDelayMs).coerceIn(120L, 2_500L),
+            settlingDelayMs = (req.settlingDelayMs ?: cfg.settlingDelayMs).coerceIn(180L, 3_000L),
+            perStepTimeoutMs = perStepTimeout,
+            sensitiveIndices = sensitiveSet,
             onStepProgress = { msg ->
-                serviceScope.launch {
-                    repository.recordAndSendResponse(req.executionId, req.ussdCode, "running", msg)
+                if (AccessibilityStateManager.activeSession?.executionId == req.executionId) {
+                    currentExecPhase = msg
+                    updateActiveUssdUiState()
+                    serviceScope.launch {
+                        if (AccessibilityStateManager.activeSession?.executionId == req.executionId) {
+                            repository.recordAndSendResponse(req.executionId, req.ussdCode, "running", msg)
+                        }
+                    }
                 }
             }
         )
 
         AccessibilityStateManager.beginSession(session)
 
-        // Wake screen, dismiss swipe lock, go cleanly to Home screen, then dial USSD
-        withContext(Dispatchers.Main) {
-            val intent = Intent(this@BackgroundUssdService, UssdDialerActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                putExtra(UssdDialerActivity.EXTRA_USSD_CODE, req.ussdCode)
-                putExtra(UssdDialerActivity.EXTRA_WAKE_AND_HOME, cfg.autoWakeAndHome)
-                if (simSlot != null && simSlot >= 0) {
-                    putExtra(UssdDialerActivity.EXTRA_SIM_SLOT, simSlot)
+        currentExecPhase = "Dialing ${req.ussdCode} · waiting for popup..."
+        updateActiveUssdUiState()
+        repository.recordAndSendResponse(req.executionId, req.ussdCode, "running", currentExecPhase)
+
+        // Launch trampoline to navigate Home and dial USSD
+        val launched = withContext(Dispatchers.Main) {
+            runCatching {
+                val intent = Intent(this@BackgroundUssdService, UssdDialerActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                    putExtra(UssdDialerActivity.EXTRA_USSD_CODE, req.ussdCode)
+                    putExtra(UssdDialerActivity.EXTRA_EXECUTION_ID, req.executionId)
+                    putExtra(UssdDialerActivity.EXTRA_WAKE_AND_HOME, cfg.autoWakeAndHome)
+                    if (simSlot != null && simSlot >= 0) {
+                        putExtra(UssdDialerActivity.EXTRA_SIM_SLOT, simSlot)
+                    }
+                }
+                startActivity(intent)
+                true
+            }.getOrDefault(false)
+        }
+
+        // Background Activity Launch (BAL) watchdog: if trampoline did not dial within 2.4s, fall back to TelecomManager.placeCall
+        val dialWatchJob = serviceScope.launch {
+            if (launched) delay(2_400L)
+            if (!session.completion.isCompleted && !session.isCancelled.get() && !session.dialDispatched.get()) {
+                AppLogger.w(tag, "Dial trampoline slow/blocked — using direct TelecomManager.placeCall fallback", localOnly = true)
+                val err = tryDirectPlaceCall(req.ussdCode, simSlot)
+                if (err != null) {
+                    AccessibilityStateManager.completeSession(
+                        req.executionId,
+                        UssdExecutionResult.Failure(err, "failed")
+                    )
+                } else {
+                    AccessibilityStateManager.markDialDispatched(req.executionId)
                 }
             }
-            startActivity(intent)
         }
 
-        val outcome = withTimeoutOrNull(tier2Timeout) {
-            session.completion.await()
+        val outcome = try {
+            withTimeoutOrNull(totalTimeout) {
+                session.completion.await()
+            }
+        } finally {
+            dialWatchJob.cancel()
+            AccessibilityStateManager.clearSession(req.executionId)
         }
-        AccessibilityStateManager.clearSession(req.executionId)
 
-        // Clean up any hung dialog on timeout and return to Home screen for the next job
-        if (cfg.dismissAfterUssd) {
-            if (outcome == null) {
-                AccessibilityStateManager.getService()?.dismissStaleUssdDialog()
+        // Clean up any hung dialog on timeout/failure and return Home for the next job
+        if (outcome == null || outcome is UssdExecutionResult.Failure) {
+            if (cfg.dismissAfterUssd || outcome == null) {
+                AccessibilityStateManager.getService()?.forceDismissUssdDialogAsync(returnHome = cfg.autoWakeAndHome)
             }
-            if (cfg.autoWakeAndHome) {
-                delay(200L)
-                AccessibilityStateManager.getService()?.goHome()
-            }
+        } else if (cfg.dismissAfterUssd && cfg.autoWakeAndHome) {
+            delay(200L)
+            AccessibilityStateManager.getService()?.goHome()
         }
 
         return outcome ?: UssdExecutionResult.Failure(
-            "Timed out after ${tier2Timeout / 1000}s waiting for USSD dialog.",
+            "Timed out after ${totalTimeout / 1000}s waiting for USSD session to finish.",
             "timeout"
         )
     }
@@ -1035,6 +1387,154 @@ class BackgroundUssdService : Service() {
         }
     }
 
+    /**
+     * Reads all inbox SMS on the phone (newest first, up to maxMessages) and uploads them
+     * to the gateway in rate-limit-friendly backfill batches of 60 so the full inbox can
+     * be viewed inside the web dashboard without triggering historical payment webhooks.
+     */
+    private suspend fun syncAllInboxSms(maxMessages: Int = 2000) {
+        if (!smsFullSyncRunning.compareAndSet(false, true)) return
+        try {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                _smsSyncState.value = SmsSyncUiState(
+                    syncing = false,
+                    lastMessage = "READ_SMS permission not granted."
+                )
+                return
+            }
+
+            val cfg = settingsManager.getConfig()
+            if (cfg.serverUrl.isBlank()) {
+                _smsSyncState.value = SmsSyncUiState(
+                    syncing = false,
+                    lastMessage = "Server URL not configured — open Setup first."
+                )
+                return
+            }
+
+            _smsSyncState.value = SmsSyncUiState(syncing = true, syncedCount = 0, totalCount = 0)
+            AppLogger.i(tag, "Starting full SMS inbox sync (up to $maxMessages messages)", localOnly = true)
+
+            val subToSlot = HashMap<Int, Int>()
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                runCatching {
+                    val subMgr = getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+                    @Suppress("MissingPermission")
+                    subMgr?.activeSubscriptionInfoList.orEmpty().forEach { info ->
+                        if (info.simSlotIndex in 0..3) subToSlot[info.subscriptionId] = info.simSlotIndex
+                    }
+                }
+            }
+
+            val allItems = ArrayList<SmsItemDto>()
+            var newestTs = settingsManager.getLastSyncedSmsTimestamp()
+            val now = System.currentTimeMillis()
+            val projection = arrayOf(
+                Telephony.Sms.Inbox.ADDRESS,
+                Telephony.Sms.Inbox.BODY,
+                Telephony.Sms.Inbox.DATE,
+                Telephony.Sms.Inbox.SUBSCRIPTION_ID
+            )
+            contentResolver.query(
+                Uri.parse("content://sms/inbox"),
+                projection,
+                null,
+                null,
+                "${Telephony.Sms.Inbox.DATE} DESC"
+            )?.use { cursor ->
+                val addrIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.ADDRESS)
+                val bodyIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.BODY)
+                val dateIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.DATE)
+                val subIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.SUBSCRIPTION_ID)
+                while (cursor.moveToNext() && allItems.size < maxMessages) {
+                    val sender = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else "Unknown"
+                    val body = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
+                    val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else now
+                    val slot = if (subIdx >= 0) subToSlot[cursor.getInt(subIdx)] else null
+                    if (body.isNotBlank()) {
+                        allItems.add(
+                            SmsItemDto(
+                                sender = sender.ifBlank { "Unknown" },
+                                body = body,
+                                timestamp = date,
+                                simSlot = slot
+                            )
+                        )
+                        if (date > newestTs) newestTs = date
+                    }
+                }
+            }
+
+            val total = allItems.size
+            if (total == 0) {
+                _smsSyncState.value = SmsSyncUiState(
+                    syncing = false,
+                    syncedCount = 0,
+                    totalCount = 0,
+                    lastMessage = "Phone SMS inbox is empty.",
+                    lastSyncedAtMs = System.currentTimeMillis()
+                )
+                return
+            }
+
+            _smsSyncState.value = SmsSyncUiState(syncing = true, syncedCount = 0, totalCount = total)
+
+            var uploaded = 0
+            var failedBatch = false
+            val batchSize = 60
+            for (i in allItems.indices step batchSize) {
+                val end = minOf(i + batchSize, total)
+                val chunk = allItems.subList(i, end)
+                var ok = repository.deliverSms(chunk, ignoreAllowlist = true, backfill = true)
+                if (!ok) {
+                    delay(500L)
+                    ok = repository.deliverSms(chunk, ignoreAllowlist = true, backfill = true)
+                }
+                if (!ok) {
+                    failedBatch = true
+                    break
+                }
+                uploaded += chunk.size
+                _smsSyncState.value = SmsSyncUiState(
+                    syncing = true,
+                    syncedCount = uploaded,
+                    totalCount = total
+                )
+                if (end < total) delay(150L)
+            }
+
+            if (uploaded > 0 && newestTs > 0L) {
+                settingsManager.setLastSyncedSmsTimestamp(newestTs)
+            }
+
+            val summary = if (failedBatch) {
+                "Synced $uploaded / $total SMS (stopped on network error)."
+            } else {
+                "Synced all $uploaded SMS to server."
+            }
+            AppLogger.i(tag, summary, localOnly = true)
+            _smsSyncState.value = SmsSyncUiState(
+                syncing = false,
+                syncedCount = uploaded,
+                totalCount = total,
+                lastMessage = summary,
+                lastSyncedAtMs = System.currentTimeMillis()
+            )
+        } catch (e: Exception) {
+            AppLogger.e(tag, "Full SMS sync failed", e)
+            _smsSyncState.value = SmsSyncUiState(
+                syncing = false,
+                lastMessage = "SMS sync failed: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } finally {
+            smsFullSyncRunning.set(false)
+        }
+    }
+
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -1098,7 +1598,10 @@ class BackgroundUssdService : Service() {
         const val ACTION_STOP = "com.iot.simmanager.ACTION_STOP"
         const val ACTION_SYNC_SMS = "com.iot.simmanager.ACTION_SYNC_SMS"
         const val ACTION_WAKE_HOME = "com.iot.simmanager.ACTION_WAKE_HOME"
+        const val ACTION_SYNC_ALL_SMS = "com.iot.simmanager.ACTION_SYNC_ALL_SMS"
         const val ACTION_RETRY_NOW = "com.iot.simmanager.ACTION_RETRY_NOW"
+        const val ACTION_CANCEL_ACTIVE = "com.iot.simmanager.ACTION_CANCEL_ACTIVE"
+        const val ACTION_CLEAR_QUEUE = "com.iot.simmanager.ACTION_CLEAR_QUEUE"
         private const val WATCHDOG_WORK_NAME = "epa_gateway_watchdog"
 
         private val _isServiceRunning = MutableStateFlow(false)
@@ -1118,6 +1621,12 @@ class BackgroundUssdService : Service() {
 
         private val _diagnostics = MutableStateFlow(ConnectionDiagnostics())
         val diagnostics: StateFlow<ConnectionDiagnostics> = _diagnostics.asStateFlow()
+
+        private val _activeUssd = MutableStateFlow<ActiveUssdUiState?>(null)
+        val activeUssd: StateFlow<ActiveUssdUiState?> = _activeUssd.asStateFlow()
+
+        private val _smsSyncState = MutableStateFlow(SmsSyncUiState())
+        val smsSyncState: StateFlow<SmsSyncUiState> = _smsSyncState.asStateFlow()
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(
@@ -1142,11 +1651,42 @@ class BackgroundUssdService : Service() {
             }
         }
 
+        fun cancelActiveUssd(context: Context) {
+            if (_isServiceRunning.value) {
+                context.startService(
+                    Intent(context, BackgroundUssdService::class.java).apply { action = ACTION_CANCEL_ACTIVE }
+                )
+            } else {
+                AccessibilityStateManager.cancelActiveSession("Force-closed by user.")
+            }
+        }
+
+        fun clearQueue(context: Context) {
+            if (_isServiceRunning.value) {
+                context.startService(
+                    Intent(context, BackgroundUssdService::class.java).apply { action = ACTION_CLEAR_QUEUE }
+                )
+            } else {
+                AccessibilityStateManager.cancelActiveSession("Queue cleared by user.")
+            }
+        }
+
         fun triggerSmsSync(context: Context) {
             if (!_isServiceRunning.value) return
             context.startService(
                 Intent(context, BackgroundUssdService::class.java).apply { action = ACTION_SYNC_SMS }
             )
+        }
+
+        fun syncAllSms(context: Context) {
+            val intent = Intent(context, BackgroundUssdService::class.java).apply {
+                action = ACTION_SYNC_ALL_SMS
+            }
+            if (_isServiceRunning.value) {
+                context.startService(intent)
+            } else {
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun triggerWakeHome(context: Context) {

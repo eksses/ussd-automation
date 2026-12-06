@@ -7,6 +7,7 @@ import com.iot.simmanager.data.remote.HttpGatewayClient
 import com.iot.simmanager.data.remote.WebSocketClient
 import com.iot.simmanager.data.remote.models.SmsItemDto
 import com.iot.simmanager.data.remote.models.UssdResponsePayload
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -18,11 +19,16 @@ class UssdRepository @Inject constructor(
     private val httpClient: HttpGatewayClient,
     private val settings: SettingsManager
 ) {
-    val recentResults: Flow<List<UssdResultEntity>> = dao.getRecentResults()
+    val recentResults: Flow<List<UssdResultEntity>> = dao.getLatestPerExecution()
+
+    private val terminalStatuses = setOf(
+        "success", "success_forced", "failed", "error", "timeout", "cancelled"
+    )
 
     /**
      * Records an execution update locally in Room (append-only, never overwrites prior steps)
-     * and delivers via live WebSocket or HTTP fallback. Marks synced=true ONLY when delivery succeeds.
+     * and delivers via live WebSocket or HTTP fallback. Retries once on terminal statuses so
+     * failed/timed-out runs don't stay stuck as "running" on the server during brief glitches.
      */
     suspend fun recordAndSendResponse(
         executionId: String,
@@ -48,12 +54,31 @@ class UssdRepository @Inject constructor(
             )
         )
 
-        val delivered = deliverPayload(payload)
+        var delivered = deliverPayload(payload)
+        if (!delivered && status.lowercase() in terminalStatuses) {
+            delay(600L)
+            delivered = deliverPayload(payload)
+        }
         if (delivered) {
             dao.markSynced(rowId)
         }
         dao.pruneOld()
         return delivered
+    }
+
+    /**
+     * Converts any orphaned local running/dialing/queued rows left behind after a crash or
+     * force-stop into failed records and notifies the server so nothing remains stuck.
+     */
+    suspend fun failStaleLocalRuns(reason: String = "Interrupted before completion — marked failed.") {
+        val stuck = dao.getStuckActiveExecutions()
+        for (item in stuck) {
+            recordAndSendResponse(item.executionId, item.ussdCode, "failed", reason)
+        }
+    }
+
+    suspend fun deleteExecution(executionId: String) {
+        dao.deleteByExecutionId(executionId)
     }
 
     suspend fun flushUnsyncedResponses(): Int {
@@ -91,11 +116,15 @@ class UssdRepository @Inject constructor(
         )
     }
 
-    suspend fun deliverSms(messages: List<SmsItemDto>): Boolean {
+    suspend fun deliverSms(
+        messages: List<SmsItemDto>,
+        ignoreAllowlist: Boolean = false,
+        backfill: Boolean = false
+    ): Boolean {
         if (messages.isEmpty()) return true
         val cfg = settings.getConfig()
         val allow = cfg.smsSenderAllowlist
-        val filtered = if (allow.isEmpty()) {
+        val filtered = if (ignoreAllowlist || allow.isEmpty()) {
             messages
         } else {
             val allowedLower = allow.map { it.trim().lowercase() }.toSet()
@@ -106,18 +135,21 @@ class UssdRepository @Inject constructor(
         }
         if (filtered.isEmpty()) return true
 
-        if (filtered.size == 1) {
-            val m = filtered[0]
-            if (wsClient.sendSms(m.sender, m.body, m.timestamp, m.simSlot)) return true
-        } else if (wsClient.sendSmsBatch(filtered)) {
-            return true
+        if (!backfill) {
+            if (filtered.size == 1) {
+                val m = filtered[0]
+                if (wsClient.sendSms(m.sender, m.body, m.timestamp, m.simSlot)) return true
+            } else if (wsClient.sendSmsBatch(filtered)) {
+                return true
+            }
         }
         if (cfg.serverUrl.isBlank()) return false
         return httpClient.postSmsBatch(
             serverUrl = cfg.serverUrl,
             deviceId = cfg.deviceId,
             deviceToken = cfg.deviceToken,
-            messages = filtered
+            messages = filtered,
+            backfill = backfill
         )
     }
 

@@ -12,9 +12,11 @@ const {
 } = require('./extractor');
 
 const ONLINE_TTL_MS = 45_000;
-const COMMAND_TTL_MS = 120_000;
-const DISPATCHED_TIMEOUT_MS = 180_000;
+const COMMAND_TTL_MS = 60_000;
+const DISPATCHED_TIMEOUT_MS = 75_000;
 const ACTION_TTL_MS = 120_000;
+const ACTIVE_CMD_STATUSES = new Set(['queued', 'dispatched', 'running']);
+const URGENT_CANCEL_ACTIONS = new Set(['cancel_ussd', 'clear_queue']);
 const IDEMPOTENCY_TTL_MS = 10 * 60_000;
 const PAYMENT_WINDOW_MS = 48 * 60 * 60 * 1000;
 const MAX_PENDING_PER_DEVICE = 10;
@@ -108,6 +110,29 @@ function normalizeTimestampMs(ts) {
 
 function sha256(str) {
   return crypto.createHash('sha256').update(String(str)).digest('hex');
+}
+
+function normalizeSmsListOpts(limitOrOpts) {
+  if (typeof limitOrOpts === 'number' || limitOrOpts == null) {
+    return {
+      limit: Math.max(1, Math.min(500, Number(limitOrOpts) || 100)),
+      offset: 0,
+      deviceId: '',
+      sender: '',
+      q: '',
+      isPayment: null,
+    };
+  }
+  const opts = limitOrOpts;
+  return {
+    limit: Math.max(1, Math.min(500, Number(opts.limit) || 100)),
+    offset: Math.max(0, Number(opts.offset) || 0),
+    deviceId: String(opts.deviceId || '').trim(),
+    sender: String(opts.sender || '').trim(),
+    q: String(opts.q || '').trim(),
+    isPayment:
+      opts.isPayment === true || opts.isPayment === false ? opts.isPayment : null,
+  };
 }
 
 function escapeRegex(str) {
@@ -208,6 +233,24 @@ function formatDeviceView(doc, isWsConnected, nowMs = Date.now(), config = null)
     app_version: doc.app_version || null,
     sims: Array.isArray(doc.sims) ? doc.sims : [],
     config: config || doc.config || defaultDeviceConfig(0),
+  };
+}
+
+function formatCommandSummary(cmd, latestLog = null) {
+  const safe = scrubPayloadSecrets(cmd.payload || {});
+  return {
+    execution_id: cmd.execution_id,
+    device_id: cmd.device_id,
+    ussd_code: safe?.ussd_code || '',
+    steps: Array.isArray(safe?.steps) ? safe.steps : [],
+    step_count: Array.isArray(safe?.steps) ? safe.steps.length : 0,
+    sim_slot: safe?.sim_slot ?? null,
+    delivery: cmd.delivery || 'http_poll',
+    status: cmd.status,
+    created_at: Number(cmd.created_at || 0),
+    updated_at: Number(cmd.updated_at || 0),
+    expires_at: Number(cmd.expires_at || 0),
+    final_response: cmd.final_response || latestLog?.response || null,
   };
 }
 
@@ -519,6 +562,25 @@ class FileStore {
     return matched;
   }
 
+  async drainCancelActions(deviceId) {
+    const now = Date.now();
+    const matched = [];
+    const remaining = [];
+    for (const a of this.state.device_actions) {
+      if (a.expires_at <= now) continue;
+      if (a.device_id === deviceId && URGENT_CANCEL_ACTIONS.has(a.action)) {
+        matched.push({ id: a.id, action: a.action, created_at: a.created_at });
+      } else {
+        remaining.push(a);
+      }
+    }
+    if (matched.length > 0 || remaining.length !== this.state.device_actions.length) {
+      this.state.device_actions = remaining;
+      this._persist();
+    }
+    return matched;
+  }
+
   async listMethods() {
     return this.state.methods
       .map(formatMethodView)
@@ -602,8 +664,8 @@ class FileStore {
     }
     this._smsKeySet.add(dedupKey);
     this.state.seen_sms_keys.push(dedupKey);
-    if (this.state.seen_sms_keys.length > 5000) {
-      const removed = this.state.seen_sms_keys.splice(0, this.state.seen_sms_keys.length - 5000);
+    if (this.state.seen_sms_keys.length > 10000) {
+      const removed = this.state.seen_sms_keys.splice(0, this.state.seen_sms_keys.length - 10000);
       for (const k of removed) this._smsKeySet.delete(k);
     }
     const doc = {
@@ -617,14 +679,59 @@ class FileStore {
       is_payment: Boolean(entry.is_payment),
       payment_id: entry.payment_id || null,
     };
-    this.state.sms_logs.unshift(doc);
-    if (this.state.sms_logs.length > 500) this.state.sms_logs.length = 500;
+    this.state.sms_logs.push(doc);
+    this.state.sms_logs.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    if (this.state.sms_logs.length > 2500) this.state.sms_logs.length = 2500;
     this._persist();
     return { inserted: true, sms: doc };
   }
 
-  async listSms(limit = 100) {
-    return this.state.sms_logs.slice(0, limit).map(({ dedup_key, ...rest }) => rest);
+  _filterSms(opts) {
+    let rows = this.state.sms_logs;
+    if (opts.deviceId) {
+      rows = rows.filter((r) => r.device_id === opts.deviceId);
+    }
+    if (opts.sender) {
+      const s = opts.sender.toLowerCase();
+      rows = rows.filter((r) => String(r.sender || '').toLowerCase() === s);
+    }
+    if (opts.isPayment !== null) {
+      rows = rows.filter((r) => Boolean(r.is_payment) === opts.isPayment);
+    }
+    if (opts.q) {
+      const needle = opts.q.toLowerCase();
+      rows = rows.filter(
+        (r) =>
+          String(r.sender || '').toLowerCase().includes(needle) ||
+          String(r.body || '').toLowerCase().includes(needle) ||
+          String(r.device_id || '').toLowerCase().includes(needle)
+      );
+    }
+    return rows;
+  }
+
+  async listSms(limitOrOpts = 100) {
+    const opts = normalizeSmsListOpts(limitOrOpts);
+    return this._filterSms(opts)
+      .slice(opts.offset, opts.offset + opts.limit)
+      .map(({ dedup_key, ...rest }) => rest);
+  }
+
+  async countSms(limitOrOpts = {}) {
+    const opts = normalizeSmsListOpts(limitOrOpts);
+    return this._filterSms(opts).length;
+  }
+
+  async deleteSms(id) {
+    const clean = String(id || '').trim();
+    if (!clean) return false;
+    const before = this.state.sms_logs.length;
+    this.state.sms_logs = this.state.sms_logs.filter((r) => r.id !== clean);
+    if (this.state.sms_logs.length !== before) {
+      this._persist(true);
+      return true;
+    }
+    return false;
   }
 
   async savePaymentIfNew(payment) {
@@ -1068,28 +1175,112 @@ class FileStore {
     return { ok: true, successPattern: cmd.success_pattern || '' };
   }
 
-  async cancelExecution(executionId) {
+  async listActiveCommands(deviceId = null, limit = 50) {
+    await this.expireStaleCommands(deviceId);
+    const active = this.state.ussd_commands
+      .filter((c) => (!deviceId || c.device_id === deviceId) && ACTIVE_CMD_STATUSES.has(c.status))
+      .slice()
+      .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
+      .slice(0, limit);
+    return active.map((cmd) => {
+      const latest = this.state.ussd_logs.find((l) => l.execution_id === cmd.execution_id) || null;
+      return formatCommandSummary(cmd, latest);
+    });
+  }
+
+  async cancelExecution(executionId, { force = false, reason = null } = {}) {
     await this.expireStaleCommands();
     const cmd = this.state.ussd_commands.find((c) => c.execution_id === executionId);
     if (!cmd) return { ok: false, status: 404, error: 'NOT_FOUND' };
-    if (cmd.status !== 'queued') {
+    if (force) {
+      if (!ACTIVE_CMD_STATUSES.has(cmd.status)) {
+        return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: cmd.status };
+      }
+    } else if (cmd.status !== 'queued') {
       return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: cmd.status };
     }
+    const prevStatus = cmd.status;
     const now = Date.now();
+    const msg =
+      reason ||
+      (prevStatus === 'queued'
+        ? 'Cancelled by operator before device claimed command.'
+        : 'Force-closed by operator while running.');
     cmd.status = 'cancelled';
     cmd.updated_at = now;
     cmd.payload = scrubPayloadSecrets(cmd.payload);
-    cmd.final_response = 'Cancelled by operator before device claimed command.';
+    cmd.final_response = msg;
     this.state.ussd_logs.unshift({
       id: `ul_${crypto.randomBytes(6).toString('hex')}`,
       execution_id: cmd.execution_id,
       device_id: cmd.device_id,
       status: 'cancelled',
-      response: cmd.final_response,
+      response: msg,
       timestamp: now,
     });
+    if (this.state.ussd_logs.length > 600) this.state.ussd_logs.length = 600;
     this._persist(true);
-    return { ok: true, execution_id: executionId, status: 'cancelled' };
+    return {
+      ok: true,
+      execution_id: executionId,
+      device_id: cmd.device_id,
+      previous_status: prevStatus,
+      status: 'cancelled',
+      message: msg,
+    };
+  }
+
+  async deleteExecution(executionId) {
+    const cmdIdx = this.state.ussd_commands.findIndex((c) => c.execution_id === executionId);
+    const prevLogsLen = this.state.ussd_logs.length;
+    const cmd = cmdIdx >= 0 ? this.state.ussd_commands[cmdIdx] : null;
+    const firstLog = this.state.ussd_logs.find((l) => l.execution_id === executionId) || null;
+    if (!cmd && !firstLog) return { ok: false, status: 404, error: 'NOT_FOUND' };
+    if (cmdIdx >= 0) this.state.ussd_commands.splice(cmdIdx, 1);
+    this.state.ussd_logs = this.state.ussd_logs.filter((l) => l.execution_id !== executionId);
+    this._persist(true);
+    return {
+      ok: true,
+      execution_id: executionId,
+      device_id: cmd?.device_id || firstLog?.device_id || null,
+      was_active: Boolean(cmd && ACTIVE_CMD_STATUSES.has(cmd.status)),
+      removed_logs: prevLogsLen - this.state.ussd_logs.length,
+    };
+  }
+
+  async clearActiveCommands(deviceId = null, { purge = false } = {}) {
+    await this.expireStaleCommands(deviceId);
+    const now = Date.now();
+    const targets = this.state.ussd_commands.filter(
+      (c) => (!deviceId || c.device_id === deviceId) && ACTIVE_CMD_STATUSES.has(c.status)
+    );
+    const execIds = targets.map((c) => c.execution_id);
+    const deviceIds = Array.from(new Set(targets.map((c) => c.device_id).filter(Boolean)));
+    if (targets.length === 0) return { cleared: 0, execution_ids: [], device_ids: [] };
+    if (purge) {
+      const idSet = new Set(execIds);
+      this.state.ussd_commands = this.state.ussd_commands.filter((c) => !idSet.has(c.execution_id));
+      this.state.ussd_logs = this.state.ussd_logs.filter((l) => !idSet.has(l.execution_id));
+    } else {
+      const msg = 'Force-closed by operator (queue cleared).';
+      for (const cmd of targets) {
+        cmd.status = 'cancelled';
+        cmd.updated_at = now;
+        cmd.payload = scrubPayloadSecrets(cmd.payload);
+        cmd.final_response = msg;
+        this.state.ussd_logs.unshift({
+          id: `ul_${crypto.randomBytes(6).toString('hex')}`,
+          execution_id: cmd.execution_id,
+          device_id: cmd.device_id,
+          status: 'cancelled',
+          response: msg,
+          timestamp: now,
+        });
+      }
+      if (this.state.ussd_logs.length > 600) this.state.ussd_logs.length = 600;
+    }
+    this._persist(true);
+    return { cleared: execIds.length, execution_ids: execIds, device_ids: deviceIds };
   }
 
   async getExecution(executionId) {
@@ -1485,6 +1676,19 @@ class PostgresStore {
       .sort((a, b) => a.created_at - b.created_at);
   }
 
+  async drainCancelActions(deviceId) {
+    const now = Date.now();
+    const res = await this.pool.query(
+      `DELETE FROM epa_device_actions
+       WHERE device_id = $1 AND expires_at > $2 AND action IN ('cancel_ussd','clear_queue')
+       RETURNING id, action, created_at`,
+      [deviceId, now]
+    );
+    return res.rows
+      .map((r) => ({ id: r.id, action: r.action, created_at: Number(r.created_at) }))
+      .sort((a, b) => a.created_at - b.created_at);
+  }
+
   async listMethods() {
     const res = await this.pool.query('SELECT * FROM epa_payment_methods ORDER BY identifier ASC');
     return res.rows.map((r) => formatMethodView({ ...r, updated_at: Number(r.updated_at) }));
@@ -1580,13 +1784,55 @@ class PostgresStore {
     return { inserted: true, sms: { ...r, timestamp: Number(r.timestamp) } };
   }
 
-  async listSms(limit = 100) {
+  _buildSmsWhere(opts) {
+    const clauses = [];
+    const params = [];
+    if (opts.deviceId) {
+      params.push(opts.deviceId);
+      clauses.push(`device_id = $${params.length}`);
+    }
+    if (opts.sender) {
+      params.push(opts.sender);
+      clauses.push(`LOWER(sender) = LOWER($${params.length})`);
+    }
+    if (opts.isPayment !== null) {
+      params.push(opts.isPayment);
+      clauses.push(`is_payment = $${params.length}`);
+    }
+    if (opts.q) {
+      params.push(`%${opts.q}%`);
+      const idx = params.length;
+      clauses.push(`(sender ILIKE $${idx} OR body ILIKE $${idx} OR device_id ILIKE $${idx})`);
+    }
+    return { where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params };
+  }
+
+  async listSms(limitOrOpts = 100) {
+    const opts = normalizeSmsListOpts(limitOrOpts);
+    const { where, params } = this._buildSmsWhere(opts);
+    params.push(opts.limit, opts.offset);
     const res = await this.pool.query(
       `SELECT id, device_id, sender, body, sim_slot, timestamp, is_payment, payment_id
-       FROM epa_sms_logs ORDER BY timestamp DESC LIMIT $1`,
-      [limit]
+       FROM epa_sms_logs ${where}
+       ORDER BY timestamp DESC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
     );
     return res.rows.map((r) => ({ ...r, timestamp: Number(r.timestamp) }));
+  }
+
+  async countSms(limitOrOpts = {}) {
+    const opts = normalizeSmsListOpts(limitOrOpts);
+    const { where, params } = this._buildSmsWhere(opts);
+    const res = await this.pool.query(`SELECT COUNT(*)::int AS cnt FROM epa_sms_logs ${where}`, params);
+    return Number(res.rows[0]?.cnt || 0);
+  }
+
+  async deleteSms(id) {
+    const clean = String(id || '').trim();
+    if (!clean) return false;
+    const res = await this.pool.query(`DELETE FROM epa_sms_logs WHERE id = $1`, [clean]);
+    return res.rowCount > 0;
   }
 
   async savePaymentIfNew(payment) {
@@ -2169,30 +2415,166 @@ class PostgresStore {
     return { ok: true, successPattern: row.success_pattern || '' };
   }
 
-  async cancelExecution(executionId) {
+  async listActiveCommands(deviceId = null, limit = 50) {
+    await this.expireStaleCommands(deviceId);
+    const res = deviceId
+      ? await this.pool.query(
+          `SELECT c.*,
+             (SELECT l.response FROM epa_ussd_logs l
+              WHERE l.execution_id = c.execution_id
+              ORDER BY l.timestamp DESC LIMIT 1) AS latest_log_response
+           FROM epa_ussd_commands c
+           WHERE c.device_id = $1 AND c.status IN ('queued','dispatched','running')
+           ORDER BY c.created_at DESC LIMIT $2`,
+          [deviceId, limit]
+        )
+      : await this.pool.query(
+          `SELECT c.*,
+             (SELECT l.response FROM epa_ussd_logs l
+              WHERE l.execution_id = c.execution_id
+              ORDER BY l.timestamp DESC LIMIT 1) AS latest_log_response
+           FROM epa_ussd_commands c
+           WHERE c.status IN ('queued','dispatched','running')
+           ORDER BY c.created_at DESC LIMIT $1`,
+          [limit]
+        );
+    return res.rows.map((r) =>
+      formatCommandSummary(r, r.latest_log_response ? { response: r.latest_log_response } : null)
+    );
+  }
+
+  async cancelExecution(executionId, { force = false, reason = null } = {}) {
     await this.expireStaleCommands();
+    const existing = await this.pool.query(
+      'SELECT execution_id, device_id, status, payload FROM epa_ussd_commands WHERE execution_id = $1',
+      [executionId]
+    );
+    if (existing.rowCount === 0) return { ok: false, status: 404, error: 'NOT_FOUND' };
+    const prev = existing.rows[0];
+    if (force) {
+      if (!ACTIVE_CMD_STATUSES.has(prev.status)) {
+        return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: prev.status };
+      }
+    } else if (prev.status !== 'queued') {
+      return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: prev.status };
+    }
     const now = Date.now();
-    const msg = 'Cancelled by operator before device claimed command.';
+    const msg =
+      reason ||
+      (prev.status === 'queued'
+        ? 'Cancelled by operator before device claimed command.'
+        : 'Force-closed by operator while running.');
+    const allowedStatuses = force ? ['queued', 'dispatched', 'running'] : ['queued'];
     const res = await this.pool.query(
-      `UPDATE epa_ussd_commands SET status = 'cancelled', updated_at = $1, final_response = $2
-       WHERE execution_id = $3 AND status = 'queued'
-       RETURNING execution_id, device_id, payload`,
-      [now, msg, executionId]
+      `UPDATE epa_ussd_commands SET status = 'cancelled', updated_at = $1, final_response = $2, payload = $3::jsonb
+       WHERE execution_id = $4 AND status = ANY($5::text[])
+       RETURNING execution_id, device_id`,
+      [now, msg, JSON.stringify(scrubPayloadSecrets(prev.payload)), executionId, allowedStatuses]
     );
     if (res.rowCount > 0) {
-      const row = res.rows[0];
+      await this.logUssdResponse({
+        execution_id: executionId,
+        device_id: prev.device_id,
+        status: 'cancelled',
+        response: msg,
+        timestamp: now,
+      });
+      return {
+        ok: true,
+        execution_id: executionId,
+        device_id: prev.device_id,
+        previous_status: prev.status,
+        status: 'cancelled',
+        message: msg,
+      };
+    }
+    const latest = await this.pool.query('SELECT status FROM epa_ussd_commands WHERE execution_id = $1', [executionId]);
+    if (latest.rowCount === 0) return { ok: false, status: 404, error: 'NOT_FOUND' };
+    return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: latest.rows[0].status };
+  }
+
+  async deleteExecution(executionId) {
+    const cmdRes = await this.pool.query(
+      'DELETE FROM epa_ussd_commands WHERE execution_id = $1 RETURNING device_id, status',
+      [executionId]
+    );
+    const logRes = await this.pool.query(
+      'DELETE FROM epa_ussd_logs WHERE execution_id = $1 RETURNING device_id',
+      [executionId]
+    );
+    if (cmdRes.rowCount === 0 && logRes.rowCount === 0) {
+      return { ok: false, status: 404, error: 'NOT_FOUND' };
+    }
+    const cmd = cmdRes.rows[0] || null;
+    return {
+      ok: true,
+      execution_id: executionId,
+      device_id: cmd?.device_id || logRes.rows[0]?.device_id || null,
+      was_active: Boolean(cmd && ACTIVE_CMD_STATUSES.has(cmd.status)),
+      removed_logs: logRes.rowCount || 0,
+    };
+  }
+
+  async clearActiveCommands(deviceId = null, { purge = false } = {}) {
+    await this.expireStaleCommands(deviceId);
+    const now = Date.now();
+    if (purge) {
+      const delRes = deviceId
+        ? await this.pool.query(
+            `DELETE FROM epa_ussd_commands
+             WHERE device_id = $1 AND status IN ('queued','dispatched','running')
+             RETURNING execution_id, device_id`,
+            [deviceId]
+          )
+        : await this.pool.query(
+            `DELETE FROM epa_ussd_commands
+             WHERE status IN ('queued','dispatched','running')
+             RETURNING execution_id, device_id`
+          );
+      const execIds = delRes.rows.map((r) => r.execution_id);
+      if (execIds.length > 0) {
+        await this.pool.query('DELETE FROM epa_ussd_logs WHERE execution_id = ANY($1::text[])', [execIds]);
+      }
+      return {
+        cleared: execIds.length,
+        execution_ids: execIds,
+        device_ids: Array.from(new Set(delRes.rows.map((r) => r.device_id).filter(Boolean))),
+      };
+    }
+    const msg = 'Force-closed by operator (queue cleared).';
+    const updRes = deviceId
+      ? await this.pool.query(
+          `UPDATE epa_ussd_commands SET status = 'cancelled', updated_at = $1, final_response = $2
+           WHERE device_id = $3 AND status IN ('queued','dispatched','running')
+           RETURNING execution_id, device_id, payload`,
+          [now, msg, deviceId]
+        )
+      : await this.pool.query(
+          `UPDATE epa_ussd_commands SET status = 'cancelled', updated_at = $1, final_response = $2
+           WHERE status IN ('queued','dispatched','running')
+           RETURNING execution_id, device_id, payload`,
+          [now, msg]
+        );
+    for (const row of updRes.rows) {
       if (Array.isArray(row.payload?.sensitive_indices) && row.payload.sensitive_indices.length > 0) {
         await this.pool.query(
           'UPDATE epa_ussd_commands SET payload = $1::jsonb WHERE execution_id = $2',
-          [JSON.stringify(scrubPayloadSecrets(row.payload)), executionId]
+          [JSON.stringify(scrubPayloadSecrets(row.payload)), row.execution_id]
         );
       }
-      await this.logUssdResponse({ execution_id: executionId, device_id: row.device_id, status: 'cancelled', response: msg, timestamp: now });
-      return { ok: true, execution_id: executionId, status: 'cancelled' };
+      await this.logUssdResponse({
+        execution_id: row.execution_id,
+        device_id: row.device_id,
+        status: 'cancelled',
+        response: msg,
+        timestamp: now,
+      });
     }
-    const existing = await this.pool.query('SELECT status FROM epa_ussd_commands WHERE execution_id = $1', [executionId]);
-    if (existing.rowCount === 0) return { ok: false, status: 404, error: 'NOT_FOUND' };
-    return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: existing.rows[0].status };
+    return {
+      cleared: updRes.rowCount || 0,
+      execution_ids: updRes.rows.map((r) => r.execution_id),
+      device_ids: Array.from(new Set(updRes.rows.map((r) => r.device_id).filter(Boolean))),
+    };
   }
 
   async getExecution(executionId) {
@@ -2387,6 +2769,25 @@ class MongoStore {
     return out;
   }
 
+  async drainCancelActions(deviceId) {
+    const now = Date.now();
+    const coll = this.db.collection('device_actions');
+    const out = [];
+    for (let i = 0; i < 10; i++) {
+      const hit = await coll.findOneAndDelete(
+        {
+          device_id: deviceId,
+          expires_at: { $gt: now },
+          action: { $in: ['cancel_ussd', 'clear_queue'] },
+        },
+        { sort: { created_at: 1 } }
+      );
+      if (!hit) break;
+      out.push({ id: hit.id, action: hit.action, created_at: hit.created_at });
+    }
+    return out;
+  }
+
   async listMethods() {
     const docs = await this.db.collection('payment_methods').find({}).sort({ identifier: 1 }).toArray();
     return docs.map(formatMethodView);
@@ -2467,8 +2868,27 @@ class MongoStore {
     }
   }
 
-  async listSms(limit = 100) {
-    const docs = await this.db.collection('sms_logs').find({}).sort({ timestamp: -1, _id: -1 }).limit(limit).toArray();
+  _buildSmsFilter(opts) {
+    const q = {};
+    if (opts.deviceId) q.device_id = opts.deviceId;
+    if (opts.sender) q.sender = { $regex: `^${escapeRegex(opts.sender)}$`, $options: 'i' };
+    if (opts.isPayment !== null) q.is_payment = opts.isPayment;
+    if (opts.q) {
+      const rx = { $regex: escapeRegex(opts.q), $options: 'i' };
+      q.$or = [{ sender: rx }, { body: rx }, { device_id: rx }];
+    }
+    return q;
+  }
+
+  async listSms(limitOrOpts = 100) {
+    const opts = normalizeSmsListOpts(limitOrOpts);
+    const docs = await this.db
+      .collection('sms_logs')
+      .find(this._buildSmsFilter(opts))
+      .sort({ timestamp: -1, _id: -1 })
+      .skip(opts.offset)
+      .limit(opts.limit)
+      .toArray();
     return docs.map((d) => ({
       id: String(d._id),
       device_id: d.device_id,
@@ -2479,6 +2899,27 @@ class MongoStore {
       is_payment: Boolean(d.is_payment),
       payment_id: d.payment_id || null,
     }));
+  }
+
+  async countSms(limitOrOpts = {}) {
+    const opts = normalizeSmsListOpts(limitOrOpts);
+    return this.db.collection('sms_logs').countDocuments(this._buildSmsFilter(opts));
+  }
+
+  async deleteSms(id) {
+    const clean = String(id || '').trim();
+    if (!clean) return false;
+    const filters = [{ _id: clean }];
+    if (/^[a-fA-F0-9]{24}$/.test(clean)) {
+      try {
+        const { ObjectId } = require('mongodb');
+        filters.push({ _id: new ObjectId(clean) });
+      } catch {
+        // ignore if mongodb package missing
+      }
+    }
+    const res = await this.db.collection('sms_logs').deleteOne({ $or: filters });
+    return res.deletedCount > 0;
   }
 
   async savePaymentIfNew(payment) {
@@ -2964,27 +3405,132 @@ class MongoStore {
     return { ok: true, successPattern: existing.success_pattern || '' };
   }
 
-  async cancelExecution(executionId) {
+  async listActiveCommands(deviceId = null, limit = 50) {
+    await this.expireStaleCommands(deviceId);
+    const filter = { status: { $in: ['queued', 'dispatched', 'running'] } };
+    if (deviceId) filter.device_id = deviceId;
+    const docs = await this.db
+      .collection('ussd_commands')
+      .find(filter)
+      .sort({ created_at: -1 })
+      .limit(limit)
+      .toArray();
+    const out = [];
+    for (const cmd of docs) {
+      const latest = await this.db
+        .collection('ussd_logs')
+        .findOne({ execution_id: cmd.execution_id }, { sort: { timestamp: -1, _id: -1 } });
+      out.push(formatCommandSummary(cmd, latest));
+    }
+    return out;
+  }
+
+  async cancelExecution(executionId, { force = false, reason = null } = {}) {
     await this.expireStaleCommands();
+    const coll = this.db.collection('ussd_commands');
+    const existing = await coll.findOne({ execution_id: executionId });
+    if (!existing) return { ok: false, status: 404, error: 'NOT_FOUND' };
+    if (force) {
+      if (!ACTIVE_CMD_STATUSES.has(existing.status)) {
+        return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: existing.status };
+      }
+    } else if (existing.status !== 'queued') {
+      return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: existing.status };
+    }
     const now = Date.now();
-    const msg = 'Cancelled by operator before device claimed command.';
-    const hit = await this.db.collection('ussd_commands').findOneAndUpdate(
-      { execution_id: executionId, status: 'queued' },
-      { $set: { status: 'cancelled', updated_at: now, final_response: msg } }
+    const msg =
+      reason ||
+      (existing.status === 'queued'
+        ? 'Cancelled by operator before device claimed command.'
+        : 'Force-closed by operator while running.');
+    const statusFilter = force ? { $in: ['queued', 'dispatched', 'running'] } : 'queued';
+    const hit = await coll.findOneAndUpdate(
+      { execution_id: executionId, status: statusFilter },
+      {
+        $set: {
+          status: 'cancelled',
+          updated_at: now,
+          final_response: msg,
+          payload: scrubPayloadSecrets(existing.payload),
+        },
+      }
     );
     if (hit) {
-      if (Array.isArray(hit.payload?.sensitive_indices) && hit.payload.sensitive_indices.length > 0) {
-        await this.db.collection('ussd_commands').updateOne(
-          { _id: hit._id },
-          { $set: { payload: scrubPayloadSecrets(hit.payload) } }
-        );
-      }
-      await this.logUssdResponse({ execution_id: executionId, device_id: hit.device_id, status: 'cancelled', response: msg, timestamp: now });
-      return { ok: true, execution_id: executionId, status: 'cancelled' };
+      await this.logUssdResponse({
+        execution_id: executionId,
+        device_id: hit.device_id,
+        status: 'cancelled',
+        response: msg,
+        timestamp: now,
+      });
+      return {
+        ok: true,
+        execution_id: executionId,
+        device_id: hit.device_id,
+        previous_status: hit.status,
+        status: 'cancelled',
+        message: msg,
+      };
     }
-    const existing = await this.db.collection('ussd_commands').findOne({ execution_id: executionId });
-    if (!existing) return { ok: false, status: 404, error: 'NOT_FOUND' };
-    return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: existing.status };
+    const latest = await coll.findOne({ execution_id: executionId });
+    if (!latest) return { ok: false, status: 404, error: 'NOT_FOUND' };
+    return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: latest.status };
+  }
+
+  async deleteExecution(executionId) {
+    const cmd = await this.db.collection('ussd_commands').findOneAndDelete({ execution_id: executionId });
+    const logRes = await this.db.collection('ussd_logs').deleteMany({ execution_id: executionId });
+    if (!cmd && (!logRes || logRes.deletedCount === 0)) {
+      return { ok: false, status: 404, error: 'NOT_FOUND' };
+    }
+    return {
+      ok: true,
+      execution_id: executionId,
+      device_id: cmd?.device_id || null,
+      was_active: Boolean(cmd && ACTIVE_CMD_STATUSES.has(cmd.status)),
+      removed_logs: logRes?.deletedCount || 0,
+    };
+  }
+
+  async clearActiveCommands(deviceId = null, { purge = false } = {}) {
+    await this.expireStaleCommands(deviceId);
+    const filter = { status: { $in: ['queued', 'dispatched', 'running'] } };
+    if (deviceId) filter.device_id = deviceId;
+    const coll = this.db.collection('ussd_commands');
+    const targets = await coll.find(filter).toArray();
+    if (targets.length === 0) return { cleared: 0, execution_ids: [], device_ids: [] };
+    const execIds = targets.map((c) => c.execution_id);
+    const deviceIds = Array.from(new Set(targets.map((c) => c.device_id).filter(Boolean)));
+    const now = Date.now();
+    if (purge) {
+      await coll.deleteMany({ execution_id: { $in: execIds } });
+      await this.db.collection('ussd_logs').deleteMany({ execution_id: { $in: execIds } });
+    } else {
+      const msg = 'Force-closed by operator (queue cleared).';
+      for (const cmd of targets) {
+        const hit = await coll.findOneAndUpdate(
+          { _id: cmd._id, status: { $in: ['queued', 'dispatched', 'running'] } },
+          {
+            $set: {
+              status: 'cancelled',
+              updated_at: now,
+              final_response: msg,
+              payload: scrubPayloadSecrets(cmd.payload),
+            },
+          }
+        );
+        if (hit) {
+          await this.logUssdResponse({
+            execution_id: cmd.execution_id,
+            device_id: cmd.device_id,
+            status: 'cancelled',
+            response: msg,
+            timestamp: now,
+          });
+        }
+      }
+    }
+    return { cleared: execIds.length, execution_ids: execIds, device_ids: deviceIds };
   }
 
   async getExecution(executionId) {

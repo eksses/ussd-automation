@@ -114,15 +114,19 @@ async function processIncomingSms(
   deviceId,
   messages,
   broadcastToUi,
-  { isServerless = false } = {}
+  { isServerless = false, backfill = false } = {}
 ) {
   const methods = await store.listMethods();
   let inserted = 0;
   let duplicates = 0;
   let paymentsExtracted = 0;
   const webhookTasks = [];
+  const slice = messages.slice(0, 100);
+  const quietBroadcast = backfill && slice.length > 5;
+  const nowMs = Date.now();
+  const BACKFILL_PAYMENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-  for (const raw of messages.slice(0, 100)) {
+  for (const raw of slice) {
     const body = String(raw?.body || '').trim().slice(0, 2000);
     if (!body) continue;
     const sender = String(raw?.sender || 'Unknown').trim().slice(0, 64) || 'Unknown';
@@ -138,8 +142,7 @@ async function processIncomingSms(
         simSlot,
       });
       if (candidate) {
-        const now = Date.now();
-        candidate.timestamp = timestamp > 0 ? Math.min(timestamp, now) : now;
+        candidate.timestamp = timestamp > 0 ? Math.min(timestamp, nowMs) : nowMs;
         matchedPayment = candidate;
         matchedWebhook = m.webhook_url || '';
         break;
@@ -162,17 +165,23 @@ async function processIncomingSms(
     }
 
     inserted += 1;
-    broadcastToUi({
-      type: 'DEVICE_SMS',
-      device_id: deviceId,
-      sender,
-      body,
-      sim_slot: simSlot,
-      timestamp,
-      is_payment: Boolean(matchedPayment),
-    });
+    if (!quietBroadcast) {
+      broadcastToUi({
+        type: 'DEVICE_SMS',
+        id: res.sms?.id || undefined,
+        device_id: deviceId,
+        sender,
+        body,
+        sim_slot: simSlot,
+        timestamp,
+        is_payment: Boolean(matchedPayment),
+      });
+    }
 
-    if (matchedPayment) {
+    // During historical SMS backfill (>24h old), save the SMS to inbox with is_payment tag
+    // without creating stale UNUSED payments or firing outbound webhook storms.
+    const isOldBackfill = backfill && timestamp > 0 && nowMs - timestamp > BACKFILL_PAYMENT_WINDOW_MS;
+    if (matchedPayment && !isOldBackfill) {
       const saved = await store.savePaymentIfNew(matchedPayment);
       if (saved) {
         paymentsExtracted += 1;
@@ -181,14 +190,24 @@ async function processIncomingSms(
           payment: saved,
           timestamp: Date.now(),
         });
-        // Never fire payment.captured webhook for outgoing DEBIT records
-        if (matchedWebhook && saved.status === 'UNUSED' && saved.category !== 'DEBIT') {
+        // Never fire payment.captured webhook for outgoing DEBIT records or historical backfills
+        if (!backfill && matchedWebhook && saved.status === 'UNUSED' && saved.category !== 'DEBIT') {
           webhookTasks.push(
             deliverAndRecordPaymentWebhook(store, matchedWebhook, saved, { isServerless }).catch(() => {})
           );
         }
       }
     }
+  }
+
+  if (quietBroadcast && inserted > 0) {
+    broadcastToUi({
+      type: 'SMS_SYNCED',
+      device_id: deviceId,
+      inserted,
+      duplicates,
+      timestamp: Date.now(),
+    });
   }
 
   if (webhookTasks.length > 0 && isServerless) {
@@ -355,6 +374,8 @@ function createApp({
     '/api/methods',
     '/api/credentials',
     '/api/ussd/history',
+    '/api/executions',
+    '/api/sms',
   ]);
 
   function shouldRecordHttpHit(fullPath, req, status, body) {
@@ -634,6 +655,13 @@ function createApp({
     withStore(async (req, res, store) => {
       const wsOn = Boolean(isWsDeviceConnected(req.deviceId));
       await store.upsertDevice(req.deviceId, { transport: wsOn ? 'websocket' : 'http' });
+      if (typeof store.drainCancelActions === 'function') {
+        const urgent = await store.drainCancelActions(req.deviceId);
+        if (urgent.length > 0) {
+          const actionsHeader = Array.from(new Set(urgent.map((a) => a.action))).join(',');
+          res.setHeader('X-EPA-Action', actionsHeader);
+        }
+      }
       const config = await store.getDeviceConfig(req.deviceId);
       if (config.paused) {
         return res.json([]);
@@ -699,7 +727,11 @@ function createApp({
         return res.status(400).json({ error: 'BATCH_TOO_LARGE', message: 'Max 100 SMS per request.' });
       }
       await store.upsertDevice(req.deviceId, {});
-      const stats = await processIncomingSms(store, req.deviceId, list, broadcastToUi, { isServerless });
+      const backfill = Boolean(req.body?.backfill);
+      const stats = await processIncomingSms(store, req.deviceId, list, broadcastToUi, {
+        isServerless,
+        backfill,
+      });
       res.json({
         success: true,
         inserted: stats.inserted,
@@ -749,17 +781,31 @@ function createApp({
     authenticateAdmin,
     withStore(async (req, res, store) => {
       await store.expireStaleCommands();
-      const [devices, payments, scripts, methods, ussdLogs, smsLogs, deviceLogs, auditLogs] =
-        await Promise.all([
-          store.listDevices(isWsDeviceConnected),
-          store.listPayments({ limit: 200 }),
-          store.listScripts(),
-          store.listMethods(),
-          store.listUssdHistory(200),
-          store.listSms(100),
-          store.listDeviceLogs(200),
-          typeof store.listAuditLogs === 'function' ? store.listAuditLogs(120) : Promise.resolve([]),
-        ]);
+      const [
+        devices,
+        payments,
+        scripts,
+        methods,
+        ussdLogs,
+        smsLogs,
+        smsTotal,
+        deviceLogs,
+        auditLogs,
+        activeCommands,
+      ] = await Promise.all([
+        store.listDevices(isWsDeviceConnected),
+        store.listPayments({ limit: 200 }),
+        store.listScripts(),
+        store.listMethods(),
+        store.listUssdHistory(200),
+        store.listSms(200),
+        typeof store.countSms === 'function' ? store.countSms({}) : Promise.resolve(null),
+        store.listDeviceLogs(200),
+        typeof store.listAuditLogs === 'function' ? store.listAuditLogs(120) : Promise.resolve([]),
+        typeof store.listActiveCommands === 'function'
+          ? store.listActiveCommands(null, 50)
+          : Promise.resolve([]),
+      ]);
       res.json({
         server_time: Date.now(),
         engine,
@@ -772,7 +818,9 @@ function createApp({
         scripts,
         methods,
         ussd_logs: ussdLogs,
+        active_commands: activeCommands,
         sms_logs: smsLogs,
+        sms_total: smsTotal != null ? smsTotal : smsLogs.length,
         device_logs: deviceLogs,
         audit_logs: auditLogs,
         credentials: credentialsSnapshot(),
@@ -887,8 +935,41 @@ function createApp({
     '/api/sms',
     authenticateAdmin,
     withStore(async (req, res, store) => {
-      const limit = clampInt(req.query.limit, 100, 1, 250);
-      res.json(await store.listSms(limit));
+      const limit = clampInt(req.query.limit, 100, 1, 500);
+      const offset = clampInt(req.query.offset, 0, 0, 100_000);
+      const deviceId = String(req.query.device_id || '').trim().slice(0, 80);
+      const sender = String(req.query.sender || '').trim().slice(0, 64);
+      const q = String(req.query.q || '').trim().slice(0, 120);
+      const payParam = String(req.query.payment || '').trim().toLowerCase();
+      const isPayment =
+        payParam === '1' || payParam === 'true'
+          ? true
+          : payParam === '0' || payParam === 'false'
+          ? false
+          : null;
+      const filterOpts = { limit, offset, deviceId, sender, q, isPayment };
+      const paged = req.query.paged === '1' || req.query.paged === 'true';
+      if (paged) {
+        const [items, total] = await Promise.all([
+          store.listSms(filterOpts),
+          typeof store.countSms === 'function' ? store.countSms(filterOpts) : Promise.resolve(0),
+        ]);
+        return res.json({ items, total, limit, offset });
+      }
+      res.json(await store.listSms(filterOpts));
+    })
+  );
+
+  app.delete(
+    '/api/sms/:id',
+    authenticateAdmin,
+    withStore(async (req, res, store) => {
+      const id = String(req.params.id || '').trim().slice(0, 96);
+      if (!id) return res.status(400).json({ error: 'INVALID_ID', message: 'SMS id required.' });
+      const ok = await store.deleteSms(id);
+      if (!ok) return res.status(404).json({ error: 'NOT_FOUND', message: 'SMS not found.' });
+      broadcastToUi({ type: 'SMS_DELETED', id, timestamp: Date.now() });
+      res.json({ success: true, deleted: true, id });
     })
   );
 
@@ -1436,13 +1517,14 @@ function createApp({
         const executionMethod = ['AUTO', 'ACCESSIBILITY', 'TELEPHONY'].includes(rawMethod)
           ? rawMethod
           : undefined;
-        const expiresAt = now + 120_000;
+        const cmdTimeout = clampInt(req.body?.timeout, 30_000, 3_000, 120_000);
+        const expiresAt = now + Math.max(60_000, cmdTimeout + 20_000);
 
         const wirePayload = {
           execution_id: executionId,
           ussd_code: finalCode,
           steps: finalSteps.map((s) => s.slice(0, 128)),
-          timeout: clampInt(req.body?.timeout, 30_000, 3_000, 120_000),
+          timeout: cmdTimeout,
           expires_at: expiresAt,
         };
         if (simSlot !== undefined) wirePayload.sim_slot = simSlot;
@@ -1543,6 +1625,58 @@ function createApp({
     })
   );
 
+  const signalDeviceCancel = async (store, deviceId, action = 'cancel_ussd') => {
+    if (!deviceId) return;
+    const sent =
+      isWsDeviceConnected(deviceId) &&
+      Boolean(
+        dispatchToWsDevice(
+          deviceId,
+          JSON.stringify({ type: 'REMOTE_ACTION', action, timestamp: Date.now() })
+        )
+      );
+    if (!sent && typeof store.enqueueDeviceAction === 'function') {
+      await store.enqueueDeviceAction(deviceId, action).catch(() => {});
+    }
+  };
+
+  app.get(
+    '/api/executions',
+    authenticateAdmin,
+    withStore(async (req, res, store) => {
+      const devId = req.query.device_id ? sanitizeDeviceId(req.query.device_id) : null;
+      const limit = clampInt(req.query.limit, 50, 1, 200);
+      res.json(await store.listActiveCommands(devId || null, limit));
+    })
+  );
+
+  app.post(
+    '/api/executions/clear',
+    authenticateAdmin,
+    withStore(async (req, res, store) => {
+      const devId = req.body?.device_id ? sanitizeDeviceId(req.body.device_id) : null;
+      const purge = req.body?.purge === true || req.query.purge === '1';
+      const result = await store.clearActiveCommands(devId || null, { purge });
+      const notifyDevices = devId ? [devId] : result.device_ids;
+      await Promise.all(notifyDevices.map((d) => signalDeviceCancel(store, d, 'clear_queue')));
+      audit(
+        store,
+        req,
+        purge ? 'ussd.purge_queue' : 'ussd.clear_queue',
+        devId || 'all',
+        `cleared=${result.cleared}`
+      );
+      broadcastToUi({
+        type: 'QUEUE_CLEARED',
+        device_id: devId || null,
+        execution_ids: result.execution_ids,
+        purge,
+        timestamp: Date.now(),
+      });
+      res.json({ ok: true, ...result, purge });
+    })
+  );
+
   app.get(
     '/api/executions/:id',
     authenticateMerchantOrAdmin,
@@ -1555,29 +1689,119 @@ function createApp({
 
   const handleCancel = withStore(async (req, res, store) => {
     const id = String(req.params.id || '').trim();
-    const result = await store.cancelExecution(id);
+    const force =
+      req.body?.force === true ||
+      req.query.force === '1' ||
+      req.query.force === 'true';
+    if (force && req.user?.role !== 'admin') {
+      return res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'Admin session required to force-close an active execution.',
+      });
+    }
+    const result = await store.cancelExecution(id, { force });
     if (!result.ok) {
       return res.status(result.status).json({
         error: result.error,
         message:
           result.error === 'NOT_FOUND'
             ? 'Execution not found.'
-            : `Cannot cancel execution in status "${result.currentStatus}".`,
+            : `Cannot cancel execution in status "${result.currentStatus}". Pass force=true to force-close an active run.`,
       });
     }
-    audit(store, req, 'ussd.cancel', id);
+    if (result.previous_status && result.previous_status !== 'queued' && result.device_id) {
+      await signalDeviceCancel(store, result.device_id, 'cancel_ussd');
+    }
+    const msg = result.message || 'Cancelled by operator.';
+    audit(store, req, force ? 'ussd.force_close' : 'ussd.cancel', id, result.previous_status || '');
     broadcastToUi({
       type: 'USSD_RESULT',
       execution_id: id,
+      device_id: result.device_id || '',
       status: 'cancelled',
-      response: 'Cancelled by operator before device claimed command.',
+      response: msg,
       timestamp: Date.now(),
     });
-    res.json({ ok: true, execution_id: id, status: 'cancelled' });
+    res.json({
+      ok: true,
+      execution_id: id,
+      status: 'cancelled',
+      previous_status: result.previous_status,
+      signaled_device: Boolean(result.previous_status && result.previous_status !== 'queued'),
+    });
   });
 
   app.post('/api/executions/:id/cancel', authenticateMerchantOrAdmin, handleCancel);
-  app.delete('/api/executions/:id', authenticateMerchantOrAdmin, handleCancel);
+  app.post(
+    '/api/executions/:id/force-close',
+    authenticateAdmin,
+    (req, res, next) => {
+      req.body = { ...(req.body || {}), force: true };
+      next();
+    },
+    handleCancel
+  );
+  app.delete(
+    '/api/executions/:id',
+    authenticateMerchantOrAdmin,
+    withStore(async (req, res, store) => {
+      const id = String(req.params.id || '').trim();
+      const purge =
+        req.query.purge === '1' ||
+        req.query.purge === 'true' ||
+        req.body?.purge === true;
+      if (!purge) {
+        const force = req.query.force === '1' || req.query.force === 'true' || req.body?.force === true;
+        if (force && req.user?.role !== 'admin') {
+          return res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Admin session required to force-close an active execution.',
+          });
+        }
+        const result = await store.cancelExecution(id, { force });
+        if (!result.ok) {
+          return res.status(result.status).json({
+            error: result.error,
+            message:
+              result.error === 'NOT_FOUND'
+                ? 'Execution not found.'
+                : `Cannot cancel execution in status "${result.currentStatus}".`,
+          });
+        }
+        if (result.previous_status && result.previous_status !== 'queued' && result.device_id) {
+          await signalDeviceCancel(store, result.device_id, 'cancel_ussd');
+        }
+        audit(store, req, 'ussd.cancel', id, result.previous_status || '');
+        broadcastToUi({
+          type: 'USSD_RESULT',
+          execution_id: id,
+          device_id: result.device_id || '',
+          status: 'cancelled',
+          response: result.message || 'Cancelled by operator.',
+          timestamp: Date.now(),
+        });
+        return res.json({ ok: true, execution_id: id, status: 'cancelled' });
+      }
+      if (req.user?.role !== 'admin') {
+        return res.status(403).json({ error: 'FORBIDDEN', message: 'Admin session required to delete records.' });
+      }
+      const del = await store.deleteExecution(id);
+      if (!del.ok) {
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Execution not found.' });
+      }
+      if (del.was_active && del.device_id) {
+        await signalDeviceCancel(store, del.device_id, 'cancel_ussd');
+      }
+      audit(store, req, 'ussd.delete', id, del.was_active ? 'active' : 'history');
+      broadcastToUi({
+        type: 'EXECUTION_DELETED',
+        execution_id: id,
+        device_id: del.device_id || '',
+        timestamp: Date.now(),
+      });
+      return res.json({ ok: true, deleted: true, execution_id: id, was_active: del.was_active });
+    })
+  );
 
   app.get(
     '/api/ussd/history',

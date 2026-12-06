@@ -4,10 +4,13 @@ const ALLOWED_TRANSPORT_MODES = new Set(['AUTO', 'WEBSOCKET', 'HTTP_POLL']);
 const ALLOWED_EXECUTION_METHODS = new Set(['AUTO', 'ACCESSIBILITY', 'TELEPHONY']);
 const ALLOWED_DEVICE_ACTIONS = new Set([
   'sync_sms',
+  'sync_all_sms',
   'refresh_sims',
   'wake_home',
   'reconnect',
   'ping',
+  'cancel_ussd',
+  'clear_queue',
 ]);
 
 function clampInt(val, fallback, min, max) {

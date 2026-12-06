@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,9 +36,8 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
@@ -47,6 +47,8 @@ import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SimCard
 import androidx.compose.material.icons.rounded.Sms
@@ -82,7 +84,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -98,11 +99,12 @@ import com.iot.simmanager.data.local.UssdResultEntity
 import com.iot.simmanager.data.remote.GatewayUrlResolver
 import com.iot.simmanager.data.remote.HttpGatewayClient
 import com.iot.simmanager.service.BackgroundUssdService
-import com.iot.simmanager.utils.AppLogger
 import com.iot.simmanager.utils.DeviceTelemetry
 import com.iot.simmanager.utils.SetupLinkData
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -116,6 +118,8 @@ private val SubtleInk = Color(0xFF64748B)
 private val Emerald = Color(0xFF059669)
 private val Amber = Color(0xFFD97706)
 private val Rose = Color(0xFFDC2626)
+
+private enum class AppRoute { HOME, SMS, SETTINGS, LOGS }
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
@@ -141,20 +145,39 @@ class MainActivity : ComponentActivity() {
                     onSurface = PrimaryInk
                 )
             ) {
-                var openSettings by remember { mutableStateOf(false) }
+                var route by remember { mutableStateOf(AppRoute.HOME) }
+                var logsReturnRoute by remember { mutableStateOf(AppRoute.SETTINGS) }
                 val pending = pendingSetupLink.value
 
-                if (openSettings) {
-                    SettingsScreen(
+                BackHandler(enabled = route != AppRoute.HOME) {
+                    route = if (route == AppRoute.LOGS) logsReturnRoute else AppRoute.HOME
+                }
+
+                when (route) {
+                    AppRoute.SETTINGS -> SettingsScreen(
                         settingsManager = settingsManager,
                         httpClient = httpClient,
-                        onBack = { openSettings = false }
+                        onBack = { route = AppRoute.HOME },
+                        onOpenLogs = {
+                            logsReturnRoute = AppRoute.SETTINGS
+                            route = AppRoute.LOGS
+                        }
                     )
-                } else {
-                    HomeScreen(
+                    AppRoute.SMS -> SmsInboxScreen(
+                        onBack = { route = AppRoute.HOME }
+                    )
+                    AppRoute.LOGS -> LogsScreen(
+                        onBack = { route = logsReturnRoute }
+                    )
+                    AppRoute.HOME -> HomeScreen(
                         settingsManager = settingsManager,
                         ussdResultDao = ussdResultDao,
-                        onOpenSettings = { openSettings = true }
+                        onOpenSettings = { route = AppRoute.SETTINGS },
+                        onOpenSms = { route = AppRoute.SMS },
+                        onOpenLogs = {
+                            logsReturnRoute = AppRoute.HOME
+                            route = AppRoute.LOGS
+                        }
                     )
                 }
 
@@ -222,7 +245,9 @@ class MainActivity : ComponentActivity() {
 private fun HomeScreen(
     settingsManager: SettingsManager,
     ussdResultDao: UssdResultDao,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenSms: () -> Unit,
+    onOpenLogs: () -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -236,20 +261,32 @@ private fun HomeScreen(
     val activeTransport by BackgroundUssdService.activeTransport.collectAsState()
     val statusText by BackgroundUssdService.statusText.collectAsState()
     val diagnostics by BackgroundUssdService.diagnostics.collectAsState()
-    val appLogs by AppLogger.logs.collectAsState()
-    val recentResults by ussdResultDao.getRecentResults().collectAsState(initial = emptyList())
+    val activeUssd by BackgroundUssdService.activeUssd.collectAsState()
+    val smsSyncState by BackgroundUssdService.smsSyncState.collectAsState()
+    val recentResults by ussdResultDao.getLatestPerExecution().collectAsState(initial = emptyList())
 
     var perms by remember { mutableStateOf(PermissionsHelper.snapshot(context)) }
     var sims by remember { mutableStateOf(DeviceTelemetry.collectSims(context)) }
     var battery by remember { mutableStateOf(DeviceTelemetry.readBatterySnapshot(context)) }
+    var smsPreview by remember { mutableStateOf<List<PhoneSmsItem>>(emptyList()) }
+    var smsTotalCount by remember { mutableStateOf(0) }
     var showChecklist by remember { mutableStateOf(false) }
-    var showLogs by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
 
     val refreshHw = {
-        perms = PermissionsHelper.snapshot(context)
+        val snap = PermissionsHelper.snapshot(context)
+        perms = snap
         sims = DeviceTelemetry.collectSims(context)
         battery = DeviceTelemetry.readBatterySnapshot(context)
+        if (snap.sms) {
+            scope.launch {
+                val (cnt, latest) = withContext(Dispatchers.IO) {
+                    countPhoneInboxSms(context) to readPhoneSmsList(context, maxRows = 3, box = "inbox")
+                }
+                smsTotalCount = cnt
+                smsPreview = latest
+            }
+        }
     }
 
     val permLauncher = rememberLauncherForActivityResult(
@@ -270,9 +307,6 @@ private fun HomeScreen(
     }
 
     val hasDiagError = isRunning && !isOnline && diagnostics.lastError != null
-    LaunchedEffect(hasDiagError) {
-        if (hasDiagError) showLogs = true
-    }
     val isAuthError = diagnostics.state == "auth_error"
     val statusColor = when {
         isOnline && !isPaused -> Emerald
@@ -326,8 +360,8 @@ private fun HomeScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(onClick = { BackgroundUssdService.triggerSmsSync(context) }) {
-                Icon(Icons.Rounded.Sync, contentDescription = "Sync SMS", tint = SubtleInk)
+            IconButton(onClick = onOpenSms) {
+                Icon(Icons.Rounded.Sms, contentDescription = "SMS Box", tint = SubtleInk)
             }
             IconButton(onClick = onOpenSettings) {
                 Icon(Icons.Rounded.Settings, contentDescription = "Setup", tint = PrimaryInk)
@@ -386,36 +420,6 @@ private fun HomeScreen(
                             )
                         }
 
-                        if (isRunning && (diagnostics.lastEndpoint.isNotBlank() || diagnostics.attemptCount > 0)) {
-                            val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
-                            val codePart = diagnostics.lastHttpCode?.let { "HTTP $it" } ?: "—"
-                            val latPart = diagnostics.lastLatencyMs?.let { "${it}ms" }
-                            val okPart = diagnostics.lastSuccessAtMs?.let { "OK ${timeFmt.format(Date(it))}" }
-                            val metaLine = listOfNotNull(
-                                diagnostics.lastEndpoint.takeIf { it.isNotBlank() },
-                                codePart,
-                                latPart,
-                                if (diagnostics.attemptCount > 0) "#${diagnostics.attemptCount}" else null,
-                                okPart
-                            ).joinToString(" · ")
-                            Spacer(Modifier.height(6.dp))
-                            Surface(
-                                color = PageBg,
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    metaLine,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = SubtleInk,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
-                            }
-                        }
-
                         if (hasDiagError) {
                             Spacer(Modifier.height(8.dp))
                             Surface(
@@ -456,15 +460,15 @@ private fun HomeScreen(
                                             Text("Retry", fontSize = 12.sp, color = Rose)
                                         }
                                         OutlinedButton(
-                                            onClick = onOpenSettings,
+                                            onClick = onOpenLogs,
                                             shape = RoundedCornerShape(8.dp),
                                             border = BorderStroke(1.dp, Color(0xFFFCA5A5)),
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                             modifier = Modifier.weight(1f).height(38.dp)
                                         ) {
-                                            Icon(Icons.Rounded.Settings, null, tint = Rose, modifier = Modifier.size(14.dp))
+                                            Icon(Icons.Rounded.BugReport, null, tint = Rose, modifier = Modifier.size(14.dp))
                                             Spacer(Modifier.width(4.dp))
-                                            Text("Setup", fontSize = 12.sp, color = Rose)
+                                            Text("Logs", fontSize = 12.sp, color = Rose)
                                         }
                                     }
                                 }
@@ -652,99 +656,238 @@ private fun HomeScreen(
                 }
             }
 
-            // Expandable Live Connection Logs (auto-expands when an error occurs)
+            // Clean SMS Box preview card (raw Connection Logs moved inside Setup → Connection Logs)
             item {
+                val smsTimeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
                 Surface(
                     color = CardBg,
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(1.dp, Hairline),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenSms() }
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showLogs = !showLogs },
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                Icons.Rounded.BugReport,
+                                Icons.Rounded.Sms,
                                 contentDescription = null,
-                                tint = if (hasDiagError) Rose else SubtleInk,
+                                tint = PrimaryInk,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "Connection Logs (${appLogs.size})",
-                                fontSize = 13.sp,
+                                if (smsTotalCount > 0) "SMS Box ($smsTotalCount)" else "SMS Box",
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = PrimaryInk,
                                 modifier = Modifier.weight(1f)
                             )
-                            if (appLogs.isNotEmpty() && showLogs) {
-                                Text(
-                                    "Copy",
-                                    fontSize = 11.sp,
-                                    color = SubtleInk,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier
-                                        .clickable {
-                                            val dump = appLogs.takeLast(80)
-                                                .joinToString("\n") { it.formatted() }
-                                            clipboard.setText(AnnotatedString(dump))
-                                            feedback = "Logs copied"
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                                Text(
-                                    "Clear",
-                                    fontSize = 11.sp,
-                                    color = SubtleInk,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier
-                                        .clickable { AppLogger.clear() }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
+                            if (perms.sms) {
+                                Surface(
+                                    color = PageBg,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.clickable(enabled = !smsSyncState.syncing) {
+                                        BackgroundUssdService.syncAllSms(context)
+                                        feedback = "Syncing all SMS to server…"
+                                    }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Sync,
+                                            contentDescription = "Sync all SMS",
+                                            tint = PrimaryInk,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            if (smsSyncState.syncing && smsSyncState.totalCount > 0) {
+                                                "${smsSyncState.syncedCount}/${smsSyncState.totalCount}"
+                                            } else if (smsSyncState.syncing) {
+                                                "Syncing…"
+                                            } else {
+                                                "Sync All"
+                                            },
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = PrimaryInk
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.width(4.dp))
                             }
                             Icon(
-                                if (showLogs) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = null,
+                                Icons.Rounded.ChevronRight,
+                                contentDescription = "Open SMS Box",
                                 tint = SubtleInk,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
-                        if (showLogs) {
+
+                        if (!perms.sms) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Allow SMS permission to view & sync phone messages.",
+                                fontSize = 12.sp,
+                                color = SubtleInk
+                            )
+                        } else if (smsPreview.isEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Tap to view messages and sync your inbox to the dashboard.",
+                                fontSize = 12.sp,
+                                color = SubtleInk
+                            )
+                        } else {
                             Spacer(Modifier.height(8.dp))
-                            if (appLogs.isEmpty()) {
-                                Text(
-                                    "No log events yet. Tap Start to inspect requests.",
-                                    fontSize = 11.sp,
-                                    color = SubtleInk
-                                )
-                            } else {
-                                Surface(
-                                    color = Color(0xFF0F172A),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                smsPreview.take(2).forEach { sms ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(PageBg)
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.Top
                                     ) {
-                                        appLogs.takeLast(30).asReversed().forEach { line ->
-                                            val lineColor = when (line.level) {
-                                                "E" -> Color(0xFFFCA5A5)
-                                                "W" -> Color(0xFFFDE68A)
-                                                else -> Color(0xFFE2E8F0)
-                                            }
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                line.formatted(),
-                                                fontSize = 10.sp,
-                                                lineHeight = 14.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = lineColor
+                                                sms.sender,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = PrimaryInk,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                sms.body,
+                                                fontSize = 11.sp,
+                                                color = SubtleInk,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            if (sms.timestamp > 0L) smsTimeFmt.format(Date(sms.timestamp)) else "",
+                                            fontSize = 10.sp,
+                                            color = SubtleInk
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (!smsSyncState.syncing && !smsSyncState.lastMessage.isNullOrBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                smsSyncState.lastMessage.orEmpty(),
+                                fontSize = 11.sp,
+                                color = Emerald
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Live Active USSD & Queue card (with Force Close / Clear Queue)
+            activeUssd?.let { live ->
+                item(key = "active_ussd_card") {
+                    Surface(
+                        color = Color(0xFFFFFBEB),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, Color(0xFFFDE68A)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(Amber)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (live.isRunning) "USSD Running · ${live.ussdCode}" else "Queued · ${live.ussdCode}",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = PrimaryInk,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (live.queuedCount > 0) {
+                                    Text(
+                                        "+${live.queuedCount} queued",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Amber
+                                    )
+                                }
+                            }
+                            if (live.phase.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    live.phase,
+                                    fontSize = 12.sp,
+                                    color = SubtleInk,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (live.queuedCodes.isNotEmpty()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "Next: ${live.queuedCodes.joinToString(", ")}",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = SubtleInk,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Button(
+                                    onClick = {
+                                        BackgroundUssdService.cancelActiveUssd(context)
+                                        feedback = "Force-closing active USSD…"
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Rose,
+                                        contentColor = Color.White
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.Stop, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Force Close", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                if (live.queuedCount > 0) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            BackgroundUssdService.clearQueue(context)
+                                            feedback = "Clearing USSD queue…"
+                                        },
+                                        border = BorderStroke(1.dp, Rose),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Rose),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.DeleteOutline, null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Clear All", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
@@ -753,19 +896,64 @@ private fun HomeScreen(
                 }
             }
 
-            // Recent runs (minimal rows)
+            // Recent runs (deduplicated per execution_id, with Force Close / Delete)
             if (recentResults.isNotEmpty()) {
                 item {
-                    Text(
-                        "Recent",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SubtleInk,
-                        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 4.dp, top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Recent (${recentResults.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SubtleInk,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    ussdResultDao.clearAll()
+                                }
+                                feedback = "Cleared recent USSD history"
+                            }
+                        ) {
+                            Text("Clear", fontSize = 12.sp, color = SubtleInk)
+                        }
+                    }
                 }
-                items(recentResults.take(20), key = { it.id }) { row ->
-                    RecentRow(row)
+                items(recentResults.take(20), key = { it.executionId.ifBlank { it.id.toString() } }) { row ->
+                    val isRowActive = row.status.lowercase() in setOf("running", "queued", "dispatched")
+                    RecentRow(
+                        item = row,
+                        onForceClose = if (isRowActive) {
+                            {
+                                BackgroundUssdService.cancelActiveUssd(context)
+                                scope.launch(Dispatchers.IO) {
+                                    if (row.executionId.isNotBlank() && activeUssd?.executionId != row.executionId) {
+                                        ussdResultDao.insert(
+                                            UssdResultEntity(
+                                                executionId = row.executionId,
+                                                ussdCode = row.ussdCode,
+                                                status = "cancelled",
+                                                response = "Force-closed manually on phone."
+                                            )
+                                        )
+                                    }
+                                }
+                                feedback = "Force-closed ${row.ussdCode}"
+                            }
+                        } else null,
+                        onDelete = {
+                            scope.launch(Dispatchers.IO) {
+                                if (row.executionId.isNotBlank()) {
+                                    ussdResultDao.deleteByExecutionId(row.executionId)
+                                }
+                            }
+                        }
+                    )
                 }
             }
 
@@ -825,8 +1013,13 @@ private fun CheckRow(icon: ImageVector, label: String, done: Boolean, onClick: (
 }
 
 @Composable
-private fun RecentRow(item: UssdResultEntity) {
-    val dot = when (item.status.lowercase()) {
+private fun RecentRow(
+    item: UssdResultEntity,
+    onForceClose: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null
+) {
+    val statusLower = item.status.lowercase()
+    val dot = when (statusLower) {
         "success", "success_forced" -> Emerald
         "running", "queued", "dispatched" -> Amber
         else -> Rose
@@ -841,7 +1034,7 @@ private fun RecentRow(item: UssdResultEntity) {
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
             verticalAlignment = Alignment.Top
         ) {
             Box(
@@ -861,6 +1054,13 @@ private fun RecentRow(item: UssdResultEntity) {
                         fontFamily = FontFamily.Monospace,
                         color = PrimaryInk
                     )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        statusLower.replace('_', ' '),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = dot
+                    )
                     Spacer(Modifier.weight(1f))
                     Text(timeStr, fontSize = 11.sp, color = SubtleInk)
                 }
@@ -872,6 +1072,32 @@ private fun RecentRow(item: UssdResultEntity) {
                         color = SubtleInk,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (onForceClose != null) {
+                IconButton(
+                    onClick = onForceClose,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.Stop,
+                        contentDescription = "Force close",
+                        tint = Rose,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            if (onDelete != null) {
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Delete",
+                        tint = SubtleInk,
+                        modifier = Modifier.size(15.dp)
                     )
                 }
             }
