@@ -1141,14 +1141,17 @@ function createApp({
       });
 
       let finalSteps = rawSteps.slice();
+      let maskedCode = finalCode;
       const vars = req.body?.variables;
       if (vars && typeof vars === 'object') {
         for (const [k, v] of Object.entries(vars)) {
           const placeholder = `{{${k}}}`;
           const val = String(v ?? '').trim();
+          const sensitive = isSensitiveVarName(k);
           finalCode = finalCode.split(placeholder).join(val);
+          maskedCode = maskedCode.split(placeholder).join(sensitive ? '••••' : val);
           finalSteps = finalSteps.map((st, idx) => {
-            if (st.includes(placeholder) && isSensitiveVarName(k)) sensitiveSet.add(idx);
+            if (st.includes(placeholder) && sensitive) sensitiveSet.add(idx);
             return st.split(placeholder).join(val);
           });
         }
@@ -1217,6 +1220,7 @@ function createApp({
         }
       }
 
+      let commandCommitted = false;
       try {
         const devCfg = await store.getDeviceConfig(deviceId);
         if (devCfg.paused) {
@@ -1289,9 +1293,14 @@ function createApp({
         if (executionMethod) wirePayload.execution_method = executionMethod;
         if (successPattern) wirePayload.success_pattern = successPattern;
 
-        const dbPayload = sensitiveIndices.length > 0
-          ? { ...wirePayload, sensitive_indices: sensitiveIndices }
-          : wirePayload;
+        const dbPayload =
+          sensitiveIndices.length > 0 || maskedCode !== finalCode
+            ? {
+                ...wirePayload,
+                ...(sensitiveIndices.length > 0 ? { sensitive_indices: sensitiveIndices } : {}),
+                ...(maskedCode !== finalCode ? { masked_ussd_code: maskedCode } : {}),
+              }
+            : wirePayload;
 
         // Persist command BEFORE sending over WebSocket so fast responses never race ahead of DB insert.
         // For live WS dispatches, scrub PIN/secret steps immediately in persisted storage.
@@ -1304,6 +1313,7 @@ function createApp({
           successPattern,
           scrubImmediately: wsOnline,
         });
+        commandCommitted = true;
 
         let delivery = 'http_poll';
         let cmdStatus = 'queued';
@@ -1330,20 +1340,20 @@ function createApp({
           status: cmdStatus,
           response:
             delivery === 'websocket'
-              ? `Dispatched ${finalCode} via WebSocket`
-              : `Queued ${finalCode} for device HTTP poll`,
+              ? `Dispatched ${maskedCode} via WebSocket`
+              : `Queued ${maskedCode} for device HTTP poll`,
           timestamp: now,
         });
 
-        audit(store, req, 'ussd.trigger', deviceId, `${finalCode} (${finalSteps.length} steps) [${executionId}]`);
+        audit(store, req, 'ussd.trigger', deviceId, `${maskedCode} (${finalSteps.length} steps) [${executionId}]`);
 
         // Always redact PINs/secrets from WebSocket UI broadcasts and HTTP trigger responses
-        const safePayload = { ...wirePayload, steps: maskedSteps };
+        const safePayload = { ...wirePayload, ussd_code: maskedCode, steps: maskedSteps };
         broadcastToUi({
           type: 'COMMAND_DISPATCHED',
           device_id: deviceId,
           execution_id: executionId,
-          ussd_code: finalCode,
+          ussd_code: maskedCode,
           steps: maskedSteps,
           delivery,
           timestamp: now,
@@ -1364,7 +1374,9 @@ function createApp({
 
         return res.status(httpStatus).json(responseBody);
       } catch (err) {
-        await store.releaseIdempotencyKey(idempKey).catch(() => {});
+        if (!commandCommitted) {
+          await store.releaseIdempotencyKey(idempKey).catch(() => {});
+        }
         throw err;
       }
     })

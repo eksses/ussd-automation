@@ -168,10 +168,12 @@ function sanitizeDevicePatch(patch = {}) {
 function scrubPayloadSecrets(payload) {
   if (!payload || typeof payload !== 'object') return payload;
   const indices = Array.isArray(payload.sensitive_indices) ? payload.sensitive_indices : [];
-  if (indices.length === 0) return payload;
+  const hasMaskedCode = typeof payload.masked_ussd_code === 'string' && payload.masked_ussd_code.length > 0;
+  if (indices.length === 0 && !hasMaskedCode) return payload;
   return {
     ...payload,
-    steps: redactSteps(payload.steps, indices),
+    ...(hasMaskedCode ? { ussd_code: payload.masked_ussd_code } : {}),
+    ...(indices.length > 0 ? { steps: redactSteps(payload.steps, indices) } : {}),
   };
 }
 
@@ -179,6 +181,7 @@ function stripInternalPayloadFields(payload) {
   if (!payload || typeof payload !== 'object') return payload;
   const copy = { ...payload };
   delete copy.sensitive_indices;
+  delete copy.masked_ussd_code;
   return copy;
 }
 

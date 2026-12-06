@@ -20,11 +20,18 @@ function clampInt(val, fallback, min, max) {
 function sanitizeSenderAllowlist(raw) {
   if (raw === undefined || raw === null) return null;
   const list = Array.isArray(raw) ? raw : String(raw).split(',');
-  return list
-    .map((s) => String(s || '').trim().slice(0, 32))
-    .filter(Boolean)
-    .slice(0, 30)
-    .join(',');
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const trimmed = String(item || '').trim().slice(0, 48);
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+    if (out.length >= 32) break;
+  }
+  return out;
 }
 
 function defaultDeviceConfig(nowMs = 0) {
@@ -35,7 +42,7 @@ function defaultDeviceConfig(nowMs = 0) {
     execution_method: 'AUTO',
     default_sim_slot: -1,
     sms_forward_enabled: true,
-    sms_sender_allowlist: '',
+    sms_sender_allowlist: [],
     remote_debug_logs: false,
     auto_wake_and_home: true,
     dismiss_after_ussd: true,
@@ -82,7 +89,7 @@ function mergeDeviceConfig(existing, patch, nowMs = Date.now(), bumpVersion = tr
         ? input.sms_forward_enabled
         : Boolean(base.sms_forward_enabled),
     sms_sender_allowlist:
-      allowlist !== null ? allowlist : String(base.sms_sender_allowlist || ''),
+      allowlist !== null ? allowlist : (sanitizeSenderAllowlist(base.sms_sender_allowlist) || []),
     remote_debug_logs:
       typeof input.remote_debug_logs === 'boolean'
         ? input.remote_debug_logs
