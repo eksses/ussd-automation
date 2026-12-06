@@ -1,14 +1,46 @@
+# Android / Gradle
 *.iml
-.gradle
+.gradle/
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/captures/
+android/.externalNativeBuild/
+android/.cxx/
 /local.properties
 /.idea/caches/build_file_checksums.ser
 /.idea/workspace.xml
 /.idea/libraries/
 .DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
-local.properties
-MBen.UssdAutomationDemo
-android.yml
+
+# Secrets & local environment files
+.env
+.env.local
+.env.*.local
+**/.env
+**/.env.local
+!**/.env.example
+
+# Node.js 26 / Dashboard PWA / Vercel
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.vercel/
+npm-debug.log*
+
+# Runtime local storage files (never ignore Java/Kotlin package folders!)
+/data/
+/backends/node/data/
+/backends/go/data/
+/backends/rust/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Go & Rust build artifacts
+/backends/rust/target/
+/backends/go/epa-gateway*
+/backends/go/ussd-master-*
+*.exe

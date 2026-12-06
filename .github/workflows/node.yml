@@ -1,0 +1,55 @@
+name: Node 26 & PWA CI
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "api/**"
+      - "backends/node/**"
+      - "dashboard/**"
+      - "package.json"
+      - "package-lock.json"
+      - "vercel.json"
+      - ".github/workflows/node.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "api/**"
+      - "backends/node/**"
+      - "dashboard/**"
+      - "package.json"
+      - "package-lock.json"
+      - "vercel.json"
+      - ".github/workflows/node.yml"
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26.x"
+          cache: "npm"
+
+      - name: Verify Node.js 26
+        run: |
+          node -v
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major !== 26) { console.error('Expected Node 26.x, got', process.version); process.exit(1); }"
+
+      - name: Install root dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Install dashboard dependencies
+        working-directory: ./dashboard
+        run: npm install --no-audit --no-fund
+
+      - name: Build Dashboard PWA
+        run: npm run build
+
+      - name: Run Node.js v2.1 API & reliability tests
+        run: npm test

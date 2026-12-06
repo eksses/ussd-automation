@@ -1,0 +1,43 @@
+package com.iot.simmanager.service
+
+import android.content.Context
+import androidx.hilt.work.HiltWorker
+import androidx.work.CoroutineWorker
+import androidx.work.WorkerParameters
+import com.iot.simmanager.data.local.SettingsManager
+import com.iot.simmanager.domain.repository.UssdRepository
+import com.iot.simmanager.utils.AppLogger
+import dagger.assisted.Assisted
+import dagger.assisted.AssistedInject
+import kotlinx.coroutines.flow.first
+
+/**
+ * Lightweight 15-minute WorkManager watchdog:
+ * - Restarts BackgroundUssdService only if the user opted in (`serviceEnabled == true`)
+ *   and the OS previously evicted the process.
+ * - Flushes any unsynced Room USSD results.
+ */
+@HiltWorker
+class UssdWatchdogWorker @AssistedInject constructor(
+    @Assisted appContext: Context,
+    @Assisted params: WorkerParameters,
+    private val settingsManager: SettingsManager,
+    private val repository: UssdRepository
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val enabled = settingsManager.serviceEnabledFlow.first()
+        if (!enabled) {
+            BackgroundUssdService.cancelWatchdog(applicationContext)
+            return Result.success()
+        }
+
+        runCatching { repository.flushUnsyncedResponses() }
+
+        if (!BackgroundUssdService.isServiceRunning.value) {
+            AppLogger.i("Watchdog", "Service was stopped by OS — restarting", localOnly = true)
+            runCatching { BackgroundUssdService.start(applicationContext) }
+        }
+        return Result.success()
+    }
+}

@@ -1,0 +1,53 @@
+name: Rust Backend CI
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "backends/rust/**"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "backends/rust/**"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: epa-gateway-rust-linux-amd64
+            bin: epa-backend-rust
+          - os: windows-latest
+            artifact: epa-gateway-rust-windows-amd64
+            bin: epa-backend-rust.exe
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            backends/rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('backends/rust/Cargo.toml') }}
+
+      - name: Check & build release
+        working-directory: ./backends/rust
+        run: cargo build --release
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: backends/rust/target/release/${{ matrix.bin }}
