@@ -233,16 +233,36 @@ export function Run() {
     setSSuccessPattern(sc?.success_pattern || '');
   };
 
+  const parseStepDraft = (raw) => {
+    const t = String(raw || '').trim();
+    if (!t) return [];
+    // Support quick comma-separated entry like "1, 01712345678, 500"
+    if (t.includes(',')) {
+      return t
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean);
+    }
+    return [t];
+  };
+
   const saveScript = async (e) => {
     e.preventDefault();
     if (savingScript) return;
+    // Auto-include any pending step still typed in the input box so users don't lose it
+    const pending = parseStepDraft(sStepDraft);
+    const finalSteps = [...sSteps, ...pending].slice(0, 15);
+    if (pending.length > 0) {
+      setSSteps(finalSteps);
+      setSStepDraft('');
+    }
     setSavingScript(true);
     try {
       await api.saveScript({
         id: editScript?.isNew ? undefined : editScript?.id,
         name: sName.trim(),
         ussd_code: sCode.trim(),
-        steps: sSteps,
+        steps: finalSteps,
         success_pattern: sSuccessPattern.trim(),
       });
       toast('Saved', 'success');
@@ -271,9 +291,9 @@ export function Run() {
   };
 
   const addManualStep = () => {
-    const val = stepDraft.trim();
-    if (!val || steps.length >= 15) return;
-    setSteps((s) => [...s, val]);
+    const parsed = parseStepDraft(stepDraft);
+    if (parsed.length === 0 || steps.length >= 15) return;
+    setSteps((s) => [...s, ...parsed].slice(0, 15));
     setStepDraft('');
   };
 
@@ -445,8 +465,10 @@ export function Run() {
                       {cmd.ussd_code || cmd.execution_id}
                     </span>
                     {cmd.step_count > 0 && (
-                      <span className="text-[10px] text-slate-400 font-mono">
-                        {cmd.step_count} steps
+                      <span className="text-[10px] text-slate-500 font-mono bg-slate-100 px-1.5 py-0.5 rounded">
+                        {Array.isArray(cmd.steps) && cmd.steps.length > 0
+                          ? `→ ${cmd.steps.join(' → ')}`
+                          : `${cmd.step_count} steps`}
                       </span>
                     )}
                     <StatusBadge status={cmd.status} />
@@ -557,7 +579,14 @@ export function Run() {
             e.preventDefault();
             const clean = code.trim();
             if (!clean) return;
-            dispatchCommand({ ussd_code: clean, steps });
+            // Auto-include any step left in the input box even if "+ Step" wasn't clicked
+            const pending = parseStepDraft(stepDraft);
+            const finalSteps = [...steps, ...pending].slice(0, 15);
+            if (pending.length > 0) {
+              setSteps(finalSteps);
+              setStepDraft('');
+            }
+            dispatchCommand({ ussd_code: clean, steps: finalSteps });
           }}
           className="card p-4 space-y-3.5 max-w-lg"
         >
@@ -589,7 +618,7 @@ export function Run() {
                     addManualStep();
                   }
                 }}
-                placeholder="e.g. 1"
+                placeholder="e.g. 1 (or 1, 2, 500)"
                 className="flex-1 h-10 px-3 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-slate-900"
               />
               <button
@@ -600,6 +629,9 @@ export function Run() {
                 + Step
               </button>
             </div>
+            <p className="text-[11px] text-slate-400 mt-1">
+              Each step is typed into the popup and sent automatically in order.
+            </p>
             {steps.length > 0 && (
               <div className="flex flex-wrap gap-1.5 mt-2">
                 {steps.map((st, idx) => (
@@ -838,22 +870,22 @@ export function Run() {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
-                    const t = sStepDraft.trim();
-                    if (t && sSteps.length < 15) {
-                      setSSteps((l) => [...l, t]);
+                    const parsed = parseStepDraft(sStepDraft);
+                    if (parsed.length > 0 && sSteps.length < 15) {
+                      setSSteps((l) => [...l, ...parsed].slice(0, 15));
                       setSStepDraft('');
                     }
                   }
                 }}
-                placeholder="Step or {{AMOUNT}}"
+                placeholder="Step or {{AMOUNT}} (comma-separated ok)"
                 className="flex-1 h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm outline-none focus:border-slate-900"
               />
               <button
                 type="button"
                 onClick={() => {
-                  const t = sStepDraft.trim();
-                  if (t && sSteps.length < 15) {
-                    setSSteps((l) => [...l, t]);
+                  const parsed = parseStepDraft(sStepDraft);
+                  if (parsed.length > 0 && sSteps.length < 15) {
+                    setSSteps((l) => [...l, ...parsed].slice(0, 15));
                     setSStepDraft('');
                   }
                 }}
