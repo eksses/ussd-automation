@@ -1,0 +1,917 @@
+package com.iot.simmanager.service
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Telephony
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import com.iot.simmanager.accessibility.AccessibilityStateManager
+import com.iot.simmanager.accessibility.ActiveUssdSession
+import com.iot.simmanager.data.local.GatewayConfig
+import com.iot.simmanager.data.local.SettingsManager
+import com.iot.simmanager.data.remote.GatewayUrlResolver
+import com.iot.simmanager.data.remote.HttpGatewayClient
+import com.iot.simmanager.data.remote.WebSocketClient
+import com.iot.simmanager.data.remote.models.RemoteDeviceConfig
+import com.iot.simmanager.data.remote.models.SmsItemDto
+import com.iot.simmanager.data.remote.models.UssdExecutionResult
+import com.iot.simmanager.data.remote.models.UssdRequest
+import com.iot.simmanager.domain.executor.UssdExecutor
+import com.iot.simmanager.domain.repository.UssdRepository
+import com.iot.simmanager.ui.MainActivity
+import com.iot.simmanager.ui.UssdDialerActivity
+import com.iot.simmanager.utils.AppLogger
+import com.iot.simmanager.utils.DeviceTelemetry
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Collections
+import java.util.LinkedHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import javax.inject.Inject
+
+/**
+ * Unattended 24/7 EPA Gateway Foreground Service (v2.1).
+ * - Ultra-minimal silent notification (`IMPORTANCE_MIN`, no status bar icon, single line).
+ * - Multi-layer USSD reliability: wakes screen, dismisses swipe keyguard, clears shade,
+ *   returns to Home screen before dialing, dismisses final dialog & returns Home after.
+ * - Optional dim keep-awake while charging (`keepAwakeOnCharge`, remote-configurable).
+ * - Duplicate `execution_id` LRU guard (500 entries) so money transfers never double-fire.
+ * - `expires_at` stale-command guard & bounded queue cap (20) against spam/reconnect bursts.
+ * - Inter-command carrier cooldown (`interCommandDelayMs`) for back-to-back USSD calls.
+ * - Remote configuration & remote actions via WebSocket AND HTTP heartbeat piggyback.
+ * - Instant reconnect via `ConnectivityManager.NetworkCallback`.
+ */
+@AndroidEntryPoint
+class BackgroundUssdService : Service() {
+
+    @Inject lateinit var settingsManager: SettingsManager
+    @Inject lateinit var wsClient: WebSocketClient
+    @Inject lateinit var httpClient: HttpGatewayClient
+    @Inject lateinit var repository: UssdRepository
+    @Inject lateinit var telephonyExecutor: UssdExecutor
+
+    private val tag = "GatewayService"
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val commandQueue = Channel<UssdRequest>(capacity = MAX_QUEUE_SIZE)
+    private val queuedCount = AtomicInteger(0)
+
+    // Bounded LRU of already-seen execution_ids (prevents double-execution on retry/reconnect)
+    private val seenExecutionIds = Collections.synchronizedMap(
+        object : LinkedHashMap<String, Long>(512, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+                size > 500
+        }
+    )
+
+    private var transportJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var workerJob: Job? = null
+    private var wsCollectJob: Job? = null
+    private var wsConfigJob: Job? = null
+    private var wsActionJob: Job? = null
+    private var chargeWakeLock: PowerManager.WakeLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile private var lastActivityAtMs: Long = System.currentTimeMillis()
+    @Volatile private var lastCommandFinishedAtMs: Long = 0L
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createMinimalNotificationChannel()
+        startForegroundCompat(buildMinimalNotification("EPA · Starting"))
+        _isServiceRunning.value = true
+        _statusText.value = "Starting"
+        registerNetworkRecovery()
+        startQueueWorker()
+        listenToWsStreams()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                serviceScope.launch {
+                    settingsManager.setServiceEnabled(false)
+                    cancelWatchdog(applicationContext)
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_SYNC_SMS -> {
+                serviceScope.launch { syncRecentSms(forceLookbackMinutes = 120) }
+                return START_STICKY
+            }
+            ACTION_WAKE_HOME -> {
+                serviceScope.launch { performWakeAndHome() }
+                return START_STICKY
+            }
+            else -> {
+                serviceScope.launch {
+                    settingsManager.setServiceEnabled(true)
+                    scheduleWatchdog(applicationContext)
+                    configureAndStartTransport()
+                }
+                return START_STICKY
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        unregisterNetworkRecovery()
+        releaseChargeWakeLock()
+        AppLogger.remoteSink = null
+        AppLogger.remoteForwardEnabled = false
+        wsClient.setOnOpenCallback(null)
+        wsClient.disconnect()
+        transportJob?.cancel()
+        heartbeatJob?.cancel()
+        workerJob?.cancel()
+        wsCollectJob?.cancel()
+        wsConfigJob?.cancel()
+        wsActionJob?.cancel()
+        serviceScope.cancel()
+        _isServiceRunning.value = false
+        _activeTransport.value = "offline"
+        _isOnline.value = false
+        _isPaused.value = false
+        _statusText.value = "Stopped"
+        super.onDestroy()
+    }
+
+    private fun registerNetworkRecovery() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                wsClient.nudgeReconnect()
+            }
+        }
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkRecovery() {
+        val cb = networkCallback ?: return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+        networkCallback = null
+    }
+
+    private fun syncChargeWakeLock(cfg: GatewayConfig) {
+        val bat = DeviceTelemetry.readBatterySnapshot(applicationContext)
+        val shouldHold = cfg.keepAwakeOnCharge && bat.isCharging == true && (bat.tempC == null || bat.tempC < 46.0)
+        if (shouldHold) {
+            if (chargeWakeLock?.isHeld != true) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                @Suppress("DEPRECATION")
+                chargeWakeLock = pm.newWakeLock(
+                    PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
+                    "epa:server_charge_awake"
+                ).apply {
+                    setReferenceCounted(false)
+                    acquire(4 * 60 * 60 * 1000L) // Renewed safely on heartbeat, auto-releases if killed
+                }
+            }
+        } else {
+            releaseChargeWakeLock()
+        }
+    }
+
+    private fun releaseChargeWakeLock() {
+        runCatching {
+            if (chargeWakeLock?.isHeld == true) chargeWakeLock?.release()
+        }
+        chargeWakeLock = null
+    }
+
+    private suspend fun configureAndStartTransport() {
+        transportJob?.cancel()
+        heartbeatJob?.cancel()
+        wsClient.disconnect()
+
+        val cfg = settingsManager.getConfig()
+        _isPaused.value = cfg.paused
+        updateRemoteLogger(cfg)
+        syncChargeWakeLock(cfg)
+
+        if (cfg.serverUrl.isBlank() || GatewayUrlResolver.toHttpBase(cfg.serverUrl) == null) {
+            _isOnline.value = false
+            _activeTransport.value = "offline"
+            _statusText.value = "No server URL"
+            updateNotification("EPA · Setup needed")
+            return
+        }
+
+        val resolvedMode = resolveTransportMode(cfg)
+        _activeTransport.value = resolvedMode
+
+        if (resolvedMode == "http") {
+            startHttpPollingMode(cfg)
+        } else {
+            startWebSocketMode(cfg)
+        }
+    }
+
+    private fun updateRemoteLogger(cfg: GatewayConfig) {
+        AppLogger.remoteForwardEnabled = cfg.remoteDebugLogs
+        AppLogger.remoteSink = if (cfg.remoteDebugLogs) {
+            { msg, ts ->
+                serviceScope.launch {
+                    if (!wsClient.sendDeviceLog(msg, ts) && cfg.serverUrl.isNotBlank()) {
+                        httpClient.postDeviceLog(cfg.serverUrl, cfg.deviceId, cfg.deviceToken, msg, ts)
+                    }
+                }
+            }
+        } else {
+            null
+        }
+    }
+
+    private suspend fun resolveTransportMode(cfg: GatewayConfig): String {
+        return when (cfg.transportMode.uppercase()) {
+            "HTTP_POLL" -> "http"
+            "WEBSOCKET" -> "websocket"
+            else -> {
+                if (GatewayUrlResolver.looksLikeServerlessPollingHost(cfg.serverUrl)) {
+                    return "http"
+                }
+                val health = httpClient.fetchHealth(cfg.serverUrl).getOrNull()
+                if (health?.realtime.equals("polling", ignoreCase = true)) "http" else "websocket"
+            }
+        }
+    }
+
+    private suspend fun handleRemoteConfig(remote: RemoteDeviceConfig) {
+        val current = settingsManager.getConfig()
+        if (remote.version > 0 && remote.version == current.configVersion) return
+        val transportChanged = settingsManager.applyRemoteConfig(remote)
+        val updated = settingsManager.getConfig()
+        _isPaused.value = updated.paused
+        updateRemoteLogger(updated)
+        syncChargeWakeLock(updated)
+        AppLogger.i(tag, "Applied remote config v${updated.configVersion}", localOnly = true)
+        updateNotification(if (updated.paused) "EPA · Paused" else "EPA · Online")
+        if (transportChanged) {
+            configureAndStartTransport()
+        } else {
+            pushTelemetryNow(includeSims = false)
+        }
+    }
+
+    private suspend fun handleRemoteAction(action: String) {
+        AppLogger.i(tag, "Remote action: $action", localOnly = true)
+        when (action.lowercase()) {
+            "sync_sms" -> syncRecentSms(forceLookbackMinutes = 120)
+            "refresh_sims", "ping" -> pushTelemetryNow(includeSims = true)
+            "wake_home" -> {
+                performWakeAndHome()
+                delay(450L)
+                pushTelemetryNow(includeSims = false)
+            }
+            "reconnect" -> configureAndStartTransport()
+        }
+    }
+
+    private suspend fun pushTelemetryNow(includeSims: Boolean) {
+        val cfg = settingsManager.getConfig()
+        if (cfg.serverUrl.isBlank()) return
+        val info = DeviceTelemetry.buildDeviceInfo(
+            applicationContext,
+            queuedCount.get(),
+            configVersion = cfg.configVersion,
+            includeSims = includeSims
+        )
+        if (!wsClient.sendDeviceInfo(info)) {
+            httpClient.sendHeartbeat(cfg.serverUrl, cfg.deviceId, cfg.deviceToken, info)
+        }
+    }
+
+    private suspend fun performWakeAndHome() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        @Suppress("DEPRECATION")
+        val screenWake = pm?.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                PowerManager.ON_AFTER_RELEASE,
+            "epa:wake_home"
+        )?.apply {
+            setReferenceCounted(false)
+            acquire(5_000L)
+        }
+        try {
+            withContext(Dispatchers.Main) {
+                startActivity(
+                    Intent(this@BackgroundUssdService, UssdDialerActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                        putExtra(UssdDialerActivity.EXTRA_WAKE_AND_HOME, true)
+                    }
+                )
+            }
+            delay(500L)
+        } finally {
+            runCatching { if (screenWake?.isHeld == true) screenWake.release() }
+        }
+    }
+
+    private fun startWebSocketMode(cfg: GatewayConfig) {
+        _statusText.value = "Connecting"
+        updateNotification("EPA · Connecting")
+
+        wsClient.setOnOpenCallback {
+            serviceScope.launch {
+                val latest = settingsManager.getConfig()
+                _isOnline.value = true
+                _isPaused.value = latest.paused
+                _activeTransport.value = "websocket"
+                _statusText.value = if (latest.paused) "Paused" else "Online"
+                updateNotification(if (latest.paused) "EPA · Paused" else "EPA · Online")
+                val info = DeviceTelemetry.buildDeviceInfo(
+                    applicationContext,
+                    queuedCount.get(),
+                    configVersion = latest.configVersion,
+                    includeSims = true
+                )
+                wsClient.sendDeviceInfo(info)
+                repository.flushUnsyncedResponses()
+                if (latest.smsForwardEnabled) {
+                    syncRecentSms(forceLookbackMinutes = null)
+                }
+            }
+        }
+
+        wsClient.connect(cfg.serverUrl, cfg.deviceId, cfg.deviceToken)
+
+        heartbeatJob = serviceScope.launch {
+            while (isActive) {
+                delay(90_000L)
+                val latest = settingsManager.getConfig()
+                syncChargeWakeLock(latest)
+                if (wsClient.isConnected.value) {
+                    val info = DeviceTelemetry.buildDeviceInfo(
+                        applicationContext,
+                        queuedCount.get(),
+                        configVersion = latest.configVersion,
+                        includeSims = false
+                    )
+                    wsClient.sendDeviceInfo(info)
+                    repository.flushUnsyncedResponses()
+                }
+            }
+        }
+
+        transportJob = serviceScope.launch {
+            wsClient.failureCount.collect { fails ->
+                if (!wsClient.isConnected.value) {
+                    _isOnline.value = false
+                    _statusText.value = "Reconnecting"
+                    updateNotification("EPA · Offline")
+                }
+                if (cfg.transportMode.equals("AUTO", ignoreCase = true) && fails >= 3) {
+                    AppLogger.w(tag, "Switching to HTTP poll", localOnly = true)
+                    wsClient.disconnect()
+                    _activeTransport.value = "http"
+                    startHttpPollingMode(settingsManager.getConfig())
+                    return@collect
+                }
+            }
+        }
+    }
+
+    private fun startHttpPollingMode(initialCfg: GatewayConfig) {
+        heartbeatJob?.cancel()
+        transportJob?.cancel()
+
+        _statusText.value = "Connecting"
+        updateNotification("EPA · Connecting")
+
+        transportJob = serviceScope.launch {
+            var lastHeartbeatMs = 0L
+            var initialSmsSynced = false
+            var consecutiveErrors = 0
+
+            while (isActive) {
+                val cfg = settingsManager.getConfig()
+                syncChargeWakeLock(cfg)
+                val now = System.currentTimeMillis()
+
+                // Send telemetry heartbeat every 30s on HTTP poll so remote configs & actions arrive fast!
+                if (now - lastHeartbeatMs >= 30_000L || lastHeartbeatMs == 0L) {
+                    val info = DeviceTelemetry.buildDeviceInfo(
+                        applicationContext,
+                        queuedCount.get(),
+                        configVersion = cfg.configVersion,
+                        includeSims = lastHeartbeatMs == 0L
+                    )
+                    val hb = httpClient.sendHeartbeat(cfg.serverUrl, cfg.deviceId, cfg.deviceToken, info)
+                    hb.onSuccess { resp ->
+                        lastHeartbeatMs = now
+                        resp.config?.let { handleRemoteConfig(it) }
+                        resp.actions.orEmpty().forEach { act ->
+                            if (act.action.isNotBlank()) handleRemoteAction(act.action)
+                        }
+                        repository.flushUnsyncedResponses()
+                        if (!initialSmsSynced && cfg.smsForwardEnabled) {
+                            syncRecentSms(forceLookbackMinutes = null)
+                            initialSmsSynced = true
+                        }
+                    }
+                }
+
+                val latest = settingsManager.getConfig()
+                _isPaused.value = latest.paused
+                val poll = httpClient.pollPendingCommands(latest.serverUrl, latest.deviceId, latest.deviceToken)
+                poll.onSuccess { tasks ->
+                    consecutiveErrors = 0
+                    _isOnline.value = true
+                    _statusText.value = if (latest.paused) "Paused" else "Online"
+                    updateNotification(if (latest.paused) "EPA · Paused" else "EPA · Online")
+                    if (tasks.isNotEmpty()) {
+                        lastActivityAtMs = System.currentTimeMillis()
+                        for (t in tasks) enqueueCommandSafely(t)
+                    }
+                }.onFailure { err ->
+                    consecutiveErrors++
+                    _isOnline.value = false
+                    _statusText.value = "Offline"
+                    updateNotification("EPA · Offline")
+                    AppLogger.w(tag, "Poll err #$consecutiveErrors: ${err.message}", localOnly = true)
+                }
+
+                val delayMs = if (consecutiveErrors > 0) {
+                    (4_000L * consecutiveErrors.coerceAtMost(6))
+                } else {
+                    val idleMs = System.currentTimeMillis() - lastActivityAtMs
+                    when {
+                        idleMs < 120_000L -> latest.pollActiveMs
+                        idleMs < 600_000L -> latest.pollIdleMs
+                        else -> latest.pollDeepMs
+                    }
+                }
+                delay(delayMs)
+            }
+        }
+    }
+
+    private fun listenToWsStreams() {
+        wsCollectJob = serviceScope.launch {
+            wsClient.incomingCommands.collect { req ->
+                lastActivityAtMs = System.currentTimeMillis()
+                enqueueCommandSafely(req)
+            }
+        }
+        wsConfigJob = serviceScope.launch {
+            wsClient.incomingConfigs.collect { remote ->
+                handleRemoteConfig(remote)
+            }
+        }
+        wsActionJob = serviceScope.launch {
+            wsClient.incomingActions.collect { action ->
+                handleRemoteAction(action)
+            }
+        }
+    }
+
+    private suspend fun enqueueCommandSafely(req: UssdRequest) {
+        val now = System.currentTimeMillis()
+        // 1. Stale/expired command guard (never dial an old transfer after an outage)
+        val exp = req.expiresAt
+        if (exp != null && exp > 0L && now > exp) {
+            AppLogger.w(tag, "Skipped expired ${req.executionId}")
+            repository.recordAndSendResponse(
+                req.executionId,
+                req.ussdCode,
+                "timeout",
+                "Command expired before device received it."
+            )
+            return
+        }
+        // 2. Duplicate execution_id LRU guard (never execute same command twice!)
+        synchronized(seenExecutionIds) {
+            if (seenExecutionIds.containsKey(req.executionId)) {
+                AppLogger.w(tag, "Ignored duplicate ${req.executionId}", localOnly = true)
+                return
+            }
+            seenExecutionIds[req.executionId] = now
+        }
+        // 3. Respect remote pause switch
+        if (settingsManager.getConfig().paused) {
+            repository.recordAndSendResponse(
+                req.executionId,
+                req.ussdCode,
+                "failed",
+                "Device is paused via remote configuration."
+            )
+            return
+        }
+        // 4. Bounded queue cap against floods
+        val offered = commandQueue.trySend(req)
+        if (offered.isSuccess) {
+            queuedCount.incrementAndGet()
+        } else {
+            AppLogger.w(tag, "Queue full (${MAX_QUEUE_SIZE}); rejected ${req.executionId}")
+            repository.recordAndSendResponse(
+                req.executionId,
+                req.ussdCode,
+                "failed",
+                "Device queue full (max $MAX_QUEUE_SIZE pending commands)."
+            )
+        }
+    }
+
+    private fun startQueueWorker() {
+        workerJob = serviceScope.launch {
+            for (req in commandQueue) {
+                try {
+                    val cfg = settingsManager.getConfig()
+                    // Carrier MMI teardown cooldown between consecutive USSD sessions
+                    val elapsedSinceLast = System.currentTimeMillis() - lastCommandFinishedAtMs
+                    if (lastCommandFinishedAtMs > 0 && elapsedSinceLast < cfg.interCommandDelayMs) {
+                        delay(cfg.interCommandDelayMs - elapsedSinceLast)
+                    }
+                    // Re-check expiry if command waited inside local device queue
+                    val exp = req.expiresAt
+                    if (exp != null && exp > 0L && System.currentTimeMillis() > exp) {
+                        repository.recordAndSendResponse(
+                            req.executionId,
+                            req.ussdCode,
+                            "timeout",
+                            "Command expired while queued on device."
+                        )
+                        continue
+                    }
+                    executeUssdCommand(req, cfg)
+                } catch (e: Exception) {
+                    AppLogger.e(tag, "Error ${req.executionId}", e)
+                    repository.recordAndSendResponse(
+                        req.executionId,
+                        req.ussdCode,
+                        "error",
+                        "Device error: ${e.message}"
+                    )
+                } finally {
+                    lastCommandFinishedAtMs = System.currentTimeMillis()
+                    val rem = queuedCount.decrementAndGet()
+                    if (rem < 0) queuedCount.set(0)
+                    updateNotification(if (_isPaused.value) "EPA · Paused" else "EPA · Online")
+                }
+            }
+        }
+    }
+
+    private suspend fun executeUssdCommand(req: UssdRequest, cfg: GatewayConfig) {
+        val steps = req.steps.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+        val mode = (req.executionMethod ?: cfg.executionMethod).uppercase()
+        val simSlot = req.simSlot ?: cfg.defaultSimSlot.takeIf { it >= 0 }
+        val timeoutMs = (req.timeout ?: if (steps.isEmpty()) 25_000L else cfg.tier2TimeoutMs)
+            .coerceIn(3_000L, 120_000L)
+
+        lastActivityAtMs = System.currentTimeMillis()
+        updateNotification("EPA · Busy")
+        AppLogger.i(tag, "Run ${req.ussdCode} (${steps.size} steps)")
+        repository.recordAndSendResponse(req.executionId, req.ussdCode, "running", "Dialing ${req.ussdCode}...")
+
+        val isInteractive = mode == "ACCESSIBILITY" || (mode == "AUTO" && steps.isNotEmpty())
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        @Suppress("DEPRECATION")
+        val wakeFlags = if (isInteractive && cfg.autoWakeAndHome) {
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                PowerManager.ON_AFTER_RELEASE
+        } else {
+            PowerManager.PARTIAL_WAKE_LOCK
+        }
+        val wakeLock = pm?.newWakeLock(wakeFlags, "epa:ussd_exec")?.apply {
+            setReferenceCounted(false)
+            acquire(timeoutMs + 8_000L)
+        }
+
+        try {
+            val result = when (mode) {
+                "TELEPHONY" -> {
+                    if (steps.isNotEmpty()) {
+                        UssdExecutionResult.Failure("TELEPHONY supports single-shot USSD only.", "error")
+                    } else {
+                        telephonyExecutor.executeSingleShot(req.ussdCode, simSlot, timeoutMs)
+                    }
+                }
+                "ACCESSIBILITY" -> executeInteractiveTier2(req, steps, simSlot, cfg)
+                else -> {
+                    if (steps.isEmpty()) {
+                        val silent = telephonyExecutor.executeSingleShot(req.ussdCode, simSlot, timeoutMs)
+                        if (silent is UssdExecutionResult.Failure &&
+                            silent.status == "failed" &&
+                            AccessibilityStateManager.isServiceBound.value
+                        ) {
+                            executeInteractiveTier2(req, steps, simSlot, cfg)
+                        } else {
+                            silent
+                        }
+                    } else {
+                        executeInteractiveTier2(req, steps, simSlot, cfg)
+                    }
+                }
+            }
+
+            when (result) {
+                is UssdExecutionResult.Success -> {
+                    val st = if (result.forced) "success_forced" else "success"
+                    repository.recordAndSendResponse(req.executionId, req.ussdCode, st, result.message)
+                }
+                is UssdExecutionResult.Failure -> {
+                    repository.recordAndSendResponse(req.executionId, req.ussdCode, result.status, result.reason)
+                }
+            }
+        } finally {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+            lastActivityAtMs = System.currentTimeMillis()
+        }
+    }
+
+    private suspend fun executeInteractiveTier2(
+        req: UssdRequest,
+        steps: List<String>,
+        simSlot: Int?,
+        cfg: GatewayConfig
+    ): UssdExecutionResult {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            return UssdExecutionResult.Failure("CALL_PHONE permission missing.", "error")
+        }
+        if (!AccessibilityStateManager.isServiceBound.value) {
+            return UssdExecutionResult.Failure("Enable 'EPA USSD Automation' Accessibility service.", "error")
+        }
+        if (DeviceTelemetry.isKeyguardLocked(this) == true && DeviceTelemetry.isDeviceSecure(this)) {
+            AppLogger.w(tag, "Warning: device has a secure lock screen; interactive USSD may be blocked")
+        }
+
+        val tier2Timeout = (req.tier2TimeoutMs ?: req.timeout ?: cfg.tier2TimeoutMs)
+            .coerceIn(5_000L, 120_000L)
+
+        val session = ActiveUssdSession(
+            executionId = req.executionId,
+            ussdCode = req.ussdCode,
+            steps = steps,
+            simSlot = simSlot,
+            dismissAfterUssd = cfg.dismissAfterUssd,
+            gracePeriodMs = (req.gracePeriodMs ?: cfg.gracePeriodMs).coerceIn(300L, 15_000L),
+            stepCooldownMs = (req.stepCooldownMs ?: cfg.stepCooldownMs).coerceIn(300L, 15_000L),
+            stepInputDelayMs = (req.stepInputDelayMs ?: cfg.stepInputDelayMs).coerceIn(50L, 5_000L),
+            settlingDelayMs = (req.settlingDelayMs ?: cfg.settlingDelayMs).coerceIn(0L, 5_000L),
+            onStepProgress = { msg ->
+                serviceScope.launch {
+                    repository.recordAndSendResponse(req.executionId, req.ussdCode, "running", msg)
+                }
+            }
+        )
+
+        AccessibilityStateManager.beginSession(session)
+
+        // Wake screen, dismiss swipe lock, go cleanly to Home screen, then dial USSD
+        withContext(Dispatchers.Main) {
+            val intent = Intent(this@BackgroundUssdService, UssdDialerActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                putExtra(UssdDialerActivity.EXTRA_USSD_CODE, req.ussdCode)
+                putExtra(UssdDialerActivity.EXTRA_WAKE_AND_HOME, cfg.autoWakeAndHome)
+                if (simSlot != null && simSlot >= 0) {
+                    putExtra(UssdDialerActivity.EXTRA_SIM_SLOT, simSlot)
+                }
+            }
+            startActivity(intent)
+        }
+
+        val outcome = withTimeoutOrNull(tier2Timeout) {
+            session.completion.await()
+        }
+        AccessibilityStateManager.clearSession(req.executionId)
+
+        // Clean up any hung dialog on timeout and return to Home screen for the next job
+        if (cfg.dismissAfterUssd) {
+            if (outcome == null) {
+                AccessibilityStateManager.getService()?.dismissStaleUssdDialog()
+            }
+            if (cfg.autoWakeAndHome) {
+                delay(200L)
+                AccessibilityStateManager.getService()?.goHome()
+            }
+        }
+
+        return outcome ?: UssdExecutionResult.Failure(
+            "Timed out after ${tier2Timeout / 1000}s waiting for USSD dialog.",
+            "timeout"
+        )
+    }
+
+    private suspend fun syncRecentSms(forceLookbackMinutes: Int?) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        val stored = settingsManager.getLastSyncedSmsTimestamp()
+        val sinceTs = when {
+            forceLookbackMinutes != null -> now - forceLookbackMinutes * 60_000L
+            stored > 0L -> stored
+            else -> now - 10 * 60_000L
+        }
+
+        val items = mutableListOf<SmsItemDto>()
+        var maxTs = stored
+        try {
+            val projection = arrayOf(
+                Telephony.Sms.Inbox.ADDRESS,
+                Telephony.Sms.Inbox.BODY,
+                Telephony.Sms.Inbox.DATE
+            )
+            contentResolver.query(
+                Uri.parse("content://sms/inbox"),
+                projection,
+                "${Telephony.Sms.Inbox.DATE} > ?",
+                arrayOf(sinceTs.toString()),
+                "${Telephony.Sms.Inbox.DATE} ASC"
+            )?.use { cursor ->
+                val addrIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.ADDRESS)
+                val bodyIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.BODY)
+                val dateIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.DATE)
+                while (cursor.moveToNext() && items.size < 50) {
+                    val sender = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else "Unknown"
+                    val body = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
+                    val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else now
+                    if (body.isNotBlank()) {
+                        items.add(SmsItemDto(sender = sender.ifBlank { "Unknown" }, body = body, timestamp = date))
+                        if (date > maxTs) maxTs = date
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return
+        }
+
+        if (items.isEmpty()) return
+        if (repository.deliverSms(items)) {
+            settingsManager.setLastSyncedSmsTimestamp(maxTs)
+        }
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification(shortLabel: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        nm.notify(NOTIFICATION_ID, buildMinimalNotification(shortLabel))
+    }
+
+    /**
+     * Ultra-small, single-line, silent foreground notification (no status bar icon,
+     * no timestamp, no action-row bloat, hidden on lockscreen).
+     */
+    private fun buildMinimalNotification(shortLabel: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.presence_online)
+            .setContentTitle(shortLabel)
+            .setOngoing(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setOnlyAlertOnce(true)
+            .setLocalOnly(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
+            .setContentIntent(openIntent)
+            .build()
+    }
+
+    private fun createMinimalNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Gateway",
+            NotificationManager.IMPORTANCE_MIN
+        ).apply {
+            setShowBadge(false)
+            setSound(null, null)
+            enableLights(false)
+            enableVibration(false)
+            lockscreenVisibility = Notification.VISIBILITY_SECRET
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    companion object {
+        const val CHANNEL_ID = "epa_min_v2"
+        const val NOTIFICATION_ID = 1001
+        const val MAX_QUEUE_SIZE = 20
+        const val ACTION_START = "com.iot.simmanager.ACTION_START"
+        const val ACTION_STOP = "com.iot.simmanager.ACTION_STOP"
+        const val ACTION_SYNC_SMS = "com.iot.simmanager.ACTION_SYNC_SMS"
+        const val ACTION_WAKE_HOME = "com.iot.simmanager.ACTION_WAKE_HOME"
+        private const val WATCHDOG_WORK_NAME = "epa_gateway_watchdog"
+
+        private val _isServiceRunning = MutableStateFlow(false)
+        val isServiceRunning: StateFlow<Boolean> = _isServiceRunning.asStateFlow()
+
+        private val _isOnline = MutableStateFlow(false)
+        val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
+
+        private val _isPaused = MutableStateFlow(false)
+        val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
+
+        private val _activeTransport = MutableStateFlow("offline")
+        val activeTransport: StateFlow<String> = _activeTransport.asStateFlow()
+
+        private val _statusText = MutableStateFlow("Stopped")
+        val statusText: StateFlow<String> = _statusText.asStateFlow()
+
+        fun start(context: Context) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, BackgroundUssdService::class.java).apply { action = ACTION_START }
+            )
+        }
+
+        fun stop(context: Context) {
+            context.startService(
+                Intent(context, BackgroundUssdService::class.java).apply { action = ACTION_STOP }
+            )
+        }
+
+        fun triggerSmsSync(context: Context) {
+            if (!_isServiceRunning.value) return
+            context.startService(
+                Intent(context, BackgroundUssdService::class.java).apply { action = ACTION_SYNC_SMS }
+            )
+        }
+
+        fun triggerWakeHome(context: Context) {
+            context.startService(
+                Intent(context, BackgroundUssdService::class.java).apply { action = ACTION_WAKE_HOME }
+            )
+        }
+
+        fun scheduleWatchdog(context: Context) {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val req = PeriodicWorkRequestBuilder<UssdWatchdogWorker>(15, TimeUnit.MINUTES)
+                .setConstraints(constraints)
+                .build()
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                WATCHDOG_WORK_NAME,
+                ExistingPeriodicWorkPolicy.KEEP,
+                req
+            )
+        }
+
+        fun cancelWatchdog(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(WATCHDOG_WORK_NAME)
+        }
+    }
+}

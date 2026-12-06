@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">EPA Gateway</string>
+    <string name="accessibility_service_label">EPA USSD Automation</string>
+    <string name="accessibility_service_description">Reads and interacts with carrier USSD dialog windows only while a USSD command is actively running.</string>
+</resources>

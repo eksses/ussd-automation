@@ -1,0 +1,55 @@
+name: Go Backend CI
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "backends/go/**"
+      - ".github/workflows/go.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "backends/go/**"
+      - ".github/workflows/go.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./backends/go
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go 1.22
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: backends/go/go.mod
+
+      - name: Tidy modules & vet
+        run: |
+          go mod tidy
+          go vet ./...
+
+      - name: Build Linux amd64 static binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: go build -ldflags="-s -w" -o ../../dist/epa-gateway-linux-amd64 .
+
+      - name: Build Windows amd64 binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: go build -ldflags="-s -w" -o ../../dist/epa-gateway-windows-amd64.exe .
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: epa-gateway-go-binaries
+          path: dist/epa-gateway-*

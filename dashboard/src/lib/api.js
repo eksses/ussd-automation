@@ -1,0 +1,120 @@
+const TOKEN_KEY = 'epa_jwt';
+const BASE_KEY = 'epa_api_base';
+
+export function getApiBase() {
+  const saved = (localStorage.getItem(BASE_KEY) || '').trim();
+  if (saved) return saved.replace(/\/+$/, '');
+  const env = (import.meta.env.VITE_API_URL || '').trim();
+  if (env) return env.replace(/\/+$/, '');
+  return '';
+}
+
+export function setApiBase(url) {
+  const clean = String(url || '').trim().replace(/\/+$/, '');
+  if (clean) localStorage.setItem(BASE_KEY, clean);
+  else localStorage.removeItem(BASE_KEY);
+}
+
+export function getToken() {
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setToken(token) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+export function buildUiWsUrl(token) {
+  const base = getApiBase();
+  const origin = base || window.location.origin;
+  const u = new URL(origin);
+  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  u.pathname = '/ui';
+  u.search = `?token=${encodeURIComponent(token)}`;
+  return u.toString();
+}
+
+export function getPublicServerUrl() {
+  return getApiBase() || window.location.origin;
+}
+
+export class ApiError extends Error {
+  constructor(message, status, code, data) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.data = data;
+  }
+}
+
+export async function apiFetch(path, options = {}) {
+  const { method = 'GET', body, auth = true, headers: extra = {} } = options;
+  const headers = { Accept: 'application/json', ...extra };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (auth) {
+    const token = getToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+  }
+
+  let res;
+  try {
+    res = await fetch(`${getApiBase()}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new ApiError('Server unreachable', 0, 'NETWORK_ERROR', null);
+  }
+
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { message: text };
+  }
+
+  if (!res.ok) {
+    if (res.status === 401 && auth) {
+      setToken('');
+      window.dispatchEvent(new CustomEvent('epa:unauthorized'));
+    }
+    throw new ApiError(
+      data?.message || data?.error || `HTTP ${res.status}`,
+      res.status,
+      data?.error || 'REQUEST_FAILED',
+      data
+    );
+  }
+  return data;
+}
+
+export const api = {
+  health: () => apiFetch('/api/health', { auth: false }),
+  login: (username, password) =>
+    apiFetch('/api/login', { method: 'POST', body: { username, password }, auth: false }),
+  sync: () => apiFetch('/api/sync'),
+  deleteDevice: (id) => apiFetch(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getDeviceConfig: (id) => apiFetch(`/api/devices/${encodeURIComponent(id)}/config`),
+  saveDeviceConfig: (id, patch) =>
+    apiFetch(`/api/devices/${encodeURIComponent(id)}/config`, { method: 'PUT', body: patch }),
+  deviceAction: (id, action) =>
+    apiFetch(`/api/devices/${encodeURIComponent(id)}/actions`, { method: 'POST', body: { action } }),
+  trigger: (payload, idempotencyKey) =>
+    apiFetch('/api/trigger', {
+      method: 'POST',
+      body: payload,
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+    }),
+  getExecution: (id) => apiFetch(`/api/executions/${encodeURIComponent(id)}`),
+  cancelExecution: (id) =>
+    apiFetch(`/api/executions/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  verifyPayment: (payload) => apiFetch('/api/verify', { method: 'POST', body: payload }),
+  saveScript: (payload) => apiFetch('/api/scripts', { method: 'POST', body: payload }),
+  deleteScript: (id) => apiFetch(`/api/scripts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  saveMethod: (payload) => apiFetch('/api/methods', { method: 'POST', body: payload }),
+  deleteMethod: (ident) =>
+    apiFetch(`/api/methods/${encodeURIComponent(ident)}`, { method: 'DELETE' }),
+  testMethod: (payload) => apiFetch('/api/methods/test', { method: 'POST', body: payload }),
+};

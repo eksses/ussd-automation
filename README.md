@@ -1,158 +1,199 @@
-# IoT SIM Manager: Senior Engineering Masterclass & Roadmap
+# EPA Gateway — USSD & SMS Payment Automation (`v2.1`)
 
-Welcome to the definitive backend-driven Android background telecom project. This `README` serves as a master architecture guide, detailing *exactly* how the background engines interface with Android OS restrictions, how USSD APIs operate contextually, the app's current capabilities, and a roadmap for the future.
+Turn an always-charging Android phone into a reliable, unattended **USSD dialer** and **SMS payment verification gateway** — controllable from a clean, mobile-first web app (PWA) or simple REST API.
 
----
-
-## 🚀 Project Goals & Overview
-
-The central goal of **IoT SIM Manager** is to convert any cheap Android smartphone into a headless, physical "API Node." 
-
-By connecting thousands of Android devices continuously via persistent WebSockets, backend systems can trigger real-time physical carrier actions (such as checking balances, buying data packages, or sending network queries) entirely through background automation without *any* human interaction on the phone itself!
-
-### What Does the App Do Today?
-✅ **Dual-SIM Target Execution**: Executes USSD directly onto `SIM 1` or `SIM 2` utilizing Android's deep `SubscriptionManager`.
-✅ **Diagnostic Live UI**: Real-time status screens. App prompts automatically for rigorous permissions (Storage, SMS, Telephony, Networking, Notifications) before unlocking the engine. Deep-links directly to Accessibility overrides.
-✅ **Multi-Step DOM Crawling**: Can execute sequential menus automatically (e.g., dial, reply "1", reply "2", send).
-✅ **Automatic Sync Queue**: If the WebSocket drops due to carrier dead-zones, results pile into the internal Room database and fire to a webhook payload the minute data returns via a `WorkManager Watchdog`.
-✅ **Cloud Dashboard Simulation**: A completely bundled Node.js Master Server capable of targeting and commanding devices from an HTML dashboard.
+Built for zero-human operation after setup: the phone wakes itself, bypasses a non-PIN lock screen, returns to the home screen, dials multi-step USSD menus automatically, forwards payment SMS, and accepts **live remote configuration** from your dashboard.
 
 ---
 
-## 🏗 System Architecture (A to Z)
+## What's Inside
 
-The underlying Android codebase is formulated around modern *Clean Architecture* to isolate telecom quirks from business logic.
-
-### 1. Network & Sync Layer (Data)
-The system holds a permanent WebSocket tunnel (`WebSocketClient.kt`) to your central server. To tackle sudden battery-saving modes or network drops:
-* **The Room DB Queue**: Every executed USSD command saves its result to a local Room Database (`AppDatabase.kt`) instantly before attempting delivery.
-* **The Watchdog**: The `UssdWatchdogWorker.kt` (leveraging WorkManager) acts as a background Cron Job. It sweeps un-synced requests and attempts to POST them to the backend API (`BackendApi.kt`), guaranteeing *at-least-once delivery*.
-
-### 2. Dual Execution Engine (Domain -> Telecom)
-Running USSD codes in the background silently is incredibly challenging due to strict Android privacy security constraints. To guarantee success across all vendor OEMs (Samsung, Xiaomi, custom ROMs), we employ a *Dual Engine* strategy natively bypass limitations:
-
-#### Method A: Telephony API (Silent Execution)
-* **Handled by**: `TelephonyUssdExecutor.kt`
-* Android 8.0 introduced `TelephonyManager.sendUssdRequest()`. It executes the command without popping up the dialer UI and intercepts the raw string response directly via an OS callback!
-* **Caveat**: It is limited by strict carriers and sometimes struggles with infinitely chained multi-step requests on locked cell towers.
-
-#### Method B: Accessibility Service Engine (UI Scraper & Multi-Step Bot)
-* **Handled by**: `UssdAccessibilityService.kt`
-* When multi-step sequences fail via method A, the system physically opens the Android Dialer utilizing `Intent.ACTION_CALL`.
-* The Accessibility Service catches the `TYPE_WINDOW_STATE_CHANGED` event as the carrier dialog explodes onto the screen.
-* It parses the internal Android DOM `AccessibilityNodeInfo` tree to scrape text, locate input `EditText` boxes, inserts the next number securely driven from an `AccessibilityStateManager`, and physically forces an `ACTION_CLICK` on the "Send" DOM node.
-* It ultimately clicks "Cancel" / "OK" to dismiss the prompt back into the background.
-
-### 3. Foreground Resilience
-Because Android ruthlessly kills idle background tasks to preserve batteries, the `BackgroundUssdService.kt` operates brutally:
-* Projects itself as an ongoing **Foreground Service** notification.
-* Claims a **WakeLock** to disable the CPU from deep-sleeping during active sessions.
-* Relies on `BootReceiver.kt` to bind onto Android's `ACTION_BOOT_COMPLETED` intent—auto-starting the app immediately when power returns after a reboot.
-
----
-
-## 💻 Working Demonstration Backend
-
-You can't test an IoT network without an orchestrator. We have included a full **Node.js WebSocket + Express Web UI** backend located in the `backend-example/` folder!
-
-### Running the Example Backend
-1. Make sure you have [Node.js](https://nodejs.org) installed on your PC.
-2. Open a terminal inside `backend-example/`.
-3. Install dependencies: `npm install`
-4. Start the server: `npm start`
-5. Visit **`http://localhost:3000/ui`** on your browser to view the Dark Mode Command Center!
-
-### Connecting your Android Device
-1. Install your APK via standard GitHub actions or USB.
-2. Under "Backend WebSocket URL", put: `ws://YOUR_LOCAL_IP:3000/ws` *(Ensure device is on the same WiFi!).*
-3. Provide an "Authentication Token".
-4. Guarantee you press the dynamic deep-link buttons allowing A11y bindings. Tap **Start Foreground Engine**!
-
----
-
-## 📡 API Contract Specification
-
-When structuring the real backend for production orchestration, replicate these exact footprints.
-
-### 1. Payload Over WebSocket (Server -> Phone)
-```json
-{
-  "execution_id": "req-9812-fast",
-  "ussd_code": "*121#",
-  "steps": ["1", "5", "1"],
-  "timeout": 15000,
-  "sim_slot": 1
-}
-```
-* **execution_id**: Unique UUID to identify the callback sequence.
-* **sim_slot**: `0` targets SIM1. `1` targets SIM2.
-* **steps**: Array of inputs for successive menus. Array length indicates the iterations the AccessibilityService should scrape before finalizing.
-
-### 2. Device Response (Phone -> Server WebSocket)
-```json
-{
-  "execution_id": "req-9812-fast",
-  "status": "success",
-  "response": "Your account balance is: 450.50 Credits."
-}
+```text
+ussd-automation/
+├── android/            # Android agent app (Kotlin + Jetpack Compose, Android 8+)
+├── dashboard/          # Mobile-first Web PWA (React 19, Vite 6, Tailwind v4)
+├── api/                # Vercel serverless entry (wraps backends/node)
+├── backends/
+│   ├── node/           # Node.js 26 backend (Neon Postgres + MongoDB + JSON)
+│   ├── go/             # Go 1.22 static binary backend (Neon Postgres + JSON)
+│   └── rust/           # Rust Axum backend (MongoDB + ultra-low RAM)
+├── docs/
+│   └── PROTOCOL.md     # Complete EPA v2.1 API, WebSocket & webhook contract
+├── vercel.json         # Zero-config Vercel deploy config
+└── .env.example        # Shared environment variable template
 ```
 
+> **Node.js Version Policy:** This repository uses **Node.js 26 LTS (`26.x`) strictly** everywhere (`.nvmrc`, `.node-version`, `package.json` `engines`, Vercel Functions, and GitHub Actions).
+
 ---
 
-## 🛠 Developer Integration Guide
+## Backend Ranking & Which One to Choose
 
-The IoT SIM Manager platform is designed to be fully headless. You can orchestrate USSD sequences and verify payments programmatically using our REST and Webhook APIs.
+All three backends speak the **exact same `EPA v2.1` protocol** — the Android app and Web Dashboard work identically with every single one (including remote device config, remote actions, anti-spam rate limits, idempotency keys, SSRF webhook protection, and atomic payment verification).
 
-### 1. Triggering USSD Sequences
-Execute sequential carrier commands (e.g., Send Money, Buy Data) directly from your backend.
+| Rank | Backend | Databases | Best For | Memory | Real-Time WS | Serverless (Vercel) |
+| :---: | :--- | :--- | :--- | :---: | :---: | :---: |
+| **#1** | **Node.js 26** (`backends/node`) | **Neon Postgres**, **MongoDB**, JSON | Most users, **Vercel hosting**, fastest setup, all databases | ~45–80 MB | Yes (VPS) / Poll (Vercel) | **Yes (native)** |
+| **#2** | **Go 1.22** (`backends/go`) | **Neon Postgres**, JSON | Self-hosted **VPS / Raspberry Pi / Windows PC** with a single executable | ~12–25 MB | Yes (native) | No |
+| **#3** | **Rust** (`backends/rust`) | **MongoDB** | High-throughput Linux/Windows servers wanting **lowest RAM & strict memory safety** | ~6–15 MB | Yes (native) | No |
 
-**Endpoint**: `POST /api/trigger`
-**Auth**: `Authorization: Bearer <YOUR_API_KEY>`
+### Why Pick Each One?
 
-```json
-{
-  "device_id": "node_7fb12", 
-  "ussd_code": "*247#",
-  "steps": ["1", "017xxxxxxxx", "500", "1234"],
-  "variables": {
-    "RECIPIENT": "017xxxxxxxx",
-    "AMOUNT": "500"
-  }
-}
+- **#1 — Node.js 26 (`backends/node` + `api/`) — The All-Rounder (Recommended)**
+  - **Specialties:** Only backend supporting **all three storage drivers** out of the box — normalized **Neon Postgres** (`FOR UPDATE SKIP LOCKED` atomic queue claiming), **MongoDB**, and zero-config local **JSON** for quick local tests.
+  - **Best feature:** Deploys directly to **Vercel** (dashboard + API in one project) with awaited HMAC webhooks so serverless never drops callbacks. Also includes a built-in ReDoS regex guard for user-edited SMS rules.
+  - **Pick this if:** You want the easiest setup, free/cheap Vercel + Neon Postgres hosting, or full flexibility to switch databases with one env var.
+
+- **#2 — Go 1.22 (`backends/go`) — The Single-Binary Tank**
+  - **Specialties:** Compiles with `CGO_ENABLED=0` to **one tiny standalone file** (~10 MB) for Linux or Windows — no Node, no runtime, no `node_modules`. Supports **Neon Postgres** snapshot persistence (`epa_state_snapshots`) or plain **JSON**.
+  - **Best feature:** Drop the binary on a $4 VPS, old laptop, or Windows shop PC and run `./epa-gateway`. Handles persistent Android WebSockets effortlessly with minimal RAM and fast restarts.
+  - **Pick this if:** You run your own server/PC and want instant real-time WebSockets with zero runtime dependencies.
+
+- **#3 — Rust (`backends/rust`) — The Speed & Safety Specialist**
+  - **Specialties:** Built on **Axum 0.7 + Tokio + DashMap + MongoDB 3.1 (`rustls-tls`)** with zero garbage collector and zero `.unwrap()` panics in request paths.
+  - **Best feature:** Tiny, flat memory footprint (~10 MB) under heavy concurrent traffic, strict compile-time safety, and native TLS with no OpenSSL headaches.
+  - **Pick this if:** You already use **MongoDB** and run high-volume payment verification on a dedicated Linux or Windows server.
+
+---
+
+## Quick Start (5 Minutes)
+
+### Option A — Deploy Free on Vercel + Neon Postgres (Recommended)
+
+1. Push this repo to GitHub and import it in **Vercel**.
+2. Attach a **Neon Postgres** database (from Vercel Marketplace — sets `POSTGRES_URL` automatically) **or** paste a `MONGODB_URI`.
+3. Add these environment variables in Vercel Project Settings:
+   - `ADMIN_USERNAME` — Dashboard username (e.g. `admin`)
+   - `ADMIN_PASSWORD` — Strong password
+   - `JWT_SECRET` — Long random string (32+ chars)
+   - `API_KEY` — Key for your store/website calling `/api/verify` or `/api/trigger`
+   - `DEVICE_TOKEN` — Shared secret for your Android phone(s)
+   - `WEBHOOK_SECRET` — *(optional)* Enables `X-Gateway-Signature: sha256=...`
+4. Deploy! Vercel builds `dashboard/` and serves `/api/*` using **Node.js 26**.
+
+> On Vercel serverless, persistent WebSockets aren't available — the Android app and dashboard automatically switch to smart adaptive HTTP polling (`4s` active → `12s` idle → `25s` deep idle).
+
+### Option B — Run Locally or on a VPS (Node.js 26)
+
+```bash
+# Make sure Node.js 26 is active
+nvm use 26
+
+# Copy and edit environment variables
+cp .env.example .env
+
+# Install dependencies & build the Web PWA
+npm install
+npm --prefix dashboard install
+npm run build
+
+# Start HTTP + WebSocket gateway (serves dashboard on http://localhost:3000)
+npm start
 ```
 
-### 2. Payment Verification API
-Automate payment reconciliation by checking user-submitted transaction IDs against real-time gateway logs.
+> Local dev defaults to a safe JSON file store (`backends/node/data/db.json`) if no `POSTGRES_URL` or `MONGODB_URI` is set. Set either URI in `.env` (or `STORAGE_DRIVER=postgres|mongo|file`) to switch databases instantly.
 
-**Endpoint**: `POST /api/verify`
+### Option C — Run the Go Backend
 
-```json
-{
-  "trx_id": "8JANX9B2",
-  "amount": "1200.00"
-}
+```bash
+cd backends/go
+go mod tidy
+go build -o epa-gateway .
+
+# Optional: set POSTGRES_URL for Neon Postgres (otherwise saves to data/gateway.json)
+PORT=3000 ADMIN_PASSWORD=change-me JWT_SECRET=long-secret DEVICE_TOKEN=phone-secret ./epa-gateway
 ```
-**Response**: `200 OK` if the payment is valid and unclaimed.
 
-### 3. Real-time Webhooks
-Configured extraction rules automatically reach out to your external servers when a carrier message matches your regex logic.
+### Option D — Run the Rust Backend
 
-**Protocol**: HTTP POST (JSON)
-**Custom Header**: `X-Gateway-Event: payment.captured`
-
-```json
-{
-  "internal_id": "pay_981273x",
-  "status": "SUCCESS",
-  "method": "bkash",
-  "amount": "1200.00",
-  "trx_id": "9BJS92LK",
-  "sender": "017xxxxxxxx",
-  "timestamp": 1712839210000
-}
+```bash
+cd backends/rust
+cp .env.example .env
+# Edit .env and set MONGODB_URI, ADMIN_PASSWORD, JWT_SECRET, DEVICE_TOKEN
+cargo run --release
 ```
 
 ---
 
-## 🚧 Roadmap & Future Scaling Architecture
-...
+## Setting Up the Android Phone (24/7 Unattended Server)
+
+The Android app (`android/`) is designed for a **dedicated phone that stays plugged into a charger 24/7** — zero manual tapping after setup.
+
+1. **Install the APK** — Download from GitHub Actions (`Android CI` artifact) or open `android/` in Android Studio (JDK 17, Android 8.0 / API 26+).
+2. **Pair in 1 Tap** — In your Web Dashboard, open **Phones → Pair**, copy the `epa://setup?...` link, and paste it in the Android app (or tap the link directly on the phone).
+3. **Complete the Calm Setup Checklist** (inside the app):
+   - **Phone & Call** permission — lets the app dial USSD codes.
+   - **SMS** permission — reads incoming payment SMS.
+   - **Accessibility Service (`EPA Gateway`)** — reads & replies to multi-step USSD menus automatically.
+   - **Unrestricted Battery** — stops Android from freezing the background service.
+   - **Remove Lock Screen PIN / Pattern** *(swipe or "None")* — **critical for unattended multi-layer USSD!** Android security blocks apps from bypassing a PIN/password; with lock screen set to None/Swipe, EPA automatically wakes the screen, dismisses the keyguard, goes to the Home screen, dials every menu step, and dismisses the dialog when done.
+4. **Plug into a good charger** and tap **Start**.
+   - Notification is ultra-minimal (`IMPORTANCE_MIN`, tiny dot only — no sound, no vibration, no screen clutter).
+   - Keep the phone in a cool spot (the dashboard shows live **battery temperature in °C** and turns red at `45°C+`).
+
+> **Xiaomi / MIUI / Oppo / Vivo / Samsung tip:** Enable *Autostart* and *Display pop-up windows while running in the background* in Android App Info so the system never blocks screen wake during USSD.
+
+---
+
+## Using the Remote Controls & Dashboard
+
+The PWA is built mobile-first with safe-area notch/cutout support (`Install to Home Screen` works like a native app) and just **4 bottom tabs** + **Setup** gear:
+
+- **Home** — At-a-glance status tiles (phones online, unused payments, claimed total) + recent payments + quick dial shortcut.
+- **Phones** — Live battery, charging state, temperature (`°C`), signal, lock-screen readiness (`Open` vs `PIN`), SIM cards, **1-tap actions** (*Wake & Home*, *Sync SMS*, *Refresh SIMs*, *Pause/Resume*), **Pair Phone** link generator, and **Remote Config** (change transport mode, SIM slot, wake/home switches, SMS forwarding, remote logs, and all timing delays over the air — pushed immediately via WebSocket or applied on the phone's next heartbeat).
+- **Payments** — Filter by `Unused` / `Claimed` / `Expired`, search by TrxID/sender/method, export CSV, inspect raw SMS, and manually **Verify & Claim**.
+- **Run** — Switch between saved **Scripts** (supports `{{AMOUNT}}`, `{{PHONE}}`, `{{PIN}}`), direct **Dial** (multi-step USSD with live status & queued cancel button), and live **Feed** (USSD / SMS / debug logs).
+- **Setup** *(gear icon)* — Edit payment **Rules** with a live SMS regex tester, plus **API** keys and ready-to-copy `curl` examples.
+
+---
+
+## API Cheatsheet
+
+### Verify & Atomically Claim a Payment
+
+```bash
+curl -X POST https://your-gateway.vercel.app/api/verify \
+  -H "X-API-Key: YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"trx_id": "BK99X123", "amount": "500.00"}'
+```
+
+- `200` — Claimed (`UNUSED` → `CLAIMED`, exact integer math, impossible to double-claim)
+- `400` — Invalid or underpaid amount / missing `trx_id` & `sender_suffix`
+- `404` — Not found
+- `409` — Already claimed (`REJECT_ALREADY_CLAIMED`) or multiple matches (`REJECT_AMBIGUOUS`)
+- `410` — Expired (>48h old, `REJECT_EXPIRED`)
+
+### Trigger a Multi-Step USSD Command
+
+```bash
+curl -X POST https://your-gateway.vercel.app/api/trigger \
+  -H "X-API-Key: YOUR_API_KEY" \
+  -H "Idempotency-Key: order-88421" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "device_id": "phone-1",
+    "sim_slot": 0,
+    "ussd_code": "*247#",
+    "steps": ["1", "01711000000", "500"]
+  }'
+```
+
+Full API, remote config, WebSocket, error codes, and webhook signature docs live in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+
+---
+
+## Testing & Development
+
+```bash
+# Build Dashboard PWA
+npm run build
+
+# Run Node.js v2.1 API & reliability test suite
+npm test
+
+# Run dashboard in live Vite dev mode (proxies /api, /ws, /ui -> :3000)
+npm --prefix dashboard run dev
+```
+
+Built with zero mocked/fake payment or USSD responses — every status returned reflects real phone execution or real stored SMS data.

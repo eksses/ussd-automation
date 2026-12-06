@@ -2,9 +2,15 @@ name: Android CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
   pull_request:
-    branches: [ "main" ]
+    branches: ["main"]
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
   workflow_dispatch:
 
 jobs:
@@ -14,34 +20,35 @@ jobs:
       contents: write
 
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: set up JDK 17
-      uses: actions/setup-java@v4
-      with:
-        java-version: '17'
-        distribution: 'temurin'
-        cache: gradle
-        
-    - name: Setup Gradle
-      uses: gradle/actions/setup-gradle@v3
-      with:
-        gradle-version: '8.5'
-        
-    - name: Build with Gradle
-      run: gradle assembleDebug --no-daemon
+      - uses: actions/checkout@v4
 
-    - name: Upload APK Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: app-debug
-        path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
 
-    - name: Automatic Release
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: v1.0.${{ github.run_number }}
-        name: Release v1.0.${{ github.run_number }}
-        body: ${{ github.event.head_commit.message }}
-        files: app/build/outputs/apk/debug/app-debug.apk
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.5"
+          gradle-home-cache-cleanup: true
+
+      - name: Build Debug APK
+        working-directory: ./android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: epa-gateway-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Release APK (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-v2.1.${{ github.run_number }}
+          name: Android APK v2.1.${{ github.run_number }}
+          body: ${{ github.event.head_commit.message }}
+          files: android/app/build/outputs/apk/debug/app-debug.apk

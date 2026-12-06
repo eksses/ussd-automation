@@ -1,0 +1,859 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const WebSocket = require('ws');
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'epa-test-'));
+const dataFile = path.join(tmpDir, 'store.json');
+
+process.env.NODE_ENV = 'test';
+process.env.ADMIN_USERNAME = 'admin';
+process.env.ADMIN_PASSWORD = 'super-secret-password';
+process.env.JWT_SECRET = 'test-jwt-secret-32-bytes-minimum-ok';
+process.env.API_KEY = 'epa_test_api_key_real';
+process.env.DEVICE_TOKEN = 'dev_secret_token_xyz';
+process.env.WEBHOOK_SECRET = 'whsec_test_12345';
+process.env.DATA_FILE = dataFile;
+process.env.DISABLE_RATE_LIMIT = '1';
+delete process.env.POSTGRES_URL;
+delete process.env.NEON_DATABASE_URL;
+delete process.env.STORAGE_DRIVER;
+delete process.env.MONGODB_URI;
+delete process.env.DATABASE_URL;
+delete process.env.MONGO_URL;
+delete process.env.VERCEL;
+
+const { createStandaloneServer } = require('../server');
+const { FileStore } = require('../core/store');
+const { parseAmountToMinor, formatMinorAmount } = require('../core/extractor');
+
+async function jsonReq(baseUrl, urlPath, opts = {}) {
+  const headers = { Accept: 'application/json', ...(opts.headers || {}) };
+  if (opts.body !== undefined && typeof opts.body !== 'string') {
+    headers['Content-Type'] = 'application/json';
+  }
+  const res = await fetch(`${baseUrl}${urlPath}`, {
+    method: opts.method || 'GET',
+    headers,
+    body:
+      opts.body === undefined
+        ? undefined
+        : typeof opts.body === 'string'
+        ? opts.body
+        : JSON.stringify(opts.body),
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: res.status, json, text, headers: res.headers };
+}
+
+function waitForWsOpen(ws) {
+  return new Promise((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+    ws.once('unexpected-response', (_, res) => {
+      reject(new Error(`WS_HTTP_${res.statusCode}`));
+    });
+  });
+}
+
+function waitForEvent(queue, predicate, timeoutMs = 4000) {
+  const existing = queue.find(predicate);
+  if (existing) return Promise.resolve(existing);
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const timer = setInterval(() => {
+      const hit = queue.find(predicate);
+      if (hit) {
+        clearInterval(timer);
+        resolve(hit);
+      } else if (Date.now() - start > timeoutMs) {
+        clearInterval(timer);
+        reject(new Error('Timed out waiting for WS event'));
+      }
+    }, 25);
+  });
+}
+
+test('Minor-unit amount parsing & formatting', () => {
+  assert.equal(parseAmountToMinor('1,250.50'), 125050);
+  assert.equal(parseAmountToMinor('500'), 50000);
+  assert.equal(parseAmountToMinor('500.5'), 50050);
+  assert.equal(parseAmountToMinor('0'), null);
+  assert.equal(parseAmountToMinor('0.00'), null);
+  assert.equal(parseAmountToMinor('-10.00'), null);
+  assert.equal(parseAmountToMinor('abc'), null);
+  assert.equal(formatMinorAmount(125050), '1250.50');
+  assert.equal(formatMinorAmount(5), '0.05');
+});
+
+test('Full Unified EPA v2 end-to-end flow (REST + WS + HTTP Poll + Verify + HMAC Webhook)', async (t) => {
+  // Start local webhook receiver
+  const webhooksReceived = [];
+  const webhookServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      webhooksReceived.push({
+        event: req.headers['x-gateway-event'],
+        deliveryId: req.headers['x-gateway-delivery-id'],
+        signature: req.headers['x-gateway-signature'],
+        raw,
+        body: JSON.parse(raw),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"received":true}');
+    });
+  });
+  await new Promise((r) => webhookServer.listen(0, '127.0.0.1', r));
+  const whPort = webhookServer.address().port;
+  const webhookUrl = `http://127.0.0.1:${whPort}/hook`;
+
+  const store = new FileStore(dataFile);
+  await store.init();
+  const instance = createStandaloneServer({ getStore: async () => store });
+  await new Promise((r) => instance.server.listen(0, '127.0.0.1', r));
+  const port = instance.server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const wsBase = `ws://127.0.0.1:${port}`;
+
+  t.after(async () => {
+    await instance.close();
+    await new Promise((r) => webhookServer.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1. Health & Auth checks
+  const health = await jsonReq(baseUrl, '/api/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.json.ok, true);
+  assert.equal(health.json.engine, 'node');
+  assert.equal(health.json.realtime, 'websocket');
+
+  const unauth = await jsonReq(baseUrl, '/api/sync');
+  assert.equal(unauth.status, 401);
+
+  // Fake ek_live_* key MUST be rejected (old Rust bypass regression check)
+  const fakeKey = await jsonReq(baseUrl, '/api/payments', {
+    headers: { 'X-API-Key': 'ek_live_anything_fake' },
+  });
+  assert.equal(fakeKey.status, 401);
+
+  // Real API key succeeds
+  const realKey = await jsonReq(baseUrl, '/api/payments', {
+    headers: { 'X-API-Key': process.env.API_KEY },
+  });
+  assert.equal(realKey.status, 200);
+  assert.ok(Array.isArray(realKey.json));
+
+  // Wrong login rejected
+  const badLogin = await jsonReq(baseUrl, '/api/login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'wrong' },
+  });
+  assert.equal(badLogin.status, 401);
+
+  // Valid login yields JWT
+  const login = await jsonReq(baseUrl, '/api/login', {
+    method: 'POST',
+    body: { username: 'admin', password: process.env.ADMIN_PASSWORD },
+  });
+  assert.equal(login.status, 200);
+  assert.ok(login.json.token);
+  const authHeaders = { Authorization: `Bearer ${login.json.token}` };
+
+  // Malformed JSON returns clean 400 (never 500 stack trace)
+  const badJson = await jsonReq(baseUrl, '/api/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{not-valid-json',
+  });
+  assert.equal(badJson.status, 400);
+
+  // 2. Method validation & live server-side regex tester
+  const badWh = await jsonReq(baseUrl, '/api/methods', {
+    method: 'POST',
+    headers: authHeaders,
+    body: {
+      name: 'Bad',
+      identifier: 'bad_method',
+      webhook_url: 'javascript:alert(1)',
+      extractors: [{ field_name: 'amount', regex: '(\\d+)', group_index: 1 }],
+    },
+  });
+  assert.equal(badWh.status, 400);
+
+  const badRegex = await jsonReq(baseUrl, '/api/methods', {
+    method: 'POST',
+    headers: authHeaders,
+    body: {
+      name: 'BadRe',
+      identifier: 'bad_re',
+      extractors: [{ field_name: 'amount', regex: '[unclosed', group_index: 1 }],
+    },
+  });
+  assert.equal(badRegex.status, 400);
+
+  // Configure bkash webhook URL
+  const methodsRes = await jsonReq(baseUrl, '/api/methods', { headers: authHeaders });
+  const bkash = methodsRes.json.find((m) => m.identifier === 'bkash');
+  assert.ok(bkash, 'Default bkash method should be seeded');
+
+  const updateBkash = await jsonReq(baseUrl, '/api/methods', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { ...bkash, webhook_url: webhookUrl, active: true },
+  });
+  assert.equal(updateBkash.status, 200);
+  assert.equal(updateBkash.json.webhook_url, webhookUrl);
+
+  const testRegex = await jsonReq(baseUrl, '/api/methods/test', {
+    method: 'POST',
+    headers: authHeaders,
+    body: {
+      raw_text: 'You have received Tk 1,250.50 from 01712345678. TrxID BK9X12AB34.',
+      extractors: bkash.extractors,
+    },
+  });
+  assert.equal(testRegex.status, 200);
+  assert.equal(testRegex.json.would_capture_payment, true);
+  assert.equal(testRegex.json.fields.amount, '1,250.50');
+  assert.equal(testRegex.json.fields.trx_id, 'BK9X12AB34');
+
+  // 3. Device auth strictness (no secret leak into device_id)
+  const badDevHb = await jsonReq(baseUrl, '/api/device/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer wrong_token' },
+    body: {},
+  });
+  assert.equal(badDevHb.status, 401);
+
+  const noIdDevHb = await jsonReq(baseUrl, '/api/device/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.DEVICE_TOKEN}` },
+    body: {},
+  });
+  assert.equal(noIdDevHb.status, 200);
+  assert.match(noIdDevHb.json.device_id, /^device_[0-9a-f]{8}$/);
+  assert.ok(!noIdDevHb.json.device_id.includes(process.env.DEVICE_TOKEN));
+
+  // 4. WebSocket security & live lifecycle
+  const unauthUiWs = new WebSocket(`${wsBase}/ui`);
+  await assert.rejects(() => waitForWsOpen(unauthUiWs));
+
+  const uiEvents = [];
+  const uiWs = new WebSocket(`${wsBase}/ui?token=${encodeURIComponent(login.json.token)}`);
+  await waitForWsOpen(uiWs);
+  uiWs.on('message', (data) => uiEvents.push(JSON.parse(data.toString())));
+
+  const badDevWs = new WebSocket(`${wsBase}/ws`, {
+    headers: { Authorization: 'Bearer invalid', 'X-Device-Id': 'pixel-1' },
+  });
+  await assert.rejects(() => waitForWsOpen(badDevWs));
+
+  const devWs1 = new WebSocket(`${wsBase}/ws`, {
+    headers: {
+      Authorization: `Bearer ${process.env.DEVICE_TOKEN}`,
+      'X-Device-Id': 'pixel-ws-01',
+    },
+  });
+  const devMessages = [];
+  await waitForWsOpen(devWs1);
+  devWs1.on('message', (d) => devMessages.push(JSON.parse(d.toString())));
+
+  // Wait for online event and verify unreported telemetry is null (NOT fake 95/88)
+  const onlineEvt = await waitForEvent(
+    uiEvents,
+    (e) => e.type === 'DEVICE_STATUS' && e.device_id === 'pixel-ws-01' && e.status === 'online'
+  );
+  assert.equal(onlineEvt.device.battery_level, null);
+  assert.equal(onlineEvt.device.signal_level, null);
+
+  // Stale-socket reconnect guard: connect devWs2 for SAME device_id, then close devWs1
+  const devWs2 = new WebSocket(`${wsBase}/ws`, {
+    headers: {
+      Authorization: `Bearer ${process.env.DEVICE_TOKEN}`,
+      'X-Device-Id': 'pixel-ws-01',
+    },
+  });
+  await waitForWsOpen(devWs2);
+  devWs2.on('message', (d) => devMessages.push(JSON.parse(d.toString())));
+  devWs1.close();
+  await new Promise((r) => setTimeout(r, 120));
+
+  const devsAfterSwap = await jsonReq(baseUrl, '/api/devices', { headers: authHeaders });
+  const wsDev = devsAfterSwap.json.devices.find((d) => d.device_id === 'pixel-ws-01');
+  assert.equal(wsDev.status, 'online', 'Closing stale socket must NOT mark active device offline');
+
+  // Send real DEVICE_INFO with SIMs + battery
+  devWs2.send(
+    JSON.stringify({
+      type: 'DEVICE_INFO',
+      battery_level: 72,
+      is_charging: true,
+      signal_level: 3,
+      queue_size: 0,
+      model: 'Google Pixel 7',
+      sims: [{ slot: 0, carrier: 'Grameenphone', number: '01700000001' }],
+    })
+  );
+  await waitForEvent(uiEvents, (e) => e.type === 'DEVICE_SIMS' && e.device_id === 'pixel-ws-01');
+
+  // Trigger over WebSocket -> 200 DISPATCHED
+  const wsTrig = await jsonReq(baseUrl, '/api/trigger', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { device_id: 'pixel-ws-01', ussd_code: '*121#', sim_slot: 0 },
+  });
+  assert.equal(wsTrig.status, 200);
+  assert.equal(wsTrig.json.status, 'DISPATCHED');
+  assert.equal(wsTrig.json.delivery, 'websocket');
+  const wsExecId = wsTrig.json.execution_id;
+
+  // Device sends legacy USSD response format (without `type`)
+  devWs2.send(
+    JSON.stringify({
+      execution_id: wsExecId,
+      status: 'success',
+      response: 'Balance: Tk 42.50',
+    })
+  );
+  await waitForEvent(
+    uiEvents,
+    (e) => e.type === 'USSD_RESULT' && e.execution_id === wsExecId && e.status === 'success'
+  );
+
+  // 5. SMS ingestion, dedup, false-positive guard, single HMAC webhook
+  const smsBody =
+    'You have received Tk 1,250.50 from 01712345678. Fee Tk 0.00. Balance Tk 5,400.00. TrxID BK9X12AB34.';
+  const smsTs = Date.now();
+  const sms1 = await jsonReq(baseUrl, '/api/device/sms', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.DEVICE_TOKEN}`,
+      'X-Device-Id': 'pixel-ws-01',
+    },
+    body: {
+      messages: [
+        { sender: 'bKash', body: smsBody, timestamp: smsTs },
+        // Duplicate of exact same SMS in same batch
+        { sender: 'bKash', body: smsBody, timestamp: smsTs },
+        // False-positive guard: only matches 1 rule (amount word with no sender/TrxID)
+        { sender: 'Promo', body: 'You could have received Tk 500 bonus soon!', timestamp: smsTs + 1 },
+      ],
+    },
+  });
+  assert.equal(sms1.status, 200);
+  assert.equal(sms1.json.inserted, 2);
+  assert.equal(sms1.json.duplicates, 1);
+  assert.equal(sms1.json.payments_extracted, 1);
+
+  // Different timestamp copy of SAME TrxID must NOT create second payment or second webhook
+  const smsDupTrx = await jsonReq(baseUrl, '/api/device/sms', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.DEVICE_TOKEN}`,
+      'X-Device-Id': 'pixel-ws-01',
+    },
+    body: { sender: 'bKash', body: smsBody, timestamp: smsTs + 5000 },
+  });
+  assert.equal(smsDupTrx.status, 200);
+  assert.equal(smsDupTrx.json.payments_extracted, 0);
+
+  // Give async webhook dispatch a brief tick
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(webhooksReceived.length, 1, 'Webhook must fire exactly once per unique payment');
+  assert.equal(webhooksReceived[0].event, 'payment.captured');
+  assert.ok(webhooksReceived[0].deliveryId, 'Webhook must include X-Gateway-Delivery-Id');
+  assert.equal(webhooksReceived[0].body.amount, '1250.50');
+  const expectedSig =
+    'sha256=' +
+    crypto
+      .createHmac('sha256', process.env.WEBHOOK_SECRET)
+      .update(webhooksReceived[0].raw)
+      .digest('hex');
+  assert.equal(webhooksReceived[0].signature, expectedSig);
+
+  // 6. Payment verify edge cases & atomic claim
+  const vAmbig = await jsonReq(baseUrl, '/api/verify', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { amount: '100.00' },
+  });
+  assert.equal(vAmbig.status, 400);
+  assert.equal(vAmbig.json.error, 'REJECT_AMBIGUOUS');
+
+  const vZero = await jsonReq(baseUrl, '/api/verify', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { trx_id: 'BK9X12AB34', amount: '0' },
+  });
+  assert.equal(vZero.status, 400);
+  assert.equal(vZero.json.error, 'INVALID_AMOUNT');
+
+  // Regex injection attempt in sender_suffix must NOT match
+  const vRegex = await jsonReq(baseUrl, '/api/verify', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { sender_suffix: '.*', amount: '100.00' },
+  });
+  assert.equal(vRegex.status, 404);
+
+  const vUnder = await jsonReq(baseUrl, '/api/verify', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { trx_id: 'bk9x12ab34', amount: '1500.00' },
+  });
+  assert.equal(vUnder.status, 400);
+  assert.equal(vUnder.json.error, 'REJECT_UNDERPAID');
+
+  // Insert second UNUSED payment with same suffix `5678` to verify 409 ambiguity
+  await jsonReq(baseUrl, '/api/device/sms', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.DEVICE_TOKEN}`,
+      'X-Device-Id': 'pixel-ws-01',
+    },
+    body: {
+      sender: 'bKash',
+      body: 'You have received Tk 300.00 from 01812345678. TrxID BK9X99ZZ88.',
+      timestamp: smsTs + 10000,
+    },
+  });
+  const vMulti = await jsonReq(baseUrl, '/api/verify', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { sender_suffix: '5678', amount: '100.00' },
+  });
+  assert.equal(vMulti.status, 409);
+  assert.equal(vMulti.json.error, 'REJECT_AMBIGUOUS');
+
+  // Claim uniquely with trx_id (case-insensitive)
+  const vClaim = await jsonReq(baseUrl, '/api/verify', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { trx_id: 'bk9x12ab34', amount: '1,250.50' },
+  });
+  assert.equal(vClaim.status, 200);
+  assert.equal(vClaim.json.status, 'SUCCESS');
+  assert.equal(vClaim.json.payment.status, 'CLAIMED');
+
+  // Double-claim must fail with exact 409 REJECT_ALREADY_CLAIMED
+  const vAgain = await jsonReq(baseUrl, '/api/verify', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { trx_id: 'BK9X12AB34', amount: '1250.50' },
+  });
+  assert.equal(vAgain.status, 409);
+  assert.equal(vAgain.json.error, 'REJECT_ALREADY_CLAIMED');
+
+  // Expired payment (>48h old) must fail with exact 410 REJECT_EXPIRED
+  const oldTs = Date.now() - 50 * 60 * 60 * 1000;
+  await jsonReq(baseUrl, '/api/device/sms', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.DEVICE_TOKEN}`,
+      'X-Device-Id': 'pixel-ws-01',
+    },
+    body: {
+      sender: 'bKash',
+      body: 'You have received Tk 200.00 from 01911223344. TrxID BKOLD48H99.',
+      timestamp: oldTs,
+    },
+  });
+  const vExpired = await jsonReq(baseUrl, '/api/verify', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { trx_id: 'BKOLD48H99', amount: '200.00' },
+  });
+  assert.equal(vExpired.status, 410);
+  assert.equal(vExpired.json.error, 'REJECT_EXPIRED');
+
+  // 7. HTTP polling device lifecycle (Vercel dual-transport flow)
+  const httpDevHeaders = {
+    Authorization: `Bearer ${process.env.DEVICE_TOKEN}`,
+    'X-Device-Id': 'http-sim-02',
+  };
+  await jsonReq(baseUrl, '/api/device/heartbeat', {
+    method: 'POST',
+    headers: httpDevHeaders,
+    body: { battery_level: 88, is_charging: false },
+  });
+
+  const qTrig = await jsonReq(baseUrl, '/api/trigger', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { device_id: 'http-sim-02', ussd_code: '*121#', execution_method: 'TELEPHONY' },
+  });
+  assert.equal(qTrig.status, 202);
+  assert.equal(qTrig.json.status, 'QUEUED');
+  assert.equal(qTrig.json.delivery, 'http_poll');
+  const httpExecId = qTrig.json.execution_id;
+
+  const poll1 = await jsonReq(baseUrl, '/api/ussd/pending', { headers: httpDevHeaders });
+  assert.equal(poll1.status, 200);
+  assert.equal(poll1.json.length, 1);
+  assert.equal(poll1.json[0].execution_id, httpExecId);
+
+  // Second poll must not duplicate claimed command
+  const poll2 = await jsonReq(baseUrl, '/api/ussd/pending', { headers: httpDevHeaders });
+  assert.equal(poll2.status, 200);
+  assert.equal(poll2.json.length, 0);
+
+  // Post execution response over HTTP
+  const respPost = await jsonReq(baseUrl, '/api/ussd/response', {
+    method: 'POST',
+    headers: httpDevHeaders,
+    body: { execution_id: httpExecId, status: 'success', response: 'Main Bal: Tk 99.00' },
+  });
+  assert.equal(respPost.status, 200);
+
+  const execStatus = await jsonReq(baseUrl, `/api/executions/${httpExecId}`, {
+    headers: authHeaders,
+  });
+  assert.equal(execStatus.status, 200);
+  assert.equal(execStatus.json.status, 'success');
+  assert.equal(execStatus.json.final_response, 'Main Bal: Tk 99.00');
+
+  // Offline device rejected with 404
+  const offTrig = await jsonReq(baseUrl, '/api/trigger', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { device_id: 'never-seen-device', ussd_code: '*121#' },
+  });
+  assert.equal(offTrig.status, 404);
+  assert.equal(offTrig.json.error, 'DEVICE_OFFLINE');
+
+  // 8. Scripts CRUD + missing template variable rejection
+  const savedScript = await jsonReq(baseUrl, '/api/scripts', {
+    method: 'POST',
+    headers: authHeaders,
+    body: {
+      name: 'Test Flow',
+      ussd_code: '*247#',
+      steps: ['1', '{{RECIPIENT}}', '{{AMOUNT}}'],
+      success_pattern: 'ok',
+    },
+  });
+  assert.equal(savedScript.status, 201);
+  assert.ok(savedScript.json.id);
+
+  const missVar = await jsonReq(baseUrl, '/api/trigger', {
+    method: 'POST',
+    headers: authHeaders,
+    body: {
+      device_id: 'pixel-ws-01',
+      script_id: savedScript.json.id,
+      variables: { RECIPIENT: '01711111111' },
+    },
+  });
+  assert.equal(missVar.status, 400);
+  assert.equal(missVar.json.error, 'MISSING_VARIABLES');
+  assert.deepEqual(missVar.json.missing_variables, ['AMOUNT']);
+
+  // Delete created script
+  const delScript = await jsonReq(baseUrl, `/api/scripts/${savedScript.json.id}`, {
+    method: 'DELETE',
+    headers: authHeaders,
+  });
+  assert.equal(delScript.status, 200);
+
+  // 9. /api/sync snapshot contains all unified fields
+  const sync = await jsonReq(baseUrl, '/api/sync', { headers: authHeaders });
+  assert.equal(sync.status, 200);
+  assert.ok(Array.isArray(sync.json.devices));
+  assert.ok(Array.isArray(sync.json.payments));
+  assert.ok(Array.isArray(sync.json.scripts));
+  assert.ok(Array.isArray(sync.json.methods));
+  assert.ok(Array.isArray(sync.json.ussd_logs));
+  assert.ok(Array.isArray(sync.json.sms_logs));
+  assert.ok(Array.isArray(sync.json.device_logs));
+  assert.equal(sync.json.credentials.apiKeyConfigured, true);
+  assert.equal(sync.json.credentials.webhookSigningConfigured, true);
+  assert.equal(sync.json.credentials.deviceAuthConfigured, true);
+
+  // 10. v2.1 Remote device config (clamp + WS push + 403 cross-device check + HTTP heartbeat piggyback)
+  const wsCfgSave = await jsonReq(baseUrl, '/api/devices/pixel-ws-01/config', {
+    method: 'PUT',
+    headers: authHeaders,
+    body: {
+      transport_mode: 'WEBSOCKET',
+      auto_wake_and_home: true,
+      poll_active_ms: 9000,
+      poll_idle_ms: 5000,
+      poll_deep_ms: 4000,
+    },
+  });
+  assert.equal(wsCfgSave.status, 200);
+  assert.equal(wsCfgSave.json.delivery, 'websocket');
+  assert.ok(wsCfgSave.json.config.version >= 2);
+  assert.ok(wsCfgSave.json.config.poll_active_ms <= wsCfgSave.json.config.poll_idle_ms);
+  assert.ok(wsCfgSave.json.config.poll_idle_ms <= wsCfgSave.json.config.poll_deep_ms);
+
+  const wsCfgPush = await waitForEvent(devMessages, (m) => m.type === 'CONFIG_UPDATE');
+  assert.equal(wsCfgPush.config.version, wsCfgSave.json.config.version);
+
+  // Device reading its OWN config -> 200; reading ANOTHER device's config -> 403
+  const ownCfg = await jsonReq(baseUrl, '/api/devices/http-sim-02/config', {
+    headers: httpDevHeaders,
+  });
+  assert.equal(ownCfg.status, 200);
+  const crossCfg = await jsonReq(baseUrl, '/api/devices/pixel-ws-01/config', {
+    headers: httpDevHeaders,
+  });
+  assert.equal(crossCfg.status, 403);
+
+  // HTTP-poll device config + remote action piggybacked on heartbeat
+  const httpCfgSave = await jsonReq(baseUrl, '/api/devices/http-sim-02/config', {
+    method: 'PUT',
+    headers: authHeaders,
+    body: { sms_forward_enabled: false, paused: true },
+  });
+  assert.equal(httpCfgSave.status, 200);
+  assert.equal(httpCfgSave.json.delivery, 'next_heartbeat');
+
+  // Paused device rejects trigger with 409 DEVICE_PAUSED
+  const pausedTrig = await jsonReq(baseUrl, '/api/trigger', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { device_id: 'http-sim-02', ussd_code: '*121#' },
+  });
+  assert.equal(pausedTrig.status, 409);
+  assert.equal(pausedTrig.json.error, 'DEVICE_PAUSED');
+
+  // Unpause for remaining queue tests
+  await jsonReq(baseUrl, '/api/devices/http-sim-02/config', {
+    method: 'PUT',
+    headers: authHeaders,
+    body: { paused: false },
+  });
+
+  // Invalid action rejected
+  const badAct = await jsonReq(baseUrl, '/api/devices/http-sim-02/actions', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { action: 'format_phone' },
+  });
+  assert.equal(badAct.status, 400);
+
+  // Valid remote action queued for HTTP device & pushed live for WS device
+  const qAct = await jsonReq(baseUrl, '/api/devices/http-sim-02/actions', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { action: 'wake_home' },
+  });
+  assert.equal(qAct.status, 202);
+  assert.equal(qAct.json.delivery, 'next_heartbeat');
+
+  const wsAct = await jsonReq(baseUrl, '/api/devices/pixel-ws-01/actions', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { action: 'sync_sms' },
+  });
+  assert.equal(wsAct.status, 200);
+  assert.equal(wsAct.json.delivery, 'websocket');
+  await waitForEvent(devMessages, (m) => m.type === 'DEVICE_ACTION' && m.action === 'sync_sms');
+
+  // Heartbeat with stale config_version=0 returns config + drains queued action once
+  const hbStale = await jsonReq(baseUrl, '/api/device/heartbeat', {
+    method: 'POST',
+    headers: httpDevHeaders,
+    body: { battery_level: 95, is_charging: true, battery_temp_c: 31.4, is_device_secure: false, config_version: 0 },
+  });
+  assert.equal(hbStale.status, 200);
+  assert.ok(hbStale.json.config, 'Stale heartbeat should include piggybacked config');
+  assert.equal(hbStale.json.actions.length, 1);
+  assert.equal(hbStale.json.actions[0].action, 'wake_home');
+
+  // Next heartbeat with current config_version omits config & actions are empty
+  const hbFresh = await jsonReq(baseUrl, '/api/device/heartbeat', {
+    method: 'POST',
+    headers: httpDevHeaders,
+    body: { config_version: hbStale.json.config.version },
+  });
+  assert.equal(hbFresh.status, 200);
+  assert.equal(hbFresh.json.config, undefined);
+  assert.equal(hbFresh.json.actions.length, 0);
+
+  // 11. v2.1 Anti-spam guards: Idempotency-Key, 3s duplicate burst, max 15 steps, cancel, queue full (10)
+  const tooManySteps = await jsonReq(baseUrl, '/api/trigger', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { device_id: 'http-sim-02', ussd_code: '*247#', steps: Array(16).fill('1') },
+  });
+  assert.equal(tooManySteps.status, 400);
+  assert.equal(tooManySteps.json.error, 'TOO_MANY_STEPS');
+
+  const idempHeaders = { ...authHeaders, 'Idempotency-Key': 'order-unique-9001' };
+  const t1 = await jsonReq(baseUrl, '/api/trigger', {
+    method: 'POST',
+    headers: idempHeaders,
+    body: { device_id: 'http-sim-02', ussd_code: '*555#', steps: ['1'] },
+  });
+  assert.equal(t1.status, 202);
+  const t1Replay = await jsonReq(baseUrl, '/api/trigger', {
+    method: 'POST',
+    headers: idempHeaders,
+    body: { device_id: 'http-sim-02', ussd_code: '*555#', steps: ['1'] },
+  });
+  assert.equal(t1Replay.status, 202);
+  assert.equal(t1Replay.headers.get('x-idempotent-replay'), 'true');
+  assert.equal(t1Replay.json.execution_id, t1.json.execution_id);
+
+  // 3s duplicate burst rejected without Idempotency-Key
+  const tBurst = await jsonReq(baseUrl, '/api/trigger', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { device_id: 'http-sim-02', ussd_code: '*555#', steps: ['1'] },
+  });
+  assert.equal(tBurst.status, 409);
+  assert.equal(tBurst.json.error, 'DUPLICATE_BURST');
+
+  // Cancel queued command
+  const cancelRes = await jsonReq(baseUrl, `/api/executions/${t1.json.execution_id}/cancel`, {
+    method: 'POST',
+    headers: authHeaders,
+  });
+  assert.equal(cancelRes.status, 200);
+  const afterCancel = await jsonReq(baseUrl, `/api/executions/${t1.json.execution_id}`, {
+    headers: authHeaders,
+  });
+  assert.equal(afterCancel.json.status, 'cancelled');
+
+  // Fill device queue to 10 pending -> 11th returns 429 DEVICE_QUEUE_FULL
+  for (let i = 0; i < 10; i++) {
+    const q = await jsonReq(baseUrl, '/api/trigger', {
+      method: 'POST',
+      headers: authHeaders,
+      body: { device_id: 'http-sim-02', ussd_code: `*70${i}#`, allow_duplicate: true },
+    });
+    assert.equal(q.status, 202, `Queue item ${i} should succeed`);
+  }
+  const q11 = await jsonReq(baseUrl, '/api/trigger', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { device_id: 'http-sim-02', ussd_code: '*799#', allow_duplicate: true },
+  });
+  assert.equal(q11.status, 429);
+  assert.equal(q11.json.error, 'DEVICE_QUEUE_FULL');
+
+  // 12. v2.1 SSRF metadata block & ReDoS nested quantifier guard
+  const ssrfMeta = await jsonReq(baseUrl, '/api/methods', {
+    method: 'POST',
+    headers: authHeaders,
+    body: {
+      name: 'Meta',
+      identifier: 'ssrf_meta',
+      webhook_url: 'http://169.254.169.254/latest/meta-data/',
+      extractors: [{ field_name: 'amount', regex: '(\\d+)', group_index: 1 }],
+    },
+  });
+  assert.equal(ssrfMeta.status, 400);
+
+  const redos = await jsonReq(baseUrl, '/api/methods', {
+    method: 'POST',
+    headers: authHeaders,
+    body: {
+      name: 'ReDoS',
+      identifier: 'redos_test',
+      extractors: [{ field_name: 'amount', regex: '(a+)+b', group_index: 1 }],
+    },
+  });
+  assert.equal(redos.status, 400);
+
+  // 13. v2.1 Delete device
+  const delDev = await jsonReq(baseUrl, '/api/devices/http-sim-02', {
+    method: 'DELETE',
+    headers: authHeaders,
+  });
+  assert.equal(delDev.status, 200);
+  assert.equal(delDev.json.deleted, true);
+
+  devWs2.close();
+  uiWs.close();
+});
+
+test('Sliding-window rate limiter enforces 429 RATE_LIMITED with Retry-After', () => {
+  const { SlidingWindowLimiter } = require('../core/ratelimit');
+  const prev = process.env.DISABLE_RATE_LIMIT;
+  delete process.env.DISABLE_RATE_LIMIT;
+  try {
+    const lim = new SlidingWindowLimiter({ maxBuckets: 16 });
+    const now = Date.now();
+    assert.equal(lim.check('1.2.3.4', 2, 60_000, now).allowed, true);
+    assert.equal(lim.check('1.2.3.4', 2, 60_000, now + 10).allowed, true);
+    const third = lim.check('1.2.3.4', 2, 60_000, now + 20);
+    assert.equal(third.allowed, false);
+    assert.ok(third.retryAfterSec >= 1);
+  } finally {
+    if (prev !== undefined) process.env.DISABLE_RATE_LIMIT = prev;
+  }
+});
+
+test('Vercel serverless adapter fails closed with 503 when env vars or MONGODB_URI are missing', () => {
+  const probeScript = `
+    const http = require('node:http');
+    const app = require('./api/index.js');
+    const srv = http.createServer(app);
+    srv.listen(0, '127.0.0.1', async () => {
+      const base = 'http://127.0.0.1:' + srv.address().port;
+      const h = await fetch(base + '/api/health').then(async r => ({ s: r.status, b: await r.json() }));
+      const l = await fetch(base + '/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'pw' })
+      }).then(async r => ({ s: r.status, b: await r.json() }));
+      const sync = await fetch(base + '/api/sync', {
+        headers: l.b && l.b.token ? { Authorization: 'Bearer ' + l.b.token } : {}
+      }).then(async r => ({ s: r.status, b: await r.json() }));
+      srv.close(() => {
+        console.log(JSON.stringify({ h, l, sync }));
+      });
+    });
+  `;
+
+  // Case A: VERCEL=1 with NO auth env vars -> 503 AUTH_NOT_CONFIGURED
+  const outNoAuth = JSON.parse(
+    execFileSync(process.execPath, ['-e', probeScript], {
+      cwd: path.resolve(__dirname, '..', '..', '..'),
+      env: { PATH: process.env.PATH, VERCEL: '1' },
+      encoding: 'utf8',
+    })
+  );
+  assert.equal(outNoAuth.h.b.engine, 'vercel');
+  assert.equal(outNoAuth.h.b.realtime, 'polling');
+  assert.equal(outNoAuth.h.b.auth_configured, false);
+  assert.equal(outNoAuth.l.s, 503);
+  assert.equal(outNoAuth.l.b.error, 'AUTH_NOT_CONFIGURED');
+
+  // Case B: VERCEL=1 with auth env vars but NO MONGODB_URI -> login OK, /api/sync -> 503 STORAGE_NOT_CONFIGURED
+  const outNoDb = JSON.parse(
+    execFileSync(process.execPath, ['-e', probeScript], {
+      cwd: path.resolve(__dirname, '..', '..', '..'),
+      env: {
+        PATH: process.env.PATH,
+        VERCEL: '1',
+        ADMIN_PASSWORD: 'pw',
+        JWT_SECRET: 'secret-value-for-vercel-test-only',
+      },
+      encoding: 'utf8',
+    })
+  );
+  assert.equal(outNoDb.h.b.storage, 'unconfigured');
+  assert.equal(outNoDb.l.s, 200);
+  assert.equal(outNoDb.sync.s, 503);
+  assert.equal(outNoDb.sync.b.error, 'STORAGE_NOT_CONFIGURED');
+});
