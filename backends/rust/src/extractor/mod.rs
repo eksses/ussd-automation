@@ -222,7 +222,7 @@ pub async fn is_safe_resolved_webhook(url: &str) -> bool {
         Err(_) => return false,
     };
     let host = match parsed.host_str() {
-        Some(h) if !h.is_empty() => h.trim_matches(|c| c == '[' || c == ']'),
+        Some(h) if !h.is_empty() => h.trim_matches(|c| c == '[' || c == ']').to_string(),
         _ => return false,
     };
     if host.parse::<IpAddr>().is_ok() {
