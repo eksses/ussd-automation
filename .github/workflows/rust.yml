@@ -41,17 +41,21 @@ jobs:
             ~/.cargo/git
             backends/rust/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('backends/rust/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Check & build release
         working-directory: ./backends/rust
         shell: bash
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           set +e
-          cargo build --release --message-format=short > cargo-build.log 2>&1
+          cargo build --release --color=never --message-format=short > cargo-build.log 2>&1
           status=$?
           cat cargo-build.log
           if [ "$status" -ne 0 ]; then
-            grep -E 'error(\[E[0-9]+\])?:' cargo-build.log | head -n 15 | while IFS= read -r line; do
+            grep -E 'error(\[E[0-9]+\])?:' cargo-build.log | head -n 10 | while IFS= read -r line; do
               echo "::error title=rustc::$line"
             done
           fi
