@@ -9,35 +9,13 @@
         "app.js": {
           "maxDuration": 30
         }
-      },
-      "headers": [
-        {
-          "source": "/(.*)",
-          "headers": [
-            { "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate" }
-          ]
-        }
-      ]
+      }
     },
     "dashboard": {
       "root": "dashboard",
       "framework": "vite",
       "buildCommand": "npm run build",
-      "outputDirectory": "dist",
-      "rewrites": [
-        {
-          "source": "/((?!assets/|sw\\.js|workbox-.*|manifest\\.webmanifest|registerSW\\.js|icon\\.svg|favicon\\.svg|favicon\\.ico|pwa-.*\\.png).*)",
-          "destination": "/index.html"
-        }
-      ],
-      "headers": [
-        {
-          "source": "/(sw\\.js|registerSW\\.js|manifest\\.webmanifest)",
-          "headers": [
-            { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
-          ]
-        }
-      ]
+      "outputDirectory": "dist"
     }
   },
   "rewrites": [
@@ -55,6 +33,18 @@
     }
   ],
   "headers": [
+    {
+      "source": "/api/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate" }
+      ]
+    },
+    {
+      "source": "/(sw\\.js|registerSW\\.js|manifest\\.webmanifest)",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
+      ]
+    },
     {
       "source": "/(.*)",
       "headers": [
