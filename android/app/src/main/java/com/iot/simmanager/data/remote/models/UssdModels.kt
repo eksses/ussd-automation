@@ -121,7 +121,23 @@ data class HealthResponse(
     @SerializedName("engine") val engine: String? = null,
     @SerializedName("version") val version: String? = null,
     @SerializedName("realtime") val realtime: String? = null,
-    @SerializedName("storage") val storage: String? = null
+    @SerializedName("storage") val storage: String? = null,
+    @SerializedName("auth_configured") val authConfigured: Boolean? = null,
+    @SerializedName("device_auth_configured") val deviceAuthConfigured: Boolean? = null
+)
+
+data class DevicePingResponse(
+    @SerializedName("ok") val ok: Boolean = false,
+    @SerializedName("device_id") val deviceId: String? = null,
+    @SerializedName("engine") val engine: String? = null,
+    @SerializedName("realtime") val realtime: String? = null,
+    @SerializedName("storage") val storage: String? = null,
+    @SerializedName("server_time") val serverTime: Long? = null
+)
+
+data class ApiErrorBody(
+    @SerializedName("error") val error: String? = null,
+    @SerializedName("message") val message: String? = null
 )
 
 sealed class UssdExecutionResult {

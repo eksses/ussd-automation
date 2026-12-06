@@ -5,9 +5,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 /**
  * Accepts any server URL the user pastes:
  * - https://my-app.vercel.app
- * - http://192.168.1.10:3000
+ * - https://my-app.vercel.app/api/health
+ * - http://127.0.0.1:3000
  * - wss://gateway.example.com/ws
- * - ws://192.168.1.10:3000/ws
  * and derives normalized HTTP base URL and WebSocket /ws URL.
  */
 object GatewayUrlResolver {
@@ -23,11 +23,16 @@ object GatewayUrlResolver {
             else -> "https://$trimmed"
         }
         val parsed = withScheme.toHttpUrlOrNull() ?: return null
-        val cleanPath = parsed.encodedPath
-            .trimEnd('/')
-            .removeSuffix("/ws")
-            .removeSuffix("/api")
-            .trimEnd('/')
+        var cleanPath = parsed.encodedPath.trimEnd('/')
+        val apiIdx = cleanPath.indexOf("/api")
+        if (apiIdx >= 0 && (apiIdx + 4 == cleanPath.length || cleanPath[apiIdx + 4] == '/')) {
+            cleanPath = cleanPath.substring(0, apiIdx)
+        }
+        val wsIdx = cleanPath.indexOf("/ws")
+        if (wsIdx >= 0 && (wsIdx + 3 == cleanPath.length || cleanPath[wsIdx + 3] == '/')) {
+            cleanPath = cleanPath.substring(0, wsIdx)
+        }
+        cleanPath = cleanPath.trimEnd('/')
         val portPart = if ((parsed.scheme == "http" && parsed.port == 80) ||
             (parsed.scheme == "https" && parsed.port == 443)
         ) "" else ":${parsed.port}"
@@ -48,5 +53,19 @@ object GatewayUrlResolver {
         val httpBase = toHttpBase(raw) ?: return false
         val host = httpBase.toHttpUrlOrNull()?.host?.lowercase() ?: return false
         return host.endsWith(".vercel.app")
+    }
+
+    fun isVercelConsoleUrl(raw: String): Boolean {
+        val httpBase = toHttpBase(raw) ?: return false
+        val host = httpBase.toHttpUrlOrNull()?.host?.lowercase() ?: return false
+        return host == "vercel.com" || host == "www.vercel.com"
+    }
+
+    fun isCleartextNonLocal(raw: String): Boolean {
+        val httpBase = toHttpBase(raw) ?: return false
+        val parsed = httpBase.toHttpUrlOrNull() ?: return false
+        if (parsed.scheme != "http") return false
+        val host = parsed.host.lowercase()
+        return host != "localhost" && host != "127.0.0.1" && host != "10.0.2.2"
     }
 }

@@ -129,6 +129,8 @@ export const api = {
   retryPaymentWebhook: (id) =>
     apiFetch(`/api/payments/${encodeURIComponent(id)}/retry-webhook`, { method: 'POST' }),
   getAuditLogs: (limit = 100) => apiFetch(`/api/audit?limit=${encodeURIComponent(limit)}`),
+  getHits: (scope = 'all', limit = 120) =>
+    apiFetch(`/api/hits?scope=${encodeURIComponent(scope)}&limit=${encodeURIComponent(limit)}`),
   downloadPaymentsCsv: async (params = {}) => {
     const qs = new URLSearchParams();
     if (params.status && params.status !== 'ALL') qs.set('status', params.status);

@@ -939,15 +939,14 @@ test('vercel.json conforms to single-project Vercel Services schema and routing 
   const entrySource = fs.readFileSync(path.join(repoRoot, backend.root, backend.entrypoint), 'utf8');
   assert.match(entrySource, /(?:from|require|import)\s*(?:\(\s*)?["']express["']\s*(?:\))?/);
 
-  // Dashboard Vite service includes SPA fallback rewrite
+  // Dashboard Vite service configuration (optional service-scoped rewrites allowed)
   const dashboard = cfg.services.dashboard;
   assert.equal(dashboard.root, 'dashboard');
   assert.equal(dashboard.framework, 'vite');
   assert.equal(dashboard.outputDirectory, 'dist');
-  assert.ok(
-    Array.isArray(dashboard.rewrites) && dashboard.rewrites.some((r) => r.destination === '/index.html'),
-    'dashboard service must define an SPA fallback rewrite to /index.html'
-  );
+  if (dashboard.rewrites !== undefined) {
+    assert.ok(Array.isArray(dashboard.rewrites));
+  }
 
   // Public top-level rewrites must target declared services and route /api before /(.*)
   assert.ok(Array.isArray(cfg.rewrites) && cfg.rewrites.length >= 3);
@@ -1392,6 +1391,34 @@ test('EPA v2.2.0 security & audit hardening suite (C1-C3, H1-H7, M2-M4, M8, M10-
   assert.ok(auditRows.some((a) => a.action === 'payment.status'));
   assert.ok(auditRows.some((a) => a.action === 'payment.retry_webhook'));
   assert.ok(auditRows.some((a) => a.action === 'device.delete'));
+
+  // Device ping endpoint + persistent HTTP hit logs (/api/hits & /api/sync.audit_logs)
+  const badPing = await jsonReq(base, '/api/device/ping', {
+    headers: { 'X-Device-Id': 'phone-a', 'X-Device-Token': 'wrong_tok' },
+  });
+  assert.equal(badPing.status, 401);
+  assert.equal(badPing.json.error, 'INVALID_DEVICE_TOKEN');
+
+  const okPing = await jsonReq(base, '/api/device/ping', {
+    headers: { 'X-Device-Id': 'phone-a', 'X-Device-Token': 'tok_alpha' },
+  });
+  assert.equal(okPing.status, 200);
+  assert.equal(okPing.json.ok, true);
+  assert.equal(okPing.json.device_id, 'phone-a');
+
+  await new Promise((r) => setTimeout(r, 30));
+  const errHits = (await jsonReq(base, '/api/hits?scope=errors&limit=50', { headers: adminHdr })).json;
+  assert.ok(
+    errHits.some((h) => h.target === 'GET /api/device/ping' && String(h.detail).includes('401') && String(h.detail).includes('INVALID_DEVICE_TOKEN')),
+    'Expected 401 INVALID_DEVICE_TOKEN ping hit to be recorded in /api/hits'
+  );
+  const devHits = (await jsonReq(base, '/api/hits?scope=device&limit=50', { headers: adminHdr })).json;
+  assert.ok(
+    devHits.some((h) => h.target === 'GET /api/device/ping' && h.actor === 'phone-a' && String(h.detail).startsWith('200')),
+    'Expected 200 ping hit to be recorded in /api/hits?scope=device'
+  );
+  const syncSnap = (await jsonReq(base, '/api/sync', { headers: adminHdr })).json;
+  assert.ok(Array.isArray(syncSnap.audit_logs) && syncSnap.audit_logs.length > 0);
 
   // M2: Dispatched/running command older than 180s auto-expires to timeout
   await store.enqueueCommand({

@@ -60,8 +60,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.iot.simmanager.data.local.SettingsManager
+import com.iot.simmanager.data.remote.GatewayUrlResolver
 import com.iot.simmanager.data.remote.HttpGatewayClient
 import com.iot.simmanager.service.BackgroundUssdService
+import com.iot.simmanager.utils.AppLogger
 import com.iot.simmanager.utils.DeviceTelemetry
 import kotlinx.coroutines.launch
 
@@ -199,11 +201,27 @@ fun SettingsScreen(
 
             // Connection card
             CardBox {
+                val urlWarning = when {
+                    serverUrl.isBlank() -> null
+                    GatewayUrlResolver.isVercelConsoleUrl(serverUrl) ->
+                        "Use your live https://<app>.vercel.app URL, not vercel.com console"
+                    GatewayUrlResolver.isCleartextNonLocal(serverUrl) ->
+                        "Android blocks plain http:// — use https://"
+                    else -> null
+                }
                 OutlinedTextField(
                     value = serverUrl,
                     onValueChange = { serverUrl = it },
                     label = { Text("Server URL") },
-                    placeholder = { Text("https://app.vercel.app") },
+                    placeholder = { Text("https://your-app.vercel.app") },
+                    supportingText = {
+                        Text(
+                            urlWarning ?: "Same URL for Dashboard & API (single Vercel app)",
+                            fontSize = 11.sp,
+                            color = if (urlWarning != null) RedErr else Muted
+                        )
+                    },
+                    isError = urlWarning != null,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp)
@@ -221,7 +239,14 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = deviceToken,
                     onValueChange = { deviceToken = it },
-                    label = { Text("Token (optional)") },
+                    label = { Text("Device Token") },
+                    supportingText = {
+                        Text(
+                            "Required on Vercel / production (matches DEVICE_TOKEN)",
+                            fontSize = 11.sp,
+                            color = Muted
+                        )
+                    },
                     singleLine = true,
                     visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
@@ -238,54 +263,76 @@ fun SettingsScreen(
                     shape = RoundedCornerShape(10.dp)
                 )
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            if (testing) return@OutlinedButton
-                            testing = true
-                            bannerMsg = null
-                            scope.launch {
-                                val res = httpClient.fetchHealth(serverUrl)
+                OutlinedButton(
+                    onClick = {
+                        if (testing) return@OutlinedButton
+                        testing = true
+                        bannerMsg = null
+                        scope.launch {
+                            val trimmedUrl = serverUrl.trim()
+                            val trimmedId = deviceId.trim().ifBlank { "phone-1" }
+                            val trimmedTok = deviceToken.trim()
+                            val t0 = System.currentTimeMillis()
+                            val healthRes = httpClient.fetchHealth(trimmedUrl)
+                            val healthMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                            if (healthRes.isFailure) {
+                                val err = healthRes.exceptionOrNull()?.message ?: "Unreachable"
+                                AppLogger.e("SetupTest", "Health failed (${healthMs}ms): $err", localOnly = true)
                                 testing = false
-                                bannerMsg = res.fold(
-                                    onSuccess = { h ->
-                                        val mode = if (h.realtime == "polling") "Poll" else "WS"
-                                        true to "${h.engine ?: "ok"} · $mode · ${h.storage ?: "ok"}"
-                                    },
-                                    onFailure = { e -> false to (e.message ?: "Unreachable") }
-                                )
+                                bannerMsg = false to "Server unreachable: $err"
+                                return@launch
                             }
-                        },
-                        modifier = Modifier.height(42.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, BorderSoft)
-                    ) {
-                        if (testing) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Rounded.Link, null, modifier = Modifier.size(16.dp), tint = Ink)
+                            val h = healthRes.getOrThrow()
+                            val mode = if (h.realtime == "polling") "Poll" else "WS"
+                            val healthLine = "Server OK (${healthMs}ms): ${h.engine ?: "epa"} · $mode · ${h.storage ?: "db"}"
+
+                            val t1 = System.currentTimeMillis()
+                            val authRes = httpClient.testDeviceAuth(trimmedUrl, trimmedId, trimmedTok)
+                            val authMs = (System.currentTimeMillis() - t1).coerceAtLeast(0L)
+                            testing = false
+                            bannerMsg = authRes.fold(
+                                onSuccess = {
+                                    AppLogger.i("SetupTest", "$healthLine | Auth OK (${authMs}ms) id=$trimmedId", localOnly = true)
+                                    true to "$healthLine\nAuth OK (${authMs}ms) · id=$trimmedId"
+                                },
+                                onFailure = { e ->
+                                    val err = e.message ?: "Auth rejected"
+                                    val tokNote = if (h.deviceAuthConfigured == true && trimmedTok.isEmpty()) {
+                                        "\nServer requires DEVICE_TOKEN — paste it above."
+                                    } else ""
+                                    AppLogger.w("SetupTest", "$healthLine | Auth failed (${authMs}ms): $err", localOnly = true)
+                                    false to "$healthLine\nAuth failed: $err$tokNote"
+                                }
+                            )
                         }
-                        Spacer(Modifier.width(6.dp))
-                        Text("Test", color = Ink)
+                    },
+                    modifier = Modifier.fillMaxWidth().height(42.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, BorderSoft)
+                ) {
+                    if (testing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Rounded.Link, null, modifier = Modifier.size(16.dp), tint = Ink)
                     }
-                    bannerMsg?.let { (ok, msg) ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (ok) Color(0xFFECFDF5) else Color(0xFFFEF2F2),
-                            modifier = Modifier.weight(1f).height(42.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    msg,
-                                    fontSize = 12.sp,
-                                    color = if (ok) GreenOk else RedErr,
-                                    maxLines = 1
-                                )
-                            }
-                        }
+                    Spacer(Modifier.width(6.dp))
+                    Text("Test Connection & Token", color = Ink)
+                }
+                bannerMsg?.let { (ok, msg) ->
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (ok) Color(0xFFECFDF5) else Color(0xFFFEF2F2),
+                        border = BorderStroke(1.dp, if (ok) Color(0xFFA7F3D0) else Color(0xFFFECACA)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            msg,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            color = if (ok) GreenOk else RedErr,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        )
                     }
                 }
             }

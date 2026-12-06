@@ -39,7 +39,7 @@ export function Login() {
     health && (!health.auth_configured || health.storage === 'unconfigured');
 
   return (
-    <div className="min-h-[100dvh] bg-[#f4f6f8] flex flex-col items-center justify-center p-5 safe-top safe-bottom safe-x">
+    <div className="min-h-[100dvh] bg-[#f4f6f8] flex flex-col items-center justify-center safe-login">
       <div className="w-full max-w-sm">
         <div className="flex flex-col items-center mb-6">
           <div className="w-14 h-14 rounded-2xl bg-slate-900 text-white flex items-center justify-center shadow-sm mb-3">

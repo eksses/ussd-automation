@@ -12,6 +12,8 @@ import {
   MessageSquare,
   FileText,
   Activity,
+  Radio,
+  RefreshCw,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { extractTemplateVars, formatTime, isSensitiveVarName, makeIdempKey } from '../lib/format';
@@ -25,17 +27,38 @@ export function Run() {
   const initialTab = ['scripts', 'dial', 'feed'].includes(params.get('tab'))
     ? params.get('tab')
     : 'scripts';
+  const initialFeed = ['hits', 'ussd', 'sms', 'logs'].includes(params.get('feed'))
+    ? params.get('feed')
+    : 'hits';
 
   const [tab, setTab] = useState(initialTab);
-  const [feedTab, setFeedTab] = useState('ussd');
+  const [feedTab, setFeedTab] = useState(initialFeed);
+  const [hitFilter, setHitFilter] = useState('all'); // 'all' | 'device' | 'errors'
 
   const devices = useStore((s) => s.devices);
   const scripts = useStore((s) => s.scripts);
   const ussdLogs = useStore((s) => s.ussdLogs);
   const smsLogs = useStore((s) => s.smsLogs);
   const deviceLogs = useStore((s) => s.deviceLogs);
+  const auditLogs = useStore((s) => s.auditLogs);
+  const syncing = useStore((s) => s.syncing);
   const syncAll = useStore((s) => s.syncAll);
   const toast = useStore((s) => s.toast);
+
+  const httpHits = auditLogs.filter((r) => r.action === 'http.hit' || r.action === 'http.error');
+  const visibleHits = httpHits.filter((r) => {
+    if (hitFilter === 'errors') return r.action === 'http.error';
+    if (hitFilter === 'device') {
+      const t = String(r.target || '');
+      return (
+        r.role === 'device' ||
+        t.includes('/api/device/') ||
+        t.includes('/api/ussd/pending') ||
+        t.includes('/api/ussd/response')
+      );
+    }
+    return true;
+  });
 
   const onlineDevices = devices.filter((d) => d.status === 'online');
   const [deviceId, setDeviceId] = useState('');
@@ -73,6 +96,8 @@ export function Run() {
   useEffect(() => {
     const t = params.get('tab');
     if (t && ['scripts', 'dial', 'feed'].includes(t)) setTab(t);
+    const f = params.get('feed');
+    if (f && ['hits', 'ussd', 'sms', 'logs'].includes(f)) setFeedTab(f);
   }, [params]);
 
   // Poll execution status when waiting on an HTTP-polled or active run
@@ -460,30 +485,108 @@ export function Run() {
       {/* TAB 3: Live Feed */}
       {tab === 'feed' && (
         <div className="space-y-2.5">
-          <div className="flex gap-1.5">
-            {[
-              ['ussd', 'USSD', Activity, ussdLogs.length],
-              ['sms', 'SMS', MessageSquare, smsLogs.length],
-              ['logs', 'Logs', FileText, deviceLogs.length],
-            ].map(([id, label, Icon, count]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setFeedTab(id)}
-                className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border tap ${
-                  feedTab === id
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-600 border-slate-200'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{label}</span>
-                <span className="text-[10px] opacity-70">{count}</span>
-              </button>
-            ))}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
+              {[
+                ['hits', 'Hits', Radio, httpHits.length],
+                ['ussd', 'USSD', Activity, ussdLogs.length],
+                ['sms', 'SMS', MessageSquare, smsLogs.length],
+                ['logs', 'Device', FileText, deviceLogs.length],
+              ].map(([id, label, Icon, count]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setFeedTab(id)}
+                  className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border shrink-0 tap ${
+                    feedTab === id
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-200'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{label}</span>
+                  <span className="text-[10px] opacity-70">{count}</span>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => syncAll(false)}
+              title="Refresh logs"
+              className="h-8 w-8 rounded-lg border border-slate-200 bg-white text-slate-600 flex items-center justify-center shrink-0 tap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            </button>
           </div>
 
+          {feedTab === 'hits' && (
+            <div className="flex items-center gap-1.5">
+              {[
+                ['all', 'All'],
+                ['device', 'Phone hits'],
+                ['errors', 'Errors'],
+              ].map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setHitFilter(id)}
+                  className={`h-7 px-2.5 rounded-full text-[11px] font-medium border tap ${
+                    hitFilter === id
+                      ? 'bg-slate-800 text-white border-slate-800'
+                      : 'bg-slate-50 text-slate-500 border-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="card divide-y divide-slate-100 overflow-hidden">
+            {feedTab === 'hits' &&
+              (visibleHits.length === 0 ? (
+                <div className="p-6 text-center space-y-1">
+                  <div className="text-sm text-slate-400">No server hits recorded yet</div>
+                  <p className="text-[11px] text-slate-400">
+                    Phone heartbeats, auth rejections (401/403/503), SMS uploads, and API calls appear here automatically.
+                  </p>
+                </div>
+              ) : (
+                visibleHits.slice(0, 100).map((h) => {
+                  const statusNum = parseInt(String(h.detail || ''), 10) || 0;
+                  const isErr = h.action === 'http.error' || statusNum >= 400;
+                  const badgeCls =
+                    statusNum >= 500
+                      ? 'bg-rose-50 text-rose-700 border-rose-200'
+                      : statusNum >= 400 || isErr
+                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                      : 'bg-emerald-50 text-emerald-700 border-emerald-200';
+                  return (
+                    <div key={h.id} className="px-4 py-2.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-mono font-semibold text-slate-900 truncate">
+                          {h.target || '—'}
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border ${badgeCls}`}>
+                            {statusNum || (isErr ? 'ERR' : 'OK')}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            {formatTime(h.timestamp)}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-500">
+                        <span className="truncate">
+                          {h.actor || 'anon'} · {h.detail || ''}
+                        </span>
+                        {h.ip && <span className="text-[10px] text-slate-400 shrink-0">{h.ip}</span>}
+                      </div>
+                    </div>
+                  );
+                })
+              ))}
+
             {feedTab === 'ussd' &&
               (ussdLogs.length === 0 ? (
                 <EmptyFeed />
@@ -538,7 +641,12 @@ export function Run() {
 
             {feedTab === 'logs' &&
               (deviceLogs.length === 0 ? (
-                <EmptyFeed />
+                <div className="p-6 text-center space-y-1">
+                  <div className="text-sm text-slate-400">No device debug logs yet</div>
+                  <p className="text-[11px] text-slate-400">
+                    Enable &ldquo;Remote debug logs&rdquo; inside a phone&apos;s Config sheet or Android Setup to forward live log lines.
+                  </p>
+                </div>
               ) : (
                 deviceLogs.slice(0, 80).map((l) => (
                   <div key={l.id} className="px-4 py-2 flex items-start justify-between gap-2 text-xs">

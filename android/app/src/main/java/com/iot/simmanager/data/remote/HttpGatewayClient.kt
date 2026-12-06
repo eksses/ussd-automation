@@ -2,27 +2,41 @@ package com.iot.simmanager.data.remote
 
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import com.iot.simmanager.data.remote.models.ApiErrorBody
 import com.iot.simmanager.data.remote.models.DeviceInfoPayload
 import com.iot.simmanager.data.remote.models.DeviceLogPayload
+import com.iot.simmanager.data.remote.models.DevicePingResponse
 import com.iot.simmanager.data.remote.models.HealthResponse
 import com.iot.simmanager.data.remote.models.HeartbeatResponse
 import com.iot.simmanager.data.remote.models.SmsBatchHttpPayload
 import com.iot.simmanager.data.remote.models.SmsItemDto
 import com.iot.simmanager.data.remote.models.UssdRequest
 import com.iot.simmanager.data.remote.models.UssdResponsePayload
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import javax.inject.Inject
 import javax.inject.Singleton
+import javax.net.ssl.SSLException
+
+class GatewayHttpException(
+    val httpCode: Int?,
+    val errorCode: String?,
+    message: String,
+    cause: Throwable? = null
+) : RuntimeException(message, cause)
 
 /**
- * Dynamic REST gateway client for Unified EPA Protocol v2.1.
- * Piggybacks remote device config & actions inside heartbeat responses so Vercel
- * serverless HTTP-polling phones stay remotely configurable with zero extra requests.
+ * Dynamic REST gateway client for Unified EPA Protocol v2.2.
+ * Parses structured JSON error codes/messages and formats network failures so the
+ * Android UI can show actionable connection diagnostics instead of bare "Connecting".
  */
 @Singleton
 class HttpGatewayClient @Inject constructor(
@@ -42,10 +56,95 @@ class HttpGatewayClient @Inject constructor(
         return this
     }
 
+    private fun parseHttpFailure(code: Int, rawBody: String): GatewayHttpException {
+        val trimmed = rawBody.trim()
+        if (trimmed.startsWith("<!doctype", ignoreCase = true) ||
+            trimmed.startsWith("<html", ignoreCase = true)
+        ) {
+            val hint = when (code) {
+                401, 403 -> "HTML response — disable Vercel Deployment Protection on this URL"
+                404 -> "HTML 404 — check Server URL (use your *.vercel.app root URL)"
+                else -> "Server returned HTML instead of JSON — check Server URL"
+            }
+            return GatewayHttpException(code, "HTML_RESPONSE", "HTTP $code: $hint")
+        }
+        val parsed = runCatching { gson.fromJson(trimmed, ApiErrorBody::class.java) }.getOrNull()
+        val errCode = parsed?.error?.trim()?.takeIf { it.isNotEmpty() }
+        val apiMsg = parsed?.message?.trim()?.takeIf { it.isNotEmpty() }
+        val hint = when {
+            code == 401 -> "Set matching DEVICE_TOKEN in Setup"
+            code == 403 -> "Check Phone ID matches token binding"
+            code == 404 -> "Route missing — check Server URL"
+            code == 429 -> "Rate limited — waiting before retry"
+            code == 503 && errCode == "DEVICE_AUTH_NOT_CONFIGURED" -> "Set DEVICE_TOKEN on server"
+            code == 503 && errCode == "STORAGE_NOT_CONFIGURED" -> "Configure Postgres/MongoDB on server"
+            else -> null
+        }
+        val summary = buildString {
+            append("HTTP ").append(code)
+            if (errCode != null) append(" ").append(errCode)
+            if (apiMsg != null) {
+                append(": ").append(apiMsg)
+            } else if (trimmed.isNotEmpty() && errCode == null) {
+                append(": ").append(trimmed.take(120))
+            }
+            if (hint != null && (apiMsg == null || !apiMsg.contains(hint, ignoreCase = true))) {
+                append(" (").append(hint).append(")")
+            }
+        }
+        return GatewayHttpException(code, errCode, summary)
+    }
+
+    private fun wrapNetworkError(t: Throwable): GatewayHttpException {
+        if (t is GatewayHttpException) return t
+        val msg = t.message.orEmpty()
+        val friendly = when {
+            msg.contains("CLEARTEXT", ignoreCase = true) ->
+                "Cleartext HTTP blocked by Android — use https://"
+            t is UnknownHostException ->
+                "DNS failed — check internet connection or Server URL"
+            t is SocketTimeoutException ->
+                "Connection timed out — server did not respond in time"
+            t is SSLException ->
+                "TLS/SSL error: ${msg.ifBlank { t.javaClass.simpleName }}"
+            t is ConnectException ->
+                "Connection refused — server unreachable"
+            else -> msg.ifBlank { t.javaClass.simpleName }
+        }
+        return GatewayHttpException(null, t.javaClass.simpleName, friendly, t)
+    }
+
+    private inline fun <T> runGatewayCall(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(wrapNetworkError(t))
+        }
+
+    private fun validateBase(serverUrl: String): String {
+        if (GatewayUrlResolver.isVercelConsoleUrl(serverUrl)) {
+            throw GatewayHttpException(
+                null,
+                "INVALID_URL",
+                "Do not use vercel.com console URL — use your https://<app>.vercel.app URL"
+            )
+        }
+        if (GatewayUrlResolver.isCleartextNonLocal(serverUrl)) {
+            throw GatewayHttpException(
+                null,
+                "CLEARTEXT_HTTP",
+                "Use https:// (Android blocks plain http:// for non-local hosts)"
+            )
+        }
+        return GatewayUrlResolver.toHttpBase(serverUrl)
+            ?: throw GatewayHttpException(null, "INVALID_URL", "Invalid Server URL")
+    }
+
     suspend fun fetchHealth(serverUrl: String): Result<HealthResponse> = withContext(Dispatchers.IO) {
-        val base = GatewayUrlResolver.toHttpBase(serverUrl)
-            ?: return@withContext Result.failure(IllegalArgumentException("Invalid server URL"))
-        runCatching {
+        runGatewayCall {
+            val base = validateBase(serverUrl)
             val req = Request.Builder()
                 .url("$base/api/health")
                 .header("Accept", "application/json")
@@ -53,8 +152,58 @@ class HttpGatewayClient @Inject constructor(
                 .build()
             okHttpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error("HTTP ${resp.code}: ${body.take(160)}")
+                if (!resp.isSuccessful) throw parseHttpFailure(resp.code, body)
+                val trimmed = body.trim()
+                if (trimmed.startsWith("<!doctype", ignoreCase = true) ||
+                    trimmed.startsWith("<html", ignoreCase = true)
+                ) {
+                    throw GatewayHttpException(
+                        resp.code,
+                        "HTML_RESPONSE",
+                        "GET /api/health returned HTML instead of JSON — check Server URL"
+                    )
+                }
                 gson.fromJson(body, HealthResponse::class.java) ?: HealthResponse(ok = true)
+            }
+        }
+    }
+
+    /**
+     * Verifies DEVICE_TOKEN + X-Device-Id authentication without mutating state.
+     * Calls GET /api/device/ping and falls back to GET /api/ussd/pending if 404 (Go/Rust).
+     */
+    suspend fun testDeviceAuth(
+        serverUrl: String,
+        deviceId: String,
+        deviceToken: String
+    ): Result<DevicePingResponse> = withContext(Dispatchers.IO) {
+        runGatewayCall {
+            val base = validateBase(serverUrl)
+            val pingReq = Request.Builder()
+                .url("$base/api/device/ping")
+                .withDeviceHeaders(deviceId, deviceToken)
+                .get()
+                .build()
+            okHttpClient.newCall(pingReq).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    return@runGatewayCall runCatching {
+                        gson.fromJson(body, DevicePingResponse::class.java)
+                    }.getOrNull() ?: DevicePingResponse(ok = true, deviceId = deviceId)
+                }
+                if (resp.code != 404) {
+                    throw parseHttpFailure(resp.code, body)
+                }
+            }
+            val fallbackReq = Request.Builder()
+                .url("$base/api/ussd/pending")
+                .withDeviceHeaders(deviceId, deviceToken)
+                .get()
+                .build()
+            okHttpClient.newCall(fallbackReq).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw parseHttpFailure(resp.code, body)
+                DevicePingResponse(ok = true, deviceId = deviceId)
             }
         }
     }
@@ -65,9 +214,8 @@ class HttpGatewayClient @Inject constructor(
         deviceToken: String,
         info: DeviceInfoPayload
     ): Result<HeartbeatResponse> = withContext(Dispatchers.IO) {
-        val base = GatewayUrlResolver.toHttpBase(serverUrl)
-            ?: return@withContext Result.failure(IllegalArgumentException("Invalid server URL"))
-        runCatching {
+        runGatewayCall {
+            val base = validateBase(serverUrl)
             val body = gson.toJson(info).toRequestBody(jsonMedia)
             val req = Request.Builder()
                 .url("$base/api/device/heartbeat")
@@ -76,7 +224,7 @@ class HttpGatewayClient @Inject constructor(
                 .build()
             okHttpClient.newCall(req).execute().use { resp ->
                 val respBody = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error("Heartbeat HTTP ${resp.code}")
+                if (!resp.isSuccessful) throw parseHttpFailure(resp.code, respBody)
                 runCatching { gson.fromJson(respBody, HeartbeatResponse::class.java) }.getOrNull()
                     ?: HeartbeatResponse(ok = true)
             }
@@ -88,9 +236,8 @@ class HttpGatewayClient @Inject constructor(
         deviceId: String,
         deviceToken: String
     ): Result<List<UssdRequest>> = withContext(Dispatchers.IO) {
-        val base = GatewayUrlResolver.toHttpBase(serverUrl)
-            ?: return@withContext Result.failure(IllegalArgumentException("Invalid server URL"))
-        runCatching {
+        runGatewayCall {
+            val base = validateBase(serverUrl)
             val req = Request.Builder()
                 .url("$base/api/ussd/pending")
                 .withDeviceHeaders(deviceId, deviceToken)
@@ -98,7 +245,17 @@ class HttpGatewayClient @Inject constructor(
                 .build()
             okHttpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error("Poll HTTP ${resp.code}: ${body.take(120)}")
+                if (!resp.isSuccessful) throw parseHttpFailure(resp.code, body)
+                val trimmed = body.trim()
+                if (trimmed.startsWith("<!doctype", ignoreCase = true) ||
+                    trimmed.startsWith("<html", ignoreCase = true)
+                ) {
+                    throw GatewayHttpException(
+                        resp.code,
+                        "HTML_RESPONSE",
+                        "GET /api/ussd/pending returned HTML — check Server URL"
+                    )
+                }
                 val parsed: List<UssdRequest>? = gson.fromJson(body, requestListType)
                 parsed.orEmpty().filter { it.executionId.isNotBlank() && it.ussdCode.isNotBlank() }
             }
