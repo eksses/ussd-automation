@@ -9,7 +9,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class ActiveUssdSession(
     val executionId: String,
@@ -21,8 +23,13 @@ data class ActiveUssdSession(
     val stepCooldownMs: Long,
     val stepInputDelayMs: Long,
     val settlingDelayMs: Long,
+    val perStepTimeoutMs: Long = 22_000L,
+    val sensitiveIndices: Set<Int> = emptySet(),
     val startedAtMs: Long = System.currentTimeMillis(),
     val stepIndex: AtomicInteger = AtomicInteger(0),
+    val dialDispatched: AtomicBoolean = AtomicBoolean(false),
+    val isCancelled: AtomicBoolean = AtomicBoolean(false),
+    val lastProgressAtMs: AtomicLong = AtomicLong(System.currentTimeMillis()),
     val completion: CompletableDeferred<UssdExecutionResult> = CompletableDeferred(),
     val onStepProgress: ((String) -> Unit)? = null
 )
@@ -65,10 +72,23 @@ object AccessibilityStateManager {
     }
 
     fun beginSession(session: ActiveUssdSession) {
-        activeSession?.completion?.complete(
-            UssdExecutionResult.Failure("Superseded by a newer USSD session", "failed")
-        )
+        val prev = activeSession
+        if (prev != null && !prev.completion.isCompleted) {
+            prev.isCancelled.set(true)
+            prev.completion.complete(
+                UssdExecutionResult.Failure("Superseded by a newer USSD session", "failed")
+            )
+        }
         activeSession = session
+        getService()?.startSessionWatcher(session)
+    }
+
+    fun markDialDispatched(executionId: String) {
+        val current = activeSession ?: return
+        if (current.executionId == executionId) {
+            current.dialDispatched.set(true)
+            current.lastProgressAtMs.set(System.currentTimeMillis())
+        }
     }
 
     fun completeSession(executionId: String, result: UssdExecutionResult) {
@@ -76,13 +96,27 @@ object AccessibilityStateManager {
         if (current.executionId == executionId) {
             current.completion.complete(result)
             activeSession = null
+            getService()?.stopSessionWatcher()
         }
+    }
+
+    fun cancelActiveSession(reason: String = "Force-closed by operator"): String? {
+        val current = activeSession ?: return null
+        current.isCancelled.set(true)
+        current.completion.complete(UssdExecutionResult.Failure(reason, "cancelled"))
+        activeSession = null
+        getService()?.let { svc ->
+            svc.stopSessionWatcher()
+            svc.forceDismissUssdDialogAsync()
+        }
+        return current.executionId
     }
 
     fun clearSession(executionId: String) {
         val current = activeSession ?: return
         if (current.executionId == executionId) {
             activeSession = null
+            getService()?.stopSessionWatcher()
         }
     }
 }

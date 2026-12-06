@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   FileCode2,
   KeyRound,
@@ -13,6 +14,8 @@ import {
   CheckCircle2,
   ShieldAlert,
   RefreshCw,
+  ChevronRight,
+  Radio,
   X,
 } from 'lucide-react';
 import { api, getPublicServerUrl } from '../lib/api';
@@ -22,6 +25,7 @@ import { Sheet } from './common/Sheet';
 import { ConfirmSheet } from './common/ConfirmSheet';
 
 export function Setup() {
+  const navigate = useNavigate();
   const [tab, setTab] = useState('rules');
   const methods = useStore((s) => s.methods);
   const credentials = useStore((s) => s.credentials);
@@ -166,6 +170,26 @@ export function Setup() {
 
   return (
     <div className="space-y-4">
+      {/* Deep link card to technical System Logs (HTTP hits, device debug logs, audit) */}
+      <button
+        type="button"
+        onClick={() => navigate('/logs')}
+        className="w-full card px-4 py-3 flex items-center justify-between gap-3 text-left hover:border-slate-300 tap"
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="w-9 h-9 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+            <Radio className="w-4 h-4" />
+          </span>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-slate-900">System Logs &amp; Diagnostics</div>
+            <div className="text-xs text-slate-500 truncate">
+              Server HTTP hits, phone debug logs &amp; audit events
+            </div>
+          </div>
+        </div>
+        <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+      </button>
+
       <div className="flex items-center justify-between gap-2">
         <div className="grid grid-cols-3 gap-1 bg-white border border-slate-200 p-1 rounded-xl">
           {[

@@ -1438,4 +1438,124 @@ test('EPA v2.2.0 security & audit hardening suite (C1-C3, H1-H7, M2-M4, M8, M10-
   await store.expireStaleCommands('phone-a');
   assert.equal(staleCmd.status, 'timeout');
   assert.equal(staleCmd.payload.steps[1], '••••');
+
+  // Force-close running USSD (signals phone via X-EPA-Action), delete execution, and clear queue
+  await store.enqueueCommand({
+    executionId: 'exec_running_fc_1',
+    deviceId: 'phone-a',
+    payload: { execution_id: 'exec_running_fc_1', ussd_code: '*247#', steps: ['1'] },
+    delivery: 'http_poll',
+    status: 'running',
+  });
+  await store.enqueueCommand({
+    executionId: 'exec_queued_clr_1',
+    deviceId: 'phone-a',
+    payload: { execution_id: 'exec_queued_clr_1', ussd_code: '*121#', steps: [] },
+    delivery: 'http_poll',
+    status: 'queued',
+  });
+  const activeList = (await jsonReq(base, '/api/executions', { headers: adminHdr })).json;
+  assert.equal(activeList.length, 2);
+
+  // Non-force cancel on running still returns 409
+  const nonForce = await jsonReq(base, '/api/executions/exec_running_fc_1/cancel', {
+    method: 'POST',
+    headers: adminHdr,
+  });
+  assert.equal(nonForce.status, 409);
+
+  // Force-close cancels running execution and queues cancel_ussd header for next /api/ussd/pending poll
+  const fcRes = await jsonReq(base, '/api/executions/exec_running_fc_1/cancel', {
+    method: 'POST',
+    headers: adminHdr,
+    body: { force: true },
+  });
+  assert.equal(fcRes.status, 200);
+  assert.equal(fcRes.json.status, 'cancelled');
+  assert.equal(fcRes.json.signaled_device, true);
+
+  const pollHdrResp = await fetch(`${base}/api/ussd/pending`, {
+    headers: { 'X-Device-Id': 'phone-a', 'X-Device-Token': 'tok_alpha' },
+  });
+  assert.equal(pollHdrResp.status, 200);
+  assert.equal(pollHdrResp.headers.get('x-epa-action'), 'cancel_ussd');
+
+  // Purge/delete single execution removes both command & logs
+  const purgeExecRes = await jsonReq(base, '/api/executions/exec_running_fc_1?purge=1', {
+    method: 'DELETE',
+    headers: adminHdr,
+  });
+  assert.equal(purgeExecRes.status, 200);
+  assert.equal(purgeExecRes.json.deleted, true);
+  const afterDel = await jsonReq(base, '/api/executions/exec_running_fc_1', { headers: adminHdr });
+  assert.equal(afterDel.status, 404);
+
+  // Clear remaining active queue (with purge)
+  const clrRes = await jsonReq(base, '/api/executions/clear', {
+    method: 'POST',
+    headers: adminHdr,
+    body: { device_id: 'phone-a', purge: true },
+  });
+  assert.equal(clrRes.status, 200);
+  assert.equal(clrRes.json.cleared, 1);
+  const activeAfter = (await jsonReq(base, '/api/executions', { headers: adminHdr })).json;
+  assert.equal(activeAfter.length, 0);
+
+  // Full SMS box backfill, newest-first sorting, search/pagination, sync_all_sms action & delete
+  const syncAllAct = await jsonReq(base, '/api/devices/phone-a/actions', {
+    method: 'POST',
+    headers: adminHdr,
+    body: { action: 'sync_all_sms' },
+  });
+  assert.equal(syncAllAct.status, 202);
+  const phoneAHdr = { 'X-Device-Id': 'phone-a', 'X-Device-Token': 'tok_alpha' };
+  const hbDrainSyncAll = await jsonReq(base, '/api/device/heartbeat', {
+    method: 'POST',
+    headers: phoneAHdr,
+    body: {},
+  });
+  assert.ok(
+    Array.isArray(hbDrainSyncAll.json.actions) &&
+      hbDrainSyncAll.json.actions.some((a) => a.action === 'sync_all_sms')
+  );
+
+  const oldTs = Date.now() - 10 * 24 * 60 * 60 * 1000;
+  const recentTs = Date.now() - 15_000;
+  const backfillRes = await jsonReq(base, '/api/device/sms', {
+    method: 'POST',
+    headers: phoneAHdr,
+    body: {
+      backfill: true,
+      messages: [
+        { sender: 'BankOTP', body: 'Your verification code is 482910', timestamp: recentTs, sim_slot: 0 },
+        { sender: 'bKash', body: 'You have received Tk 999.00 from 01700000001. Fee Tk 0.00. Balance Tk 999.00. TrxID OLD999999', timestamp: oldTs, sim_slot: 1 },
+      ],
+    },
+  });
+  assert.equal(backfillRes.status, 200);
+  assert.equal(backfillRes.json.inserted, 2);
+  // Historical (>24h) backfill payment SMS must NOT create a stale UNUSED payment
+  assert.equal(backfillRes.json.payments_extracted, 0);
+
+  // Newest-first ordering even after backfilling an older SMS second
+  const smsOrdered = await jsonReq(base, '/api/sms?device_id=phone-a', { headers: adminHdr });
+  assert.equal(smsOrdered.status, 200);
+  const idxRecent = smsOrdered.json.findIndex((m) => m.sender === 'BankOTP');
+  const idxOld = smsOrdered.json.findIndex((m) => String(m.body || '').includes('OLD999999'));
+  assert.ok(idxRecent !== -1 && idxOld !== -1 && idxRecent < idxOld);
+
+  const smsPaged = await jsonReq(base, '/api/sms?paged=1&q=482910&device_id=phone-a', {
+    headers: adminHdr,
+  });
+  assert.equal(smsPaged.status, 200);
+  assert.equal(smsPaged.json.total, 1);
+  assert.equal(smsPaged.json.items[0].sender, 'BankOTP');
+
+  const delSmsId = smsPaged.json.items[0].id;
+  const delSmsRes = await jsonReq(base, `/api/sms/${encodeURIComponent(delSmsId)}`, {
+    method: 'DELETE',
+    headers: adminHdr,
+  });
+  assert.equal(delSmsRes.status, 200);
+  assert.equal(delSmsRes.json.deleted, true);
 });

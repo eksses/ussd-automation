@@ -107,9 +107,21 @@ export const api = {
       body: payload,
       headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
     }),
+  listExecutions: (deviceId = null) =>
+    apiFetch(deviceId ? `/api/executions?device_id=${encodeURIComponent(deviceId)}` : '/api/executions'),
   getExecution: (id) => apiFetch(`/api/executions/${encodeURIComponent(id)}`),
-  cancelExecution: (id) =>
-    apiFetch(`/api/executions/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  cancelExecution: (id, force = false) =>
+    apiFetch(`/api/executions/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+      body: force ? { force: true } : {},
+    }),
+  deleteExecution: (id) =>
+    apiFetch(`/api/executions/${encodeURIComponent(id)}?purge=1`, { method: 'DELETE' }),
+  clearExecutions: (deviceId = null, purge = false) =>
+    apiFetch('/api/executions/clear', {
+      method: 'POST',
+      body: { ...(deviceId ? { device_id: deviceId } : {}), purge },
+    }),
   verifyPayment: (payload) => apiFetch('/api/verify', { method: 'POST', body: payload }),
   listPayments: (params = {}) => {
     const qs = new URLSearchParams();
@@ -131,6 +143,20 @@ export const api = {
   getAuditLogs: (limit = 100) => apiFetch(`/api/audit?limit=${encodeURIComponent(limit)}`),
   getHits: (scope = 'all', limit = 120) =>
     apiFetch(`/api/hits?scope=${encodeURIComponent(scope)}&limit=${encodeURIComponent(limit)}`),
+  listSms: (params = {}) => {
+    const qs = new URLSearchParams();
+    if (params.limit != null) qs.set('limit', String(params.limit));
+    if (params.offset != null) qs.set('offset', String(params.offset));
+    if (params.device_id) qs.set('device_id', params.device_id);
+    if (params.sender) qs.set('sender', params.sender);
+    if (params.q) qs.set('q', params.q);
+    if (params.payment !== undefined && params.payment !== '') qs.set('payment', String(params.payment));
+    if (params.paged) qs.set('paged', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch(`/api/sms${suffix}`);
+  },
+  deleteSms: (id) =>
+    apiFetch(`/api/sms/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   downloadPaymentsCsv: async (params = {}) => {
     const qs = new URLSearchParams();
     if (params.status && params.status !== 'ALL') qs.set('status', params.status);

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -79,7 +80,8 @@ private val RedErr = Color(0xFFDC2626)
 fun SettingsScreen(
     settingsManager: SettingsManager,
     httpClient: HttpGatewayClient,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenLogs: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -404,6 +406,25 @@ fun SettingsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         NumField("Grace", graceMs, { graceMs = it }, Modifier.weight(1f))
                         NumField("Timeout", timeoutMs, { timeoutMs = it }, Modifier.weight(1f))
+                    }
+                }
+            }
+
+            if (onOpenLogs != null) {
+                CardBox {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenLogs() },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.BugReport, null, tint = Muted, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Connection Logs", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = Ink)
+                            Text("HTTP diagnostics & live debug console", fontSize = 11.sp, color = Muted)
+                        }
+                        Icon(Icons.Rounded.ChevronRight, null, tint = Muted, modifier = Modifier.size(20.dp))
                     }
                 }
             }

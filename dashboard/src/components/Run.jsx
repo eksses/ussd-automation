@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Play,
   Hash,
@@ -10,55 +10,59 @@ import {
   X,
   Ban,
   MessageSquare,
-  FileText,
   Activity,
   Radio,
   RefreshCw,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { extractTemplateVars, formatTime, isSensitiveVarName, makeIdempKey } from '../lib/format';
+import { extractTemplateVars, formatTime, isSensitiveVarName, makeIdempKey, timeAgo } from '../lib/format';
 import { useStore } from '../store/useStore';
 import { StatusBadge } from './common/StatusBadge';
 import { Sheet } from './common/Sheet';
 import { ConfirmSheet } from './common/ConfirmSheet';
 
 export function Run() {
+  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const initialTab = ['scripts', 'dial', 'feed'].includes(params.get('tab'))
     ? params.get('tab')
     : 'scripts';
-  const initialFeed = ['hits', 'ussd', 'sms', 'logs'].includes(params.get('feed'))
-    ? params.get('feed')
-    : 'hits';
 
   const [tab, setTab] = useState(initialTab);
-  const [feedTab, setFeedTab] = useState(initialFeed);
-  const [hitFilter, setHitFilter] = useState('all'); // 'all' | 'device' | 'errors'
 
   const devices = useStore((s) => s.devices);
   const scripts = useStore((s) => s.scripts);
   const ussdLogs = useStore((s) => s.ussdLogs);
-  const smsLogs = useStore((s) => s.smsLogs);
-  const deviceLogs = useStore((s) => s.deviceLogs);
-  const auditLogs = useStore((s) => s.auditLogs);
+  const activeCommands = useStore((s) => s.activeCommands);
   const syncing = useStore((s) => s.syncing);
   const syncAll = useStore((s) => s.syncAll);
   const toast = useStore((s) => s.toast);
 
-  const httpHits = auditLogs.filter((r) => r.action === 'http.hit' || r.action === 'http.error');
-  const visibleHits = httpHits.filter((r) => {
-    if (hitFilter === 'errors') return r.action === 'http.error';
-    if (hitFilter === 'device') {
-      const t = String(r.target || '');
-      return (
-        r.role === 'device' ||
-        t.includes('/api/device/') ||
-        t.includes('/api/ussd/pending') ||
-        t.includes('/api/ussd/response')
-      );
+  const [busyExec, setBusyExec] = useState(null);
+  const [expandedExec, setExpandedExec] = useState({});
+
+  // Group append-only ussd_logs by execution_id so completed/failed runs never leave stale "queued"/"running" rows looking stuck
+  const groupedUssdRuns = (() => {
+    const map = new Map();
+    for (const row of ussdLogs) {
+      const key = row.execution_id || row.id;
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, { key, latest: row, history: [row] });
+      } else {
+        existing.history.push(row);
+        if ((row.timestamp || 0) > (existing.latest.timestamp || 0)) {
+          existing.latest = row;
+        }
+      }
     }
-    return true;
-  });
+    return Array.from(map.values()).sort(
+      (a, b) => (b.latest.timestamp || 0) - (a.latest.timestamp || 0)
+    );
+  })();
+  const activeIdSet = new Set(activeCommands.map((c) => c.execution_id));
 
   const onlineDevices = devices.filter((d) => d.status === 'online');
   const [deviceId, setDeviceId] = useState('');
@@ -97,8 +101,10 @@ export function Run() {
     const t = params.get('tab');
     if (t && ['scripts', 'dial', 'feed'].includes(t)) setTab(t);
     const f = params.get('feed');
-    if (f && ['hits', 'ussd', 'sms', 'logs'].includes(f)) setFeedTab(f);
-  }, [params]);
+    if (f === 'hits') navigate('/logs?tab=hits', { replace: true });
+    else if (f === 'logs') navigate('/logs?tab=device', { replace: true });
+    else if (f === 'sms') navigate('/sms', { replace: true });
+  }, [params, navigate]);
 
   // Poll execution status when waiting on an HTTP-polled or active run
   useEffect(() => {
@@ -107,6 +113,9 @@ export function Run() {
       try {
         const res = await api.getExecution(lastExec.execution_id);
         setLastExec(res);
+        if (!['queued', 'dispatched', 'running'].includes(res?.status)) {
+          syncAll(true);
+        }
       } catch {
         // ignore
       }
@@ -140,6 +149,7 @@ export function Run() {
         final_response: null,
       });
       toast(res.delivery === 'websocket' ? 'Sent' : 'Queued', 'success');
+      syncAll(true);
     } catch (err) {
       toast(err.message, 'error');
     } finally {
@@ -147,16 +157,60 @@ export function Run() {
     }
   };
 
-  const cancelCurrent = async () => {
-    if (!lastExec?.execution_id) return;
+  const forceCloseExecution = async (execId) => {
+    if (!execId) return;
+    setBusyExec(`cancel:${execId}`);
     try {
-      await api.cancelExecution(lastExec.execution_id);
-      setLastExec((e) => (e ? { ...e, status: 'cancelled' } : null));
-      toast('Cancelled', 'info');
+      await api.cancelExecution(execId, true);
+      if (lastExec?.execution_id === execId) {
+        setLastExec((e) => (e ? { ...e, status: 'cancelled', final_response: 'Force-closed by operator.' } : null));
+      }
+      toast('Force-closed', 'info');
+      syncAll(true);
     } catch (err) {
       toast(err.message, 'error');
+    } finally {
+      setBusyExec(null);
     }
   };
+
+  const deleteExecution = async (execId) => {
+    if (!execId) return;
+    setBusyExec(`del:${execId}`);
+    try {
+      await api.deleteExecution(execId);
+      if (lastExec?.execution_id === execId) setLastExec(null);
+      toast('Deleted', 'success');
+      syncAll(true);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setBusyExec(null);
+    }
+  };
+
+  const clearAllActive = async (purge = false) => {
+    setBusyExec(purge ? 'clear:purge' : 'clear:cancel');
+    try {
+      const res = await api.clearExecutions(null, purge);
+      if (lastExec && ['queued', 'dispatched', 'running'].includes(lastExec.status)) {
+        setLastExec(purge ? null : { ...lastExec, status: 'cancelled', final_response: 'Queue cleared.' });
+      }
+      toast(
+        res.cleared > 0
+          ? `${purge ? 'Deleted' : 'Force-closed'} ${res.cleared} job${res.cleared === 1 ? '' : 's'}`
+          : 'Queue already empty',
+        'info'
+      );
+      syncAll(true);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setBusyExec(null);
+    }
+  };
+
+  const cancelCurrent = () => forceCloseExecution(lastExec?.execution_id);
 
   const startScript = (sc) => {
     const vars = extractTemplateVars(sc.ussd_code, sc.steps);
@@ -303,29 +357,41 @@ export function Run() {
         <div className="card p-3 flex items-start justify-between gap-3 bg-slate-50/70">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <span className="font-mono text-xs font-semibold text-slate-900">
+              <span className="font-mono text-xs font-semibold text-slate-900 truncate">
                 {lastExec.ussd_code || lastExec.execution_id}
               </span>
               <StatusBadge status={lastExec.status} />
             </div>
-            {lastExec.final_response && (
+            {(lastExec.final_response ||
+              (Array.isArray(lastExec.logs) && lastExec.logs.length > 0 && lastExec.logs[lastExec.logs.length - 1]?.response)) && (
               <p className="text-xs text-slate-600 mt-1 whitespace-pre-wrap break-words">
-                {lastExec.final_response}
+                {lastExec.final_response || lastExec.logs[lastExec.logs.length - 1]?.response}
               </p>
             )}
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            {lastExec.status === 'queued' && (
+            {['queued', 'dispatched', 'running'].includes(lastExec.status) && (
               <button
                 type="button"
+                disabled={busyExec === `cancel:${lastExec.execution_id}`}
                 onClick={cancelCurrent}
-                title="Cancel queued"
-                className="h-7 px-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px] font-medium inline-flex items-center gap-1 tap"
+                title="Force close & cancel on phone"
+                className="h-7 px-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px] font-medium inline-flex items-center gap-1 tap disabled:opacity-50"
               >
                 <Ban className="w-3 h-3" />
-                Cancel
+                {lastExec.status === 'queued' ? 'Cancel' : 'Force Close'}
               </button>
             )}
+            <button
+              type="button"
+              disabled={busyExec === `del:${lastExec.execution_id}`}
+              onClick={() => deleteExecution(lastExec.execution_id)}
+              title="Delete execution"
+              className="w-7 h-7 rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600 flex items-center justify-center disabled:opacity-50"
+              aria-label="Delete"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
             <button
               type="button"
               onClick={() => setLastExec(null)}
@@ -336,6 +402,91 @@ export function Run() {
             </button>
           </div>
         </div>
+      )}
+
+      {/* Active Queue & Running USSD Jobs (always controllable across refreshes) */}
+      {activeCommands.length > 0 && (
+        <section className="card overflow-hidden border-blue-200/80">
+          <div className="px-3.5 py-2.5 bg-blue-50/60 border-b border-blue-100 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse shrink-0" />
+              <span className="text-xs font-semibold text-slate-800 truncate">
+                Active Queue ({activeCommands.length})
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={busyExec === 'clear:cancel'}
+                onClick={() => clearAllActive(false)}
+                className="h-7 px-2 rounded-lg border border-rose-200 bg-white text-rose-700 text-[11px] font-medium inline-flex items-center gap-1 tap disabled:opacity-50"
+              >
+                <Ban className="w-3 h-3" />
+                Stop All
+              </button>
+              <button
+                type="button"
+                disabled={busyExec === 'clear:purge'}
+                onClick={() => clearAllActive(true)}
+                title="Stop and delete all active jobs"
+                className="h-7 px-2 rounded-lg border border-slate-200 bg-white text-slate-600 text-[11px] font-medium inline-flex items-center gap-1 tap disabled:opacity-50"
+              >
+                <Trash2 className="w-3 h-3" />
+                Delete All
+              </button>
+            </div>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {activeCommands.map((cmd) => (
+              <div key={cmd.execution_id} className="px-3.5 py-2.5 flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-mono text-xs font-semibold text-slate-900">
+                      {cmd.ussd_code || cmd.execution_id}
+                    </span>
+                    {cmd.step_count > 0 && (
+                      <span className="text-[10px] text-slate-400 font-mono">
+                        {cmd.step_count} steps
+                      </span>
+                    )}
+                    <StatusBadge status={cmd.status} />
+                  </div>
+                  <div className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap">
+                    <span className="font-medium text-slate-700">{cmd.device_id}</span>
+                    <span>·</span>
+                    <span>{timeAgo(cmd.updated_at || cmd.created_at)}</span>
+                  </div>
+                  {cmd.final_response && (
+                    <p className="text-[11px] font-mono text-slate-600 break-words">
+                      {cmd.final_response}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busyExec === `cancel:${cmd.execution_id}`}
+                    onClick={() => forceCloseExecution(cmd.execution_id)}
+                    className="h-7 px-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px] font-medium inline-flex items-center gap-1 tap disabled:opacity-50"
+                  >
+                    <Ban className="w-3 h-3" />
+                    {cmd.status === 'queued' ? 'Cancel' : 'Force Close'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyExec === `del:${cmd.execution_id}`}
+                    onClick={() => deleteExecution(cmd.execution_id)}
+                    aria-label="Delete job"
+                    title="Stop & delete"
+                    className="w-7 h-7 rounded-lg border border-slate-200 bg-white text-slate-400 hover:text-rose-600 hover:border-rose-200 flex items-center justify-center tap disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       {/* TAB 1: Scripts */}
@@ -482,184 +633,134 @@ export function Run() {
         </form>
       )}
 
-      {/* TAB 3: Live Feed */}
+      {/* TAB 3: Clean USSD Runs History (raw HTTP/device logs live in /logs, SMS in /sms) */}
       {tab === 'feed' && (
         <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
-              {[
-                ['hits', 'Hits', Radio, httpHits.length],
-                ['ussd', 'USSD', Activity, ussdLogs.length],
-                ['sms', 'SMS', MessageSquare, smsLogs.length],
-                ['logs', 'Device', FileText, deviceLogs.length],
-              ].map(([id, label, Icon, count]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setFeedTab(id)}
-                  className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border shrink-0 tap ${
-                    feedTab === id
-                      ? 'bg-slate-900 text-white border-slate-900'
-                      : 'bg-white text-slate-600 border-slate-200'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{label}</span>
-                  <span className="text-[10px] opacity-70">{count}</span>
-                </button>
-              ))}
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              <span className="h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 bg-slate-900 text-white shrink-0">
+                <Activity className="w-3.5 h-3.5" />
+                <span>USSD Runs</span>
+                <span className="text-[10px] opacity-75">{groupedUssdRuns.length}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => navigate('/sms')}
+                className="h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border bg-white text-slate-600 border-slate-200 hover:bg-slate-50 shrink-0 tap"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span>SMS Box</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/logs')}
+                className="h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border bg-white text-slate-600 border-slate-200 hover:bg-slate-50 shrink-0 tap"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>System Logs</span>
+              </button>
             </div>
             <button
               type="button"
               onClick={() => syncAll(false)}
-              title="Refresh logs"
+              title="Refresh runs"
               className="h-8 w-8 rounded-lg border border-slate-200 bg-white text-slate-600 flex items-center justify-center shrink-0 tap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
             </button>
           </div>
 
-          {feedTab === 'hits' && (
-            <div className="flex items-center gap-1.5">
-              {[
-                ['all', 'All'],
-                ['device', 'Phone hits'],
-                ['errors', 'Errors'],
-              ].map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setHitFilter(id)}
-                  className={`h-7 px-2.5 rounded-full text-[11px] font-medium border tap ${
-                    hitFilter === id
-                      ? 'bg-slate-800 text-white border-slate-800'
-                      : 'bg-slate-50 text-slate-500 border-slate-200'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
-
           <div className="card divide-y divide-slate-100 overflow-hidden">
-            {feedTab === 'hits' &&
-              (visibleHits.length === 0 ? (
-                <div className="p-6 text-center space-y-1">
-                  <div className="text-sm text-slate-400">No server hits recorded yet</div>
-                  <p className="text-[11px] text-slate-400">
-                    Phone heartbeats, auth rejections (401/403/503), SMS uploads, and API calls appear here automatically.
-                  </p>
-                </div>
-              ) : (
-                visibleHits.slice(0, 100).map((h) => {
-                  const statusNum = parseInt(String(h.detail || ''), 10) || 0;
-                  const isErr = h.action === 'http.error' || statusNum >= 400;
-                  const badgeCls =
-                    statusNum >= 500
-                      ? 'bg-rose-50 text-rose-700 border-rose-200'
-                      : statusNum >= 400 || isErr
-                      ? 'bg-amber-50 text-amber-800 border-amber-200'
-                      : 'bg-emerald-50 text-emerald-700 border-emerald-200';
+            {groupedUssdRuns.length === 0 ? (
+              <EmptyFeed />
+            ) : (
+              groupedUssdRuns.slice(0, 80).map(({ key, latest, history }) => {
+                  const isActive =
+                    activeIdSet.has(latest.execution_id) ||
+                    ['queued', 'dispatched', 'running'].includes(String(latest.status || '').toLowerCase());
+                  const isOpen = Boolean(expandedExec[key]);
                   return (
-                    <div key={h.id} className="px-4 py-2.5 space-y-1">
+                    <div key={key} className="px-4 py-2.5 space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-mono font-semibold text-slate-900 truncate">
-                          {h.target || '—'}
-                        </span>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-semibold text-slate-800 truncate">
+                            {latest.device_id || '—'}
+                          </span>
+                          {history.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedExec((prev) => ({ ...prev, [key]: !prev[key] }))
+                              }
+                              className="text-[10px] text-slate-400 hover:text-slate-700 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-100"
+                            >
+                              {history.length} events
+                              {isOpen ? (
+                                <ChevronUp className="w-2.5 h-2.5" />
+                              ) : (
+                                <ChevronDown className="w-2.5 h-2.5" />
+                              )}
+                            </button>
+                          )}
+                        </div>
                         <div className="flex items-center gap-1.5 shrink-0">
-                          <span className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border ${badgeCls}`}>
-                            {statusNum || (isErr ? 'ERR' : 'OK')}
-                          </span>
+                          <StatusBadge status={latest.status} />
                           <span className="text-[10px] text-slate-400">
-                            {formatTime(h.timestamp)}
+                            {formatTime(latest.timestamp)}
                           </span>
+                          {isActive && latest.execution_id && (
+                            <button
+                              type="button"
+                              disabled={busyExec === `cancel:${latest.execution_id}`}
+                              onClick={() => forceCloseExecution(latest.execution_id)}
+                              title="Force close"
+                              className="h-6 px-1.5 rounded border border-rose-200 bg-rose-50 text-rose-700 text-[10px] font-medium inline-flex items-center gap-0.5 tap disabled:opacity-50"
+                            >
+                              <Ban className="w-2.5 h-2.5" />
+                              Stop
+                            </button>
+                          )}
+                          {latest.execution_id && (
+                            <button
+                              type="button"
+                              disabled={busyExec === `del:${latest.execution_id}`}
+                              onClick={() => deleteExecution(latest.execution_id)}
+                              title="Delete run"
+                              aria-label="Delete run"
+                              className="w-6 h-6 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600 flex items-center justify-center disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
-                      <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-500">
-                        <span className="truncate">
-                          {h.actor || 'anon'} · {h.detail || ''}
-                        </span>
-                        {h.ip && <span className="text-[10px] text-slate-400 shrink-0">{h.ip}</span>}
-                      </div>
+                      <p className="text-xs text-slate-600 font-mono whitespace-pre-wrap break-words">
+                        {latest.response || '—'}
+                      </p>
+                      {isOpen && history.length > 1 && (
+                        <div className="mt-1 pl-2.5 border-l-2 border-slate-200 space-y-1">
+                          {history
+                            .slice()
+                            .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
+                            .map((ev) => (
+                              <div key={ev.id} className="text-[11px] font-mono text-slate-500 flex items-start justify-between gap-2">
+                                <span className="break-words">
+                                  <span className="uppercase text-[10px] text-slate-400 mr-1.5">
+                                    [{ev.status}]
+                                  </span>
+                                  {ev.response || '—'}
+                                </span>
+                                <span className="text-[10px] text-slate-400 shrink-0">
+                                  {formatTime(ev.timestamp)}
+                                </span>
+                              </div>
+                            ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })
-              ))}
-
-            {feedTab === 'ussd' &&
-              (ussdLogs.length === 0 ? (
-                <EmptyFeed />
-              ) : (
-                ussdLogs.slice(0, 80).map((l) => (
-                  <div key={l.id} className="px-4 py-2.5 space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-800 truncate">
-                        {l.device_id || '—'}
-                      </span>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <StatusBadge status={l.status} />
-                        <span className="text-[10px] text-slate-400">
-                          {formatTime(l.timestamp)}
-                        </span>
-                      </div>
-                    </div>
-                    <p className="text-xs text-slate-600 font-mono whitespace-pre-wrap break-words">
-                      {l.response || '—'}
-                    </p>
-                  </div>
-                ))
-              ))}
-
-            {feedTab === 'sms' &&
-              (smsLogs.length === 0 ? (
-                <EmptyFeed />
-              ) : (
-                smsLogs.slice(0, 80).map((s) => (
-                  <div key={s.id} className="px-4 py-2.5 space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-xs font-semibold text-slate-900 truncate">
-                          {s.sender}
-                        </span>
-                        {s.is_payment && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium">
-                            Pay
-                          </span>
-                        )}
-                      </div>
-                      <span className="text-[10px] text-slate-400 shrink-0">
-                        {formatTime(s.timestamp)}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-600 whitespace-pre-wrap break-words">
-                      {s.body}
-                    </p>
-                  </div>
-                ))
-              ))}
-
-            {feedTab === 'logs' &&
-              (deviceLogs.length === 0 ? (
-                <div className="p-6 text-center space-y-1">
-                  <div className="text-sm text-slate-400">No device debug logs yet</div>
-                  <p className="text-[11px] text-slate-400">
-                    Enable &ldquo;Remote debug logs&rdquo; inside a phone&apos;s Config sheet or Android Setup to forward live log lines.
-                  </p>
-                </div>
-              ) : (
-                deviceLogs.slice(0, 80).map((l) => (
-                  <div key={l.id} className="px-4 py-2 flex items-start justify-between gap-2 text-xs">
-                    <div className="font-mono text-slate-700 break-words flex-1">
-                      <span className="text-slate-400 mr-1.5">[{l.device_id}]</span>
-                      {l.message}
-                    </div>
-                    <span className="text-[10px] text-slate-400 shrink-0">
-                      {formatTime(l.timestamp)}
-                    </span>
-                  </div>
-                ))
-              ))}
+            )}
           </div>
         </div>
       )}

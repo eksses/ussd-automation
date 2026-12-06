@@ -56,7 +56,9 @@ export const useStore = create((set, get) => ({
   scripts: [],
   methods: [],
   ussdLogs: [],
+  activeCommands: [],
   smsLogs: [],
+  smsTotal: 0,
   deviceLogs: [],
   auditLogs: [],
   toasts: [],
@@ -91,7 +93,9 @@ export const useStore = create((set, get) => ({
       scripts: [],
       methods: [],
       ussdLogs: [],
+      activeCommands: [],
       smsLogs: [],
+      smsTotal: 0,
       deviceLogs: [],
       auditLogs: [],
       lastSyncAt: null,
@@ -123,7 +127,14 @@ export const useStore = create((set, get) => ({
         scripts: Array.isArray(data.scripts) ? data.scripts : [],
         methods: Array.isArray(data.methods) ? data.methods : [],
         ussdLogs: Array.isArray(data.ussd_logs) ? data.ussd_logs : [],
+        activeCommands: Array.isArray(data.active_commands) ? data.active_commands : [],
         smsLogs: Array.isArray(data.sms_logs) ? data.sms_logs : [],
+        smsTotal:
+          typeof data.sms_total === 'number'
+            ? data.sms_total
+            : Array.isArray(data.sms_logs)
+            ? data.sms_logs.length
+            : 0,
         deviceLogs: Array.isArray(data.device_logs) ? data.device_logs : [],
         auditLogs: Array.isArray(data.audit_logs) ? data.audit_logs : s.auditLogs,
       }));
@@ -305,6 +316,28 @@ export const useStore = create((set, get) => ({
         });
         break;
       }
+      case 'COMMAND_DISPATCHED': {
+        if (!msg.execution_id) return;
+        const item = {
+          execution_id: msg.execution_id,
+          device_id: msg.device_id || '',
+          ussd_code: msg.ussd_code || '',
+          steps: Array.isArray(msg.steps) ? msg.steps : [],
+          step_count: Array.isArray(msg.steps) ? msg.steps.length : 0,
+          delivery: msg.delivery || 'http_poll',
+          status: msg.delivery === 'websocket' ? 'dispatched' : 'queued',
+          created_at: msg.timestamp || Date.now(),
+          updated_at: msg.timestamp || Date.now(),
+          final_response: null,
+        };
+        set((s) => ({
+          activeCommands: [
+            item,
+            ...s.activeCommands.filter((c) => c.execution_id !== msg.execution_id),
+          ].slice(0, 50),
+        }));
+        break;
+      }
       case 'USSD_RESULT': {
         const entry = {
           id: `live_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -314,19 +347,76 @@ export const useStore = create((set, get) => ({
           response: msg.response || '',
           timestamp: msg.timestamp || Date.now(),
         };
-        set((s) => ({ ussdLogs: [entry, ...s.ussdLogs].slice(0, 200) }));
+        const isTerminal = ['success', 'success_forced', 'failed', 'error', 'timeout', 'cancelled'].includes(
+          String(msg.status || '').toLowerCase()
+        );
+        set((s) => ({
+          ussdLogs: [entry, ...s.ussdLogs].slice(0, 200),
+          activeCommands: isTerminal
+            ? s.activeCommands.filter((c) => c.execution_id !== msg.execution_id)
+            : s.activeCommands.map((c) =>
+                c.execution_id === msg.execution_id
+                  ? {
+                      ...c,
+                      status: msg.status || c.status,
+                      updated_at: entry.timestamp,
+                      final_response: msg.response || c.final_response,
+                    }
+                  : c
+              ),
+        }));
+        break;
+      }
+      case 'EXECUTION_DELETED': {
+        if (!msg.execution_id) return;
+        set((s) => ({
+          activeCommands: s.activeCommands.filter((c) => c.execution_id !== msg.execution_id),
+          ussdLogs: s.ussdLogs.filter((l) => l.execution_id !== msg.execution_id),
+        }));
+        break;
+      }
+      case 'QUEUE_CLEARED': {
+        const ids = new Set(Array.isArray(msg.execution_ids) ? msg.execution_ids : []);
+        set((s) => ({
+          activeCommands: msg.device_id
+            ? s.activeCommands.filter((c) => c.device_id !== msg.device_id && !ids.has(c.execution_id))
+            : [],
+          ussdLogs: msg.purge ? s.ussdLogs.filter((l) => !ids.has(l.execution_id)) : s.ussdLogs,
+        }));
         break;
       }
       case 'DEVICE_SMS': {
         const entry = {
-          id: `sms_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          id: msg.id || `sms_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
           device_id: msg.device_id || '',
           sender: msg.sender || 'Unknown',
           body: msg.body || '',
+          sim_slot: msg.sim_slot ?? null,
           timestamp: msg.timestamp || Date.now(),
           is_payment: Boolean(msg.is_payment),
         };
-        set((s) => ({ smsLogs: [entry, ...s.smsLogs].slice(0, 100) }));
+        set((s) => {
+          const rest = s.smsLogs.filter((x) => x.id !== entry.id);
+          const next = [entry, ...rest]
+            .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+            .slice(0, 200);
+          return {
+            smsLogs: next,
+            smsTotal: rest.length === s.smsLogs.length ? (s.smsTotal || s.smsLogs.length) + 1 : s.smsTotal,
+          };
+        });
+        break;
+      }
+      case 'SMS_SYNCED': {
+        get().syncAll(true);
+        break;
+      }
+      case 'SMS_DELETED': {
+        if (!msg.id) return;
+        set((s) => ({
+          smsLogs: s.smsLogs.filter((x) => x.id !== msg.id),
+          smsTotal: Math.max(0, (s.smsTotal || s.smsLogs.length) - 1),
+        }));
         break;
       }
       case 'DEVICE_LOG': {

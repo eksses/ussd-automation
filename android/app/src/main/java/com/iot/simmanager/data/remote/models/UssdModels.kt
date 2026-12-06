@@ -14,7 +14,8 @@ data class UssdRequest(
     @SerializedName("tier2_timeout_ms") val tier2TimeoutMs: Long? = null,
     @SerializedName("settling_delay_ms") val settlingDelayMs: Long? = null,
     @SerializedName("execution_method") val executionMethod: String? = null,
-    @SerializedName("expires_at") val expiresAt: Long? = null
+    @SerializedName("expires_at") val expiresAt: Long? = null,
+    @SerializedName("sensitive_indices") val sensitiveIndices: List<Int>? = null
 )
 
 data class UssdResponsePayload(
@@ -107,7 +108,8 @@ data class SmsSingleWsPayload(
 )
 
 data class SmsBatchHttpPayload(
-    @SerializedName("messages") val messages: List<SmsItemDto>
+    @SerializedName("messages") val messages: List<SmsItemDto>,
+    @SerializedName("backfill") val backfill: Boolean? = null
 )
 
 data class DeviceLogPayload(

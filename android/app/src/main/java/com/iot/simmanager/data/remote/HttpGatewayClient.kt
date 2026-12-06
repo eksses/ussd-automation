@@ -234,7 +234,8 @@ class HttpGatewayClient @Inject constructor(
     suspend fun pollPendingCommands(
         serverUrl: String,
         deviceId: String,
-        deviceToken: String
+        deviceToken: String,
+        onUrgentActions: ((List<String>) -> Unit)? = null
     ): Result<List<UssdRequest>> = withContext(Dispatchers.IO) {
         runGatewayCall {
             val base = validateBase(serverUrl)
@@ -244,6 +245,11 @@ class HttpGatewayClient @Inject constructor(
                 .get()
                 .build()
             okHttpClient.newCall(req).execute().use { resp ->
+                val urgentHeader = resp.header("X-EPA-Action").orEmpty().trim()
+                if (urgentHeader.isNotEmpty() && onUrgentActions != null) {
+                    val actions = urgentHeader.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    if (actions.isNotEmpty()) onUrgentActions(actions)
+                }
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) throw parseHttpFailure(resp.code, body)
                 val trimmed = body.trim()
@@ -284,12 +290,17 @@ class HttpGatewayClient @Inject constructor(
         serverUrl: String,
         deviceId: String,
         deviceToken: String,
-        messages: List<SmsItemDto>
+        messages: List<SmsItemDto>,
+        backfill: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
         if (messages.isEmpty()) return@withContext true
         val base = GatewayUrlResolver.toHttpBase(serverUrl) ?: return@withContext false
         runCatching {
-            val body = gson.toJson(SmsBatchHttpPayload(messages)).toRequestBody(jsonMedia)
+            val payload = SmsBatchHttpPayload(
+                messages = messages,
+                backfill = if (backfill) true else null
+            )
+            val body = gson.toJson(payload).toRequestBody(jsonMedia)
             val req = Request.Builder()
                 .url("$base/api/device/sms")
                 .withDeviceHeaders(deviceId, deviceToken)

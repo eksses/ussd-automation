@@ -7,6 +7,7 @@ import {
   MessageSquare,
   Pause,
   Play,
+  Ban,
   Trash2,
   Plus,
   Copy,
@@ -20,6 +21,7 @@ import {
   ChevronDown,
   ChevronUp,
   ChevronRight,
+  DownloadCloud,
   RefreshCw,
 } from 'lucide-react';
 import { api, getPublicServerUrl } from '../lib/api';
@@ -335,10 +337,33 @@ export function Phones() {
                     onClick={() => sendAction(d.device_id, 'wake_home', 'Wake & Home')}
                   />
                   <IconAction
+                    icon={Ban}
+                    title="Stop USSD & Clear Queue"
+                    tone="danger"
+                    busy={busyAction === `${d.device_id}:clear_queue`}
+                    onClick={async () => {
+                      setBusyAction(`${d.device_id}:clear_queue`);
+                      try {
+                        await api.clearExecutions(d.device_id, false);
+                        toast('Stop USSD sent & queue cleared', 'info');
+                        syncAll(true);
+                      } catch (err) {
+                        toast(err.message, 'error');
+                      } finally {
+                        setBusyAction(null);
+                      }
+                    }}
+                  />
+                  <IconAction
                     icon={MessageSquare}
-                    title="Sync SMS"
-                    busy={busyAction === `${d.device_id}:sync_sms`}
-                    onClick={() => sendAction(d.device_id, 'sync_sms', 'SMS sync')}
+                    title="Open SMS Box"
+                    onClick={() => navigate(`/sms?device=${encodeURIComponent(d.device_id)}`)}
+                  />
+                  <IconAction
+                    icon={DownloadCloud}
+                    title="Sync All SMS"
+                    busy={busyAction === `${d.device_id}:sync_all_sms`}
+                    onClick={() => sendAction(d.device_id, 'sync_all_sms', 'Full SMS sync')}
                   />
                   <IconAction
                     icon={RefreshCw}

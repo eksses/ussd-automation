@@ -3,13 +3,14 @@ import {
   Smartphone,
   Wallet,
   CheckCircle2,
-  Activity,
+  MessageSquare,
   ChevronRight,
   Play,
   Plus,
   BatteryCharging,
   Battery,
   Lock,
+  AlertCircle,
 } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { StatusBadge } from './common/StatusBadge';
@@ -20,17 +21,32 @@ export function Home() {
   const devices = useStore((s) => s.devices);
   const payments = useStore((s) => s.payments);
   const ussdLogs = useStore((s) => s.ussdLogs);
+  const activeCommands = useStore((s) => s.activeCommands);
+  const smsLogs = useStore((s) => s.smsLogs);
+  const smsTotal = useStore((s) => s.smsTotal);
   const auditLogs = useStore((s) => s.auditLogs);
 
-  const recentHits = auditLogs
-    .filter((r) => r.action === 'http.hit' || r.action === 'http.error')
-    .slice(0, 6);
-  const errorHitCount = recentHits.filter((r) => r.action === 'http.error').length;
+  const latestRuns = (() => {
+    const map = new Map();
+    for (const row of ussdLogs) {
+      const k = row.execution_id || row.id;
+      const prev = map.get(k);
+      if (!prev || (row.timestamp || 0) > (prev.timestamp || 0)) map.set(k, row);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+      .slice(0, 5);
+  })();
+
+  const errorHitCount = auditLogs
+    .filter((r) => r.action === 'http.error')
+    .slice(0, 20).length;
 
   const online = devices.filter((d) => d.status === 'online').length;
   const unused = payments.filter((p) => p.status === 'UNUSED');
   const claimed = payments.filter((p) => p.status === 'CLAIMED');
   const unusedTotal = unused.reduce((sum, p) => sum + (Number(p.amount_minor) || 0), 0) / 100;
+  const displaySmsCount = smsTotal || smsLogs.length;
 
   const stats = [
     {
@@ -56,11 +72,11 @@ export function Home() {
       to: '/payments',
     },
     {
-      label: 'Runs',
-      value: String(ussdLogs.length),
-      icon: Activity,
+      label: 'SMS Box',
+      value: String(displaySmsCount),
+      icon: MessageSquare,
       tone: 'text-blue-600 bg-blue-50',
-      to: '/run',
+      to: '/sms',
     },
   ];
 
@@ -226,17 +242,24 @@ export function Home() {
             onClick={() => navigate('/run?tab=feed&feed=ussd')}
             className="w-full px-4 py-3 flex items-center justify-between border-b border-slate-100"
           >
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Latest Runs
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                Latest Runs
+              </span>
+              {activeCommands.length > 0 && (
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                  {activeCommands.length} active
+                </span>
+              )}
+            </div>
             <ChevronRight className="w-4 h-4 text-slate-400" />
           </button>
-          {ussdLogs.length === 0 ? (
+          {latestRuns.length === 0 ? (
             <div className="p-6 text-center text-sm text-slate-400">No USSD runs yet</div>
           ) : (
             <div className="divide-y divide-slate-100">
-              {ussdLogs.slice(0, 5).map((l) => (
-                <div key={l.id} className="px-4 py-2.5 flex items-start justify-between gap-3">
+              {latestRuns.map((l) => (
+                <div key={l.execution_id || l.id} className="px-4 py-2.5 flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="text-xs font-medium text-slate-900 truncate">
                       {l.device_id || '—'}
@@ -258,64 +281,88 @@ export function Home() {
         </section>
       </div>
 
-      {/* Live Server Hits & Errors */}
+      {/* Compact SMS Box Preview (raw server logs moved to deep /logs page) */}
       <section className="card overflow-hidden">
         <button
           type="button"
-          onClick={() => navigate('/run?tab=feed&feed=hits')}
+          onClick={() => navigate('/sms')}
           className="w-full px-4 py-3 flex items-center justify-between border-b border-slate-100"
         >
           <div className="flex items-center gap-2">
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Server Hits &amp; Logs
+              SMS Box
             </span>
-            {errorHitCount > 0 && (
-              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
-                {errorHitCount} err
+            {displaySmsCount > 0 && (
+              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                {displaySmsCount.toLocaleString()}
               </span>
             )}
           </div>
           <ChevronRight className="w-4 h-4 text-slate-400" />
         </button>
-        {recentHits.length === 0 ? (
-          <div className="p-5 text-center text-xs text-slate-400">
-            No API or phone hits recorded yet
-          </div>
+        {smsLogs.length === 0 ? (
+          <button
+            type="button"
+            onClick={() => navigate('/sms')}
+            className="w-full p-5 text-center text-xs text-slate-400 hover:bg-slate-50"
+          >
+            No SMS synced yet — open SMS Box to sync from phone
+          </button>
         ) : (
           <div className="divide-y divide-slate-100">
-            {recentHits.map((h) => {
-              const code = parseInt(String(h.detail || ''), 10) || 0;
-              const isErr = h.action === 'http.error' || code >= 400;
-              return (
-                <div key={h.id} className="px-4 py-2 flex items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-mono font-medium text-slate-900 truncate">
-                      {h.target}
-                    </div>
-                    <div className="text-[11px] font-mono text-slate-500 truncate">
-                      {h.actor || 'anon'} · {h.detail}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border ${
-                        isErr
-                          ? 'bg-rose-50 text-rose-700 border-rose-200'
-                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      }`}
-                    >
-                      {code || (isErr ? 'ERR' : 'OK')}
+            {smsLogs.slice(0, 4).map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => navigate('/sms')}
+                className="w-full px-4 py-2.5 flex items-start justify-between gap-3 text-left hover:bg-slate-50"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-semibold text-slate-900 truncate">
+                      {s.sender || 'Unknown'}
                     </span>
-                    <span className="text-[10px] text-slate-400">
-                      {formatShortTime(h.timestamp)}
-                    </span>
+                    {s.is_payment && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium">
+                        Pay
+                      </span>
+                    )}
+                    {s.device_id && (
+                      <span className="text-[10px] text-slate-400 truncate">
+                        · {s.device_id}
+                      </span>
+                    )}
                   </div>
+                  <p className="text-xs text-slate-500 truncate mt-0.5">{s.body || '—'}</p>
                 </div>
-              );
-            })}
+                <span className="text-[10px] text-slate-400 shrink-0 mt-0.5">
+                  {formatShortTime(s.timestamp)}
+                </span>
+              </button>
+            ))}
           </div>
         )}
       </section>
+
+      {/* Subtle error-only deep link to System Logs (never clutters Home when healthy) */}
+      {errorHitCount > 0 && (
+        <button
+          type="button"
+          onClick={() => navigate('/logs?tab=hits&scope=errors')}
+          className="w-full px-3.5 py-2.5 rounded-xl bg-rose-50/70 border border-rose-200/80 text-rose-700 text-xs font-medium flex items-center justify-between gap-2 hover:bg-rose-50 tap"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>
+              {errorHitCount} recent API error{errorHitCount === 1 ? '' : 's'}
+            </span>
+          </span>
+          <span className="inline-flex items-center gap-0.5 font-semibold">
+            View Logs
+            <ChevronRight className="w-3.5 h-3.5" />
+          </span>
+        </button>
+      )}
     </div>
   );
 }

@@ -2,6 +2,7 @@ import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutGrid,
   Smartphone,
+  MessageSquare,
   Wallet,
   Play,
   Settings,
@@ -14,6 +15,7 @@ import { useStore } from '../../store/useStore';
 const PRIMARY_NAV = [
   { to: '/', label: 'Home', icon: LayoutGrid, end: true },
   { to: '/devices', label: 'Phones', icon: Smartphone },
+  { to: '/sms', label: 'SMS', icon: MessageSquare },
   { to: '/payments', label: 'Pay', icon: Wallet },
   { to: '/run', label: 'Run', icon: Play },
 ];
@@ -29,7 +31,8 @@ export function Shell({ children }) {
   const devices = useStore((s) => s.devices);
 
   const onlineCount = devices.filter((d) => d.status === 'online').length;
-  const isSetup = location.pathname.startsWith('/setup');
+  const isSetup =
+    location.pathname.startsWith('/setup') || location.pathname.startsWith('/logs');
 
   const dotCls =
     linkState === 'ws' || linkState === 'poll'
@@ -167,12 +170,12 @@ export function Shell({ children }) {
         </main>
       </div>
 
-      {/* Native-app safe-area mobile bottom dock (only 4 clean tabs!) */}
+      {/* Native-app safe-area mobile bottom dock (5 crisp 1-word tabs) */}
       <nav
         aria-label="Primary"
         className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 safe-dock"
       >
-        <div className="grid grid-cols-4 h-[60px] max-w-lg mx-auto px-1">
+        <div className="grid grid-cols-5 h-[60px] max-w-lg mx-auto px-1">
           {PRIMARY_NAV.map((item) => {
             const Icon = item.icon;
             return (
