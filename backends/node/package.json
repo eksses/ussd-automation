@@ -1,6 +1,6 @@
 {
   "name": "epa-backend-node",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "description": "EPA Unified Node.js 26 Gateway (WebSocket + REST + Neon Postgres / MongoDB / JSON)",
   "main": "server.js",

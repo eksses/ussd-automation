@@ -67,7 +67,8 @@ data class RemoteDeviceConfig(
     @SerializedName("step_cooldown_ms") val stepCooldownMs: Long? = null,
     @SerializedName("step_input_delay_ms") val stepInputDelayMs: Long? = null,
     @SerializedName("tier2_timeout_ms") val tier2TimeoutMs: Long? = null,
-    @SerializedName("settling_delay_ms") val settlingDelayMs: Long? = null
+    @SerializedName("settling_delay_ms") val settlingDelayMs: Long? = null,
+    @SerializedName("sms_sender_allowlist") val smsSenderAllowlist: List<String>? = null
 )
 
 data class DeviceActionDto(
@@ -88,7 +89,8 @@ data class HeartbeatResponse(
 data class SmsItemDto(
     @SerializedName("sender") val sender: String,
     @SerializedName("body") val body: String,
-    @SerializedName("timestamp") val timestamp: Long
+    @SerializedName("timestamp") val timestamp: Long,
+    @SerializedName("sim_slot") val simSlot: Int? = null
 )
 
 data class SmsBatchWsPayload(
@@ -100,7 +102,8 @@ data class SmsSingleWsPayload(
     @SerializedName("type") val type: String = "DEVICE_SMS",
     @SerializedName("sender") val sender: String,
     @SerializedName("body") val body: String,
-    @SerializedName("timestamp") val timestamp: Long
+    @SerializedName("timestamp") val timestamp: Long,
+    @SerializedName("sim_slot") val simSlot: Int? = null
 )
 
 data class SmsBatchHttpPayload(

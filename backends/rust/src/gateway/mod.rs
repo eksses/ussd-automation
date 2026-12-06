@@ -1,10 +1,11 @@
-use crate::auth::{extract_bearer, resolve_device_id, verify_admin_token};
+use crate::auth::{extract_bearer, resolve_device_id, verify_admin_jwt};
 use crate::extractor;
 use crate::models::{
-    normalize_timestamp_ms, DevicePatch, IncomingSms, PaymentView, SmsLogDoc, UssdResponseDoc,
+    normalize_timestamp_ms, sanitize_sim_slot, DevicePatch, IncomingSms, PaymentView, SmsLogDoc,
+    UssdResponseDoc,
 };
 use crate::ratelimit::RateLimiter;
-use crate::storage::DbState;
+use crate::storage::{CommandTransition, DbState};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -22,11 +23,21 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_UI_CLIENTS: usize = 100;
 
 #[derive(Clone)]
 pub struct ConnectionEntry {
     pub conn_id: u64,
     pub tx: mpsc::UnboundedSender<Message>,
+}
+
+#[derive(Clone)]
+pub struct IdempotencyRecord {
+    pub request_hash: String,
+    pub in_progress: bool,
+    pub status_code: u16,
+    pub body: Value,
+    pub expires_at: i64,
 }
 
 pub type ConnectionMap = Arc<DashMap<String, ConnectionEntry>>;
@@ -36,7 +47,7 @@ pub struct GatewayState {
     pub ui_connections: ConnectionMap,
     pub db: Arc<DbState>,
     pub limiter: Arc<RateLimiter>,
-    pub idempotency: Arc<DashMap<String, (u16, Value, i64)>>,
+    pub idempotency: Arc<DashMap<String, IdempotencyRecord>>,
     pub bursts: Arc<DashMap<String, (i64, String)>>,
 }
 
@@ -50,6 +61,12 @@ impl GatewayState {
         match tx {
             Some(sender) => sender.send(Message::Text(payload_json)).is_ok(),
             None => false,
+        }
+    }
+
+    pub fn disconnect_device(&self, device_id: &str) {
+        if let Some((_, entry)) = self.devices.remove(device_id) {
+            let _ = entry.tx.send(Message::Close(None));
         }
     }
 
@@ -103,6 +120,9 @@ pub async fn ui_handler(
     Query(query): Query<WsQuery>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    if state.ui_connections.len() >= MAX_UI_CLIENTS {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Too many dashboard connections").into_response();
+    }
     let token = query
         .token
         .as_deref()
@@ -117,7 +137,8 @@ pub async fn ui_handler(
         })
         .unwrap_or_default();
 
-    if verify_admin_token(&token).is_none() {
+    // Only full admin JWT sessions may open live UI socket (blocks scoped merchant API keys)
+    if verify_admin_jwt(&token).is_none() {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
 
@@ -172,13 +193,22 @@ async fn handle_device_socket(socket: WebSocket, state: Arc<GatewayState>, devic
         }
     }
 
-    // Flush any queued HTTP commands waiting for this device (unless paused)
+    // Flush queued HTTP commands 1-by-1 with rollback on channel send failure
     if !init_cfg.paused {
-        if let Ok(pending) = state.db.claim_pending_commands(&device_id, 5).await {
-            for req in pending {
-                if let Ok(txt) = serde_json::to_string(&req) {
-                    let _ = tx.send(Message::Text(txt));
+        for _ in 0..5 {
+            match state.db.claim_pending_commands(&device_id, 1).await {
+                Ok(mut batch) if !batch.is_empty() => {
+                    let req = batch.remove(0);
+                    let ok = serde_json::to_string(&req)
+                        .ok()
+                        .map(|txt| tx.send(Message::Text(txt)).is_ok())
+                        .unwrap_or(false);
+                    if !ok {
+                        let _ = state.db.requeue_command(&req.execution_id, &req.steps).await;
+                        break;
+                    }
                 }
+                _ => break,
             }
         }
     }
@@ -191,7 +221,8 @@ async fn handle_device_socket(socket: WebSocket, state: Arc<GatewayState>, devic
                 maybe_msg = rx.recv() => {
                     match maybe_msg {
                         Some(msg) => {
-                            if sender.send(msg).await.is_err() {
+                            let is_close = matches!(msg, Message::Close(_));
+                            if sender.send(msg).await.is_err() || is_close {
                                 break;
                             }
                         }
@@ -212,11 +243,7 @@ async fn handle_device_socket(socket: WebSocket, state: Arc<GatewayState>, devic
     let mut recv_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = receiver.next().await {
             if let Message::Text(text) = msg {
-                let (allowed, _, _) =
-                    recv_state.limiter.check(&format!("ws:{}", recv_id), 80, 10_000);
-                if allowed {
-                    process_device_message(&recv_state, &recv_id, &text).await;
-                }
+                process_device_message(&recv_state, &recv_id, &text).await;
             }
         }
     });
@@ -233,20 +260,30 @@ async fn handle_device_socket(socket: WebSocket, state: Arc<GatewayState>, devic
         .is_some();
 
     if removed {
-        let off_now = chrono::Utc::now().timestamp_millis();
-        let dev_view = state
+        // Do not resurrect explicitly deleted devices
+        let exists = state
             .db
-            .upsert_device(&device_id, DevicePatch::default())
+            .get_device(&device_id)
             .await
             .ok()
-            .map(|d| d.into_view(false, off_now));
-        state.broadcast_ui(json!({
-            "type": "DEVICE_STATUS",
-            "device_id": device_id,
-            "status": "offline",
-            "device": dev_view,
-            "timestamp": off_now,
-        }));
+            .flatten()
+            .is_some();
+        if exists {
+            let off_now = chrono::Utc::now().timestamp_millis();
+            let dev_view = state
+                .db
+                .upsert_device(&device_id, DevicePatch::default())
+                .await
+                .ok()
+                .map(|d| d.into_view(false, off_now));
+            state.broadcast_ui(json!({
+                "type": "DEVICE_STATUS",
+                "device_id": device_id,
+                "status": "offline",
+                "device": dev_view,
+                "timestamp": off_now,
+            }));
+        }
         tracing::info!("[-] Device disconnected: {}", device_id);
     }
 }
@@ -321,12 +358,15 @@ pub async fn ingest_sms_batch(
                 s.chars().take(64).collect()
             }
         };
+        let sim_slot = sanitize_sim_slot(raw.sim_slot);
         let ts = normalize_timestamp_ms(raw.timestamp);
 
         let mut matched_payment = None;
         let mut matched_webhook = None;
         for m in &methods {
-            if let Some(mut p) = extractor::extract_payment(&body, device_id, m) {
+            if let Some(mut p) =
+                extractor::extract_payment(&body, device_id, m, "sms", &sender, sim_slot)
+            {
                 let now = chrono::Utc::now().timestamp_millis();
                 if ts > 0 && ts < now {
                     p.timestamp = ts;
@@ -343,6 +383,7 @@ pub async fn ingest_sms_batch(
             device_id: device_id.to_string(),
             sender: sender.clone(),
             body: body.clone(),
+            sim_slot,
             timestamp: ts,
             is_payment: matched_payment.is_some(),
             payment_id: matched_payment.as_ref().map(|p| p.internal_id.clone()),
@@ -356,6 +397,7 @@ pub async fn ingest_sms_batch(
                     "device_id": device_id,
                     "sender": sender,
                     "body": body,
+                    "sim_slot": sim_slot,
                     "timestamp": ts,
                     "is_payment": matched_payment.is_some(),
                 }));
@@ -384,6 +426,13 @@ pub async fn ingest_sms_batch(
     (inserted, duplicates, payments)
 }
 
+pub enum UssdIngestOutcome {
+    Accepted(Option<PaymentView>),
+    IgnoredTerminal,
+    NotFound,
+    DeviceMismatch,
+}
+
 pub async fn ingest_ussd_response(
     state: &GatewayState,
     device_id: &str,
@@ -391,7 +440,7 @@ pub async fn ingest_ussd_response(
     status: String,
     response: String,
     timestamp: i64,
-) -> Option<PaymentView> {
+) -> UssdIngestOutcome {
     let status_lower = status.trim().to_lowercase();
     let ts = normalize_timestamp_ms(timestamp);
 
@@ -400,36 +449,49 @@ pub async fn ingest_ussd_response(
             .db
             .upsert_device(device_id, DevicePatch::default())
             .await;
-        return None;
+        return UssdIngestOutcome::Accepted(None);
     }
+
+    let final_status = match state
+        .db
+        .update_command_status(&execution_id, device_id, &status_lower, &response)
+        .await
+    {
+        Ok(CommandTransition::Updated(st)) => st,
+        Ok(CommandTransition::AlreadyTerminal) => return UssdIngestOutcome::IgnoredTerminal,
+        Ok(CommandTransition::NotFound) => return UssdIngestOutcome::NotFound,
+        Ok(CommandTransition::DeviceMismatch) => return UssdIngestOutcome::DeviceMismatch,
+        Err(e) => {
+            tracing::error!("update_command_status error: {}", e);
+            return UssdIngestOutcome::NotFound;
+        }
+    };
 
     let doc = UssdResponseDoc {
         id: None,
         execution_id: execution_id.clone(),
-        status: status_lower.clone(),
+        status: final_status.clone(),
         response: response.clone(),
         device_id: device_id.to_string(),
         timestamp: ts,
     };
     let _ = state.db.log_ussd(doc).await;
-    let _ = state
-        .db
-        .update_command_status(&execution_id, &status_lower, &response)
-        .await;
 
     state.broadcast_ui(json!({
         "type": "USSD_RESULT",
         "device_id": device_id,
         "execution_id": execution_id,
-        "status": status_lower,
+        "status": final_status,
         "response": response,
         "timestamp": ts,
     }));
 
-    if status_lower == "success" || status_lower == "success_forced" {
+    if final_status == "success" || final_status == "success_forced" {
         let methods = state.db.methods.read().await.clone();
         for m in &methods {
-            if let Some(payment) = extractor::extract_payment(&response, device_id, m) {
+            if let Some(payment) =
+                extractor::extract_payment(&response, device_id, m, "ussd", "", None)
+            {
                 if let Ok(Some(saved_view)) = state.db.save_payment_if_new(payment).await {
                     state.broadcast_ui(json!({
                         "type": "PAYMENT_DETECTED",
@@ -437,14 +499,14 @@ pub async fn ingest_ussd_response(
                         "timestamp": chrono::Utc::now().timestamp_millis(),
                     }));
                     extractor::spawn_webhook(m.webhook_url.clone(), saved_view.clone());
-                    return Some(saved_view);
+                    return UssdIngestOutcome::Accepted(Some(saved_view));
                 }
                 break;
             }
         }
     }
 
-    None
+    UssdIngestOutcome::Accepted(None)
 }
 
 async fn process_device_message(state: &GatewayState, device_id: &str, text: &str) {
@@ -458,6 +520,21 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_uppercase())
         .unwrap_or_default();
+
+    let is_resp = msg_type == "USSD_RESPONSE"
+        || (json_val.get("execution_id").is_some() && json_val.get("status").is_some());
+    let (allowed, _, _) = if is_resp {
+        state
+            .limiter
+            .check(&format!("ws_resp:{}", device_id), 120, 10_000)
+    } else {
+        state
+            .limiter
+            .check(&format!("ws:{}", device_id), 80, 10_000)
+    };
+    if !allowed {
+        return;
+    }
 
     match msg_type.as_str() {
         "DEVICE_INFO" | "HEARTBEAT" => {
@@ -517,7 +594,6 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
             }
         }
         _ => {
-            // Accepts BOTH v2 { type: "USSD_RESPONSE", ... } AND legacy { execution_id, status, response }
             let exec_id = json_val
                 .get("execution_id")
                 .and_then(|v| v.as_str())
@@ -539,8 +615,15 @@ async fn process_device_message(state: &GatewayState, device_id: &str, text: &st
                     .get("timestamp")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
-                ingest_ussd_response(state, device_id, eid.to_string(), st.to_string(), response, ts)
-                    .await;
+                let _ = ingest_ussd_response(
+                    state,
+                    device_id,
+                    eid.to_string(),
+                    st.to_string(),
+                    response,
+                    ts,
+                )
+                .await;
             }
         }
     }

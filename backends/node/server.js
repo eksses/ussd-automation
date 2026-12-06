@@ -10,12 +10,16 @@ const { WebSocketServer, WebSocket } = require('ws');
 const {
   createApp,
   ENGINE_VERSION,
+  evaluateTelemetryAlerts,
+  maybeSendDeviceAlert,
   processIncomingSms,
   processIncomingUssdResponse,
 } = require('./core/app');
 const { resolveDeviceIdentity, verifyAdminToken } = require('./core/auth');
 const { SlidingWindowLimiter } = require('./core/ratelimit');
 const { getSharedStore, normalizeTimestampMs } = require('./core/store');
+
+const MAX_UI_CLIENTS = 100;
 
 function loadEnvFile(filePath) {
   if (!fs.existsSync(filePath)) return;
@@ -58,6 +62,17 @@ function createStandaloneServer(options = {}) {
     }
   };
 
+  const disconnectWsDevice = (deviceId) => {
+    const ws = connectedDevices.get(deviceId);
+    if (!ws) return;
+    connectedDevices.delete(deviceId);
+    try {
+      ws.close(1000, 'Device removed by operator');
+    } catch {
+      // ignore
+    }
+  };
+
   const broadcastToUi = (event) => {
     if (dashboardClients.size === 0) return;
     let text;
@@ -84,6 +99,7 @@ function createStandaloneServer(options = {}) {
     getStore,
     isWsDeviceConnected,
     dispatchToWsDevice,
+    disconnectWsDevice,
     broadcastToUi,
     mountFallbackNotFound: false,
   });
@@ -96,20 +112,44 @@ function createStandaloneServer(options = {}) {
   const pwaDist = path.resolve(__dirname, '..', '..', 'dashboard', 'dist');
   const hasPwa = fs.existsSync(path.join(pwaDist, 'index.html'));
 
-  // Always expose lightweight embedded console at /console
-  app.get('/console', (req, res) => {
+  // Always expose lightweight embedded console at /legacy-console (and /console if no PWA)
+  app.get('/legacy-console', (req, res) => {
     if (fs.existsSync(fallbackHtml)) return res.sendFile(fallbackHtml);
     res.status(404).send('Console not found');
   });
 
   if (hasPwa) {
-    app.use(express.static(pwaDist, { maxAge: '1h', index: false }));
+    // Serve hashed assets long-lived, but NEVER cache service worker, manifest, or index.html
+    app.use(
+      '/assets',
+      express.static(path.join(pwaDist, 'assets'), { maxAge: '7d', immutable: true })
+    );
+    app.use(
+      express.static(pwaDist, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            base === 'sw.js' ||
+            base === 'registerSW.js' ||
+            base === 'manifest.webmanifest' ||
+            base.endsWith('.html')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+          }
+        },
+      })
+    );
     app.get('*', (req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       res.sendFile(path.join(pwaDist, 'index.html'));
     });
   } else {
     app.use(express.static(path.resolve(__dirname, 'public')));
     app.get('*', (req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       res.sendFile(fallbackHtml);
     });
   }
@@ -134,7 +174,8 @@ function createStandaloneServer(options = {}) {
         url.searchParams.get('device_id') || ''
       );
       if (!auth.ok) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        const statusText = auth.status === 403 ? 'Forbidden' : auth.status === 503 ? 'Service Unavailable' : 'Unauthorized';
+        socket.write(`HTTP/1.1 ${auth.status} ${statusText}\r\n\r\n`);
         socket.destroy();
         return;
       }
@@ -145,10 +186,16 @@ function createStandaloneServer(options = {}) {
     }
 
     if (url.pathname === '/ui') {
+      if (dashboardClients.size >= MAX_UI_CLIENTS) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       const headerAuth = String(req.headers.authorization || '');
       const bearer = headerAuth.replace(/^Bearer\s+/i, '').trim();
       const token = (url.searchParams.get('token') || bearer).trim();
-      if (!verifyAdminToken(token)) {
+      // Only full admin JWT sessions may open live UI feed (blocks scoped merchant API keys)
+      if (!verifyAdminToken(token, { allowApiKey: false })) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return;
@@ -205,11 +252,19 @@ function createStandaloneServer(options = {}) {
         for (const act of actions) {
           ws.send(JSON.stringify({ type: 'DEVICE_ACTION', action: act.action, timestamp: act.created_at }));
         }
-        // Flush any queued HTTP commands unless device is paused
+        // Flush queued HTTP commands 1 at a time with rollback if socket drops mid-send
         if (!config.paused) {
-          const pending = await store.claimPendingCommands(deviceId, 5);
-          for (const cmd of pending) {
-            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(cmd));
+          for (let i = 0; i < 5; i++) {
+            if (ws.readyState !== WebSocket.OPEN) break;
+            const pending = await store.claimPendingCommands(deviceId, 1);
+            if (pending.length === 0) break;
+            const cmd = pending[0];
+            try {
+              ws.send(JSON.stringify(cmd));
+            } catch {
+              await store.requeueCommand(cmd.execution_id, cmd).catch(() => {});
+              break;
+            }
           }
         }
       }
@@ -219,10 +274,6 @@ function createStandaloneServer(options = {}) {
 
     ws.on('message', async (raw) => {
       ws.isAlive = true;
-      // Protect server against device frame flood storms (max 80 frames / 10s)
-      const rate = wsFrameLimiter.check(`ws:${deviceId}`, 80, 10_000);
-      if (!rate.allowed) return;
-
       let parsed;
       try {
         parsed = JSON.parse(raw.toString('utf8'));
@@ -231,9 +282,17 @@ function createStandaloneServer(options = {}) {
       }
       if (!parsed || typeof parsed !== 'object') return;
 
+      const msgType = String(parsed.type || '').trim().toUpperCase();
+      const isUssdResp = msgType === 'USSD_RESPONSE' || (Boolean(parsed.execution_id) && Boolean(parsed.status));
+
+      // Separate bucket for critical USSD responses so log/SMS bursts never drop execution results
+      const rate = isUssdResp
+        ? wsFrameLimiter.check(`ws_resp:${deviceId}`, 120, 10_000)
+        : wsFrameLimiter.check(`ws:${deviceId}`, 80, 10_000);
+      if (!rate.allowed) return;
+
       try {
         const store = await getStore();
-        const msgType = String(parsed.type || '').trim().toUpperCase();
 
         if (msgType === 'DEVICE_INFO' || msgType === 'HEARTBEAT') {
           await store.upsertDevice(deviceId, { ...parsed, transport: 'websocket' });
@@ -243,6 +302,7 @@ function createStandaloneServer(options = {}) {
             broadcastToUi({ type: 'DEVICE_SIMS', device_id: deviceId, sims: device.sims, timestamp: now });
           }
           broadcastToUi({ type: 'DEVICE_STATUS', device_id: deviceId, status: 'online', device, timestamp: now });
+          evaluateTelemetryAlerts(deviceId, device, { isServerless: false });
           return;
         }
 
@@ -264,8 +324,7 @@ function createStandaloneServer(options = {}) {
           return;
         }
 
-        // Accepts BOTH v2 { type: "USSD_RESPONSE", ... } AND legacy { execution_id, status, response }
-        if (msgType === 'USSD_RESPONSE' || (parsed.execution_id && parsed.status)) {
+        if (isUssdResp) {
           await processIncomingUssdResponse(store, deviceId, parsed, broadcastToUi);
         }
       } catch (err) {
@@ -276,7 +335,6 @@ function createStandaloneServer(options = {}) {
     });
 
     const onDisconnect = async () => {
-      // Stale-socket guard: never clobber a newer active connection for same deviceId
       if (connectedDevices.get(deviceId) !== ws) return;
       connectedDevices.delete(deviceId);
       if (process.env.NODE_ENV !== 'test') {
@@ -284,6 +342,8 @@ function createStandaloneServer(options = {}) {
       }
       try {
         const store = await getStore();
+        const existing = await store.getDevice(deviceId, isWsDeviceConnected);
+        if (!existing) return; // Device was explicitly deleted
         await store.upsertDevice(deviceId, { last_seen: Date.now() });
         const device = await store.getDevice(deviceId, isWsDeviceConnected);
         broadcastToUi({
@@ -293,6 +353,7 @@ function createStandaloneServer(options = {}) {
           device,
           timestamp: Date.now(),
         });
+        maybeSendDeviceAlert('device.offline', deviceId, { last_seen: device?.last_seen || Date.now() }, { isServerless: false });
       } catch {
         // Ignore on shutdown
       }
@@ -344,6 +405,12 @@ function createStandaloneServer(options = {}) {
     }
     connectedDevices.clear();
     dashboardClients.clear();
+    try {
+      const store = await getStore();
+      if (store && typeof store.flush === 'function') await store.flush();
+    } catch {
+      // ignore
+    }
     await new Promise((resolve) => server.close(resolve));
   }
 

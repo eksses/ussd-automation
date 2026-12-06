@@ -111,6 +111,43 @@ export const api = {
   cancelExecution: (id) =>
     apiFetch(`/api/executions/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
   verifyPayment: (payload) => apiFetch('/api/verify', { method: 'POST', body: payload }),
+  listPayments: (params = {}) => {
+    const qs = new URLSearchParams();
+    if (params.status && params.status !== 'ALL') qs.set('status', params.status);
+    if (params.method && params.method !== 'all') qs.set('method', params.method);
+    if (params.q) qs.set('q', params.q);
+    if (params.limit != null) qs.set('limit', String(params.limit));
+    if (params.offset != null) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch(`/api/payments${suffix}`);
+  },
+  updatePaymentStatus: (id, status, note) =>
+    apiFetch(`/api/payments/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { status, note },
+    }),
+  retryPaymentWebhook: (id) =>
+    apiFetch(`/api/payments/${encodeURIComponent(id)}/retry-webhook`, { method: 'POST' }),
+  getAuditLogs: (limit = 100) => apiFetch(`/api/audit?limit=${encodeURIComponent(limit)}`),
+  downloadPaymentsCsv: async (params = {}) => {
+    const qs = new URLSearchParams();
+    if (params.status && params.status !== 'ALL') qs.set('status', params.status);
+    if (params.method && params.method !== 'all') qs.set('method', params.method);
+    if (params.q) qs.set('q', params.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const token = getToken();
+    const res = await fetch(`${getApiBase()}/api/payments/export.csv${suffix}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new ApiError(`Export failed (HTTP ${res.status})`, res.status, 'EXPORT_FAILED', null);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `epa-payments-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
   saveScript: (payload) => apiFetch('/api/scripts', { method: 'POST', body: payload }),
   deleteScript: (id) => apiFetch(`/api/scripts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   saveMethod: (payload) => apiFetch('/api/methods', { method: 'POST', body: payload }),

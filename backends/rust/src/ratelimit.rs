@@ -1,5 +1,6 @@
 use axum::http::HeaderMap;
 use dashmap::DashMap;
+use std::net::SocketAddr;
 
 /// Lock-free bounded sliding-window rate limiter built on DashMap.
 pub struct RateLimiter {
@@ -46,20 +47,26 @@ impl RateLimiter {
     }
 }
 
-pub fn client_ip(headers: &HeaderMap) -> String {
-    if let Some(fwd) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(first) = fwd.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-            return first.chars().take(64).collect();
+/// Resolves client IP safely. Proxy forwarding headers (`X-Forwarded-For` / `X-Real-IP`)
+/// are only trusted when `TRUST_PROXY=1` or `VERCEL=1` is explicitly set.
+pub fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
+    let trust_proxy = std::env::var("TRUST_PROXY").ok().as_deref() == Some("1")
+        || std::env::var("VERCEL").ok().as_deref() == Some("1");
+    if trust_proxy {
+        if let Some(fwd) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(first) = fwd.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                return first.chars().take(64).collect();
+            }
+        }
+        if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            let trimmed = real.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(64).collect();
+            }
         }
     }
-    if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let trimmed = real.trim();
-        if !trimmed.is_empty() {
-            return trimmed.chars().take(64).collect();
-        }
-    }
-    "unknown".to_string()
+    peer.ip().to_string()
 }

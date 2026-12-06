@@ -1,3 +1,9 @@
+const SENSITIVE_VAR_RE = /(?:^|[^a-z])(pin|mpin|tpin|epin|pass|password|secret|otp|cvv|token)(?:[^a-z]|$)/i;
+
+export function isSensitiveVarName(name = '') {
+  return SENSITIVE_VAR_RE.test(String(name || '').trim());
+}
+
 export function normTs(ts) {
   const n = Number(ts);
   if (!Number.isFinite(n) || n <= 0) return 0;
@@ -54,22 +60,48 @@ export function extractTemplateVars(code = '', steps = []) {
   return out;
 }
 
+/** Neutralizes spreadsheet formula injection (M10) before RFC-4180 CSV quoting. */
+export function csvEscapeCell(val) {
+  let s = String(val ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
 export function exportPaymentsCsv(payments) {
-  const cols = ['timestamp', 'method', 'status', 'amount', 'trx_id', 'sender', 'device_id'];
-  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const cols = [
+    'timestamp',
+    'method',
+    'category',
+    'status',
+    'amount',
+    'trx_id',
+    'sender',
+    'sms_sender',
+    'sim_slot',
+    'device_id',
+    'order_id',
+    'webhook_status',
+  ];
   const lines = [cols.join(',')];
   for (const p of payments) {
     lines.push(
       [
         normTs(p.timestamp) ? new Date(normTs(p.timestamp)).toISOString() : '',
         p.method,
+        p.category || 'CREDIT',
         p.status,
         p.amount,
         p.trx_id || '',
         p.sender || '',
+        p.sms_sender || '',
+        p.sim_slot !== null && p.sim_slot !== undefined ? `SIM ${Number(p.sim_slot) + 1}` : '',
         p.device_id || '',
+        p.claimed_reference || '',
+        p.webhook_status || '',
       ]
-        .map(esc)
+        .map(csvEscapeCell)
         .join(',')
     );
   }
@@ -95,4 +127,13 @@ export function makeIdempKey() {
     return crypto.randomUUID();
   }
   return `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function parseCsvList(raw = '') {
+  return String(raw || '')
+    .split(/[\n,]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .filter((v, i, arr) => arr.findIndex((x) => x.toLowerCase() === v.toLowerCase()) === i)
+    .slice(0, 50);
 }

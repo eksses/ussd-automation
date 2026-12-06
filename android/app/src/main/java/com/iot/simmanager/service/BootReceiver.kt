@@ -14,7 +14,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 /**
- * Restarts the gateway after device reboot ONLY when the operator explicitly left it enabled.
+ * Restarts the gateway after reboot, OEM quick-boot, or app upgrade ONLY when
+ * the operator explicitly left the service enabled. Falls back to scheduling
+ * WorkManager watchdog if Android 12+ rejects direct background FGS start.
  */
 @AndroidEntryPoint
 class BootReceiver : BroadcastReceiver() {
@@ -22,7 +24,8 @@ class BootReceiver : BroadcastReceiver() {
     @Inject lateinit var settingsManager: SettingsManager
 
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        val action = intent?.action ?: return
+        if (action !in ALLOWED_ACTIONS) return
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
@@ -30,12 +33,27 @@ class BootReceiver : BroadcastReceiver() {
                     settingsManager.serviceEnabledFlow.first()
                 } ?: false
                 if (enabled) {
-                    AppLogger.i("BootReceiver", "Auto-starting gateway after boot", localOnly = true)
-                    BackgroundUssdService.start(context.applicationContext)
+                    val appCtx = context.applicationContext
+                    AppLogger.i("BootReceiver", "Auto-starting gateway ($action)", localOnly = true)
+                    BackgroundUssdService.scheduleWatchdog(appCtx)
+                    try {
+                        BackgroundUssdService.start(appCtx)
+                    } catch (e: Exception) {
+                        AppLogger.w("BootReceiver", "Deferred FGS start to watchdog: ${e.message}", localOnly = true)
+                    }
                 }
             } finally {
                 pending.finish()
             }
         }
+    }
+
+    companion object {
+        private val ALLOWED_ACTIONS = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            "android.intent.action.QUICKBOOT_POWERON",
+            "com.htc.intent.action.QUICKBOOT_POWERON"
+        )
     }
 }

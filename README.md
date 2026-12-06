@@ -1,8 +1,8 @@
-# EPA Gateway — USSD & SMS Payment Automation (`v2.1`)
+# EPA Gateway — USSD & SMS Payment Automation (`v2.2`)
 
-Turn an always-charging Android phone into a reliable, unattended **USSD dialer** and **SMS payment verification gateway** — controllable from a clean, mobile-first web app (PWA) or simple REST API.
+Turn an always-charging Android phone into a hardened, unattended **USSD dialer** and **SMS payment verification gateway** — controllable from a clean, mobile-first web app (PWA) or simple REST API.
 
-Built for zero-human operation after setup: the phone wakes itself, bypasses a non-PIN lock screen, returns to the home screen, dials multi-step USSD menus automatically, forwards payment SMS, and accepts **live remote configuration** from your dashboard.
+Built for zero-human operation after setup: the phone wakes itself, bypasses a non-PIN lock screen, returns to the home screen, dials multi-step USSD menus automatically, forwards allowlisted payment SMS (with offline retry & dual-SIM slot tagging), and accepts **live remote configuration** from your dashboard.
 
 ---
 
@@ -10,15 +10,15 @@ Built for zero-human operation after setup: the phone wakes itself, bypasses a n
 
 ```text
 ussd-automation/
-├── android/            # Android agent app (Kotlin + Jetpack Compose, Android 8+)
-├── dashboard/          # Mobile-first Web PWA (React 19, Vite 6, Tailwind v4)
+├── android/            # Android agent app (Kotlin + Jetpack Compose, Android 8+, specialUse FGS)
+├── dashboard/          # Mobile-first Web PWA (React 19, Vite 6, Tailwind v4, inline QR)
 ├── api/                # Vercel serverless entry (wraps backends/node)
 ├── backends/
 │   ├── node/           # Node.js 26 backend (Neon Postgres + MongoDB + JSON)
 │   ├── go/             # Go 1.22 static binary backend (Neon Postgres + JSON)
 │   └── rust/           # Rust Axum backend (MongoDB + ultra-low RAM)
 ├── docs/
-│   └── PROTOCOL.md     # Complete EPA v2.1 API, WebSocket & webhook contract
+│   └── PROTOCOL.md     # Complete EPA v2.2 API, WebSocket & webhook contract
 ├── vercel.json         # Zero-config Vercel deploy config
 └── .env.example        # Shared environment variable template
 ```
@@ -27,9 +27,20 @@ ussd-automation/
 
 ---
 
+## Security Highlights (`v2.2`)
+
+- **Anti-SMS-Spoofing & Credit Isolation**: Per-method `allowed_senders` SMS whitelist (defaults: `bKash`, `NAGAD`/`Nagad`), credit-only bKash extractor, and `DEBIT` → `RECORDED` isolation (never claimable via `/api/verify`, never triggers `payment.captured` webhooks).
+- **Fail-Closed Device Auth & Per-Device Tokens**: Production requires `DEVICE_TOKEN` or per-device `DEVICE_TOKENS=phone-1:tokA,phone-2:tokB` (returns `503 DEVICE_AUTH_NOT_CONFIGURED` unless `ALLOW_OPEN_DEVICES=1`). Supports `X-Device-Token`.
+- **Scoped Merchant API Key**: `X-API-Key` is restricted to `/api/verify`, `/api/trigger`, `/api/executions/*`, and read-only listings (`raw_log` stripped). All config, rule, audit, CSV export, and `/ui` WebSocket operations require an Admin JWT (`403 ADMIN_ONLY`).
+- **PIN / OTP Redaction**: Sensitive USSD variables (`pin`, `mpin`, `otp`, `pass`, `secret`, `token`, `cvv`) are scrubbed from DB, logs, WS broadcasts, and responses immediately upon dispatch/claim.
+- **Strict SSRF Webhook Defense**: Disables redirects, checks live DNS answers, rejects userinfo URLs, and blocks private/loopback/CGNAT/ULA/link-local/metadata IP ranges.
+- **Android Hardening**: Confirmation dialog on `epa://setup` deep links, `network_security_config.xml` (HTTPS required outside loopback), `foregroundServiceType="specialUse"` (Android 14 compliant), no blind Tier-2 re-dial for parameterized USSD codes, offline SMS retry queue with 2-minute overlap, persisted `seenExecutionIds`, and carrier error text detection.
+
+---
+
 ## Backend Ranking & Which One to Choose
 
-All three backends speak the **exact same `EPA v2.1` protocol** — the Android app and Web Dashboard work identically with every single one (including remote device config, remote actions, anti-spam rate limits, idempotency keys, SSRF webhook protection, and atomic payment verification).
+All three backends speak the **exact same `EPA v2.2` protocol** — the Android app and Web Dashboard work identically with every single one (including remote device config, remote actions, anti-spam rate limits, atomic idempotency keys, SSRF webhook protection, CSV formula neutralization, and atomic payment verification).
 
 | Rank | Backend | Databases | Best For | Memory | Real-Time WS | Serverless (Vercel) |
 | :---: | :--- | :--- | :--- | :---: | :---: | :---: |
@@ -189,7 +200,7 @@ Full API, remote config, WebSocket, error codes, and webhook signature docs live
 # Build Dashboard PWA
 npm run build
 
-# Run Node.js v2.1 API & reliability test suite
+# Run Node.js v2.2 API & security regression test suite
 npm test
 
 # Run dashboard in live Vite dev mode (proxies /api, /ws, /ui -> :3000)

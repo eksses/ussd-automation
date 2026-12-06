@@ -1,12 +1,19 @@
 use axum::{
-    http::header::{HeaderName, AUTHORIZATION, CONNECTION, CONTENT_TYPE, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE},
-    routing::{delete, get, post},
+    http::{
+        header::{
+            HeaderName, AUTHORIZATION, CONNECTION, CONTENT_TYPE, SEC_WEBSOCKET_KEY,
+            SEC_WEBSOCKET_VERSION, UPGRADE,
+        },
+        HeaderValue, Method,
+    },
+    routing::{delete, get, patch, post},
     Router,
 };
 use clap::Parser;
 use dashmap::DashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 mod api;
 mod auth;
@@ -17,7 +24,7 @@ mod ratelimit;
 mod storage;
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "EPA Rust Engine v2.1.0", long_about = None)]
+#[command(author, version, about = "EPA Rust Engine v2.2.0", long_about = None)]
 struct Config {
     /// MongoDB connection URI (supports DATABASE_URL or MONGODB_URI)
     #[arg(short, long, env = "DATABASE_URL")]
@@ -35,11 +42,55 @@ struct Config {
 fn redact_uri(uri: &str) -> String {
     if let Some(scheme_end) = uri.find("://") {
         let rest = &uri[scheme_end + 3..];
-        if let Some(at_idx) = rest.find('@') {
-            return format!("{}://***:***@{}", &uri[..scheme_end], &rest[at_idx + 1..]);
+        let auth_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_idx) = authority.rfind('@') {
+            return format!(
+                "{}://***:***@{}",
+                &uri[..scheme_end],
+                &rest[at_idx + 1..]
+            );
         }
     }
     uri.to_string()
+}
+
+fn build_cors_layer() -> CorsLayer {
+    let raw = std::env::var("CORS_ORIGINS").unwrap_or_default();
+    let origins: Vec<HeaderValue> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect();
+
+    let base = CorsLayer::new()
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("x-device-token"),
+            HeaderName::from_static("x-device-id"),
+            HeaderName::from_static("idempotency-key"),
+            UPGRADE,
+            CONNECTION,
+            SEC_WEBSOCKET_KEY,
+            SEC_WEBSOCKET_VERSION,
+        ]);
+
+    if origins.is_empty() {
+        base.allow_origin(Any)
+    } else {
+        base.allow_origin(AllowOrigin::list(origins))
+    }
 }
 
 #[tokio::main]
@@ -51,7 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(&config.log_level)
         .init();
 
-    // Initialize auth configuration early to surface dev-default warnings at startup
+    // Initialize auth configuration early to surface startup warnings
     let _ = auth::get_auth_config();
 
     let db_uri = config
@@ -86,7 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Public routes
         .route("/api/health", get(api::health))
         .route("/api/login", post(api::login))
-        // Device HTTP Protocol (also compatible with fallback & polling)
+        // Device HTTP Protocol
         .route("/api/device/heartbeat", post(api::device_heartbeat))
         .route("/api/device/sms", post(api::submit_device_sms))
         .route(
@@ -106,6 +157,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/devices/:id/actions", post(api::send_device_action))
         .route("/api/sms", get(api::list_sms))
         .route("/api/payments", get(api::get_payments))
+        .route("/api/payments/export.csv", get(api::export_payments_csv))
+        .route("/api/payments/:id", patch(api::update_payment_status))
         .route("/api/verify", post(api::verify_payment))
         .route("/api/methods", get(api::get_methods).post(api::add_method))
         .route("/api/methods/test", post(api::test_method))
@@ -120,23 +173,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/executions/:id/cancel", post(api::cancel_execution))
         .route("/api/ussd/history", get(api::get_ussd_history))
         .route("/api/credentials", get(api::get_credentials))
-        .layer(CorsLayer::permissive().allow_headers([
-            AUTHORIZATION,
-            CONTENT_TYPE,
-            HeaderName::from_static("x-api-key"),
-            HeaderName::from_static("x-device-id"),
-            HeaderName::from_static("idempotency-key"),
-            UPGRADE,
-            CONNECTION,
-            SEC_WEBSOCKET_KEY,
-            SEC_WEBSOCKET_VERSION,
-        ]))
+        .layer(build_cors_layer())
         .with_state(gateway_state);
 
-    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.port));
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("Listening on http://{}", addr);
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

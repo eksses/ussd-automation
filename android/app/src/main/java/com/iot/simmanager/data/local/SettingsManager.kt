@@ -10,7 +10,10 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import com.iot.simmanager.data.remote.models.RemoteDeviceConfig
+import com.iot.simmanager.data.remote.models.SmsItemDto
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -44,6 +47,7 @@ data class GatewayConfig(
     val stepInputDelayMs: Long,
     val tier2TimeoutMs: Long,
     val settlingDelayMs: Long,
+    val smsSenderAllowlist: List<String>,
     val configVersion: Int
 )
 
@@ -51,6 +55,9 @@ data class GatewayConfig(
 class SettingsManager @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
+    private val gson = Gson()
+    private val smsListType = object : TypeToken<List<SmsItemDto>>() {}.type
+
     private object Keys {
         val SERVER_URL = stringPreferencesKey("server_url")
         val LEGACY_WS_URL = stringPreferencesKey("ws_url")
@@ -67,6 +74,9 @@ class SettingsManager @Inject constructor(
         val KEEP_AWAKE_ON_CHARGE = booleanPreferencesKey("keep_awake_on_charge")
         val PAUSED = booleanPreferencesKey("remote_paused")
         val LAST_SYNCED_SMS_TS = longPreferencesKey("last_synced_sms_ts")
+        val SMS_SENDER_ALLOWLIST = stringPreferencesKey("sms_sender_allowlist")
+        val PENDING_SMS_QUEUE = stringPreferencesKey("pending_sms_queue_json")
+        val SEEN_EXECUTION_IDS = stringPreferencesKey("seen_execution_ids")
         val CONFIG_VERSION = intPreferencesKey("remote_config_version")
 
         val INTER_COMMAND_DELAY_MS = longPreferencesKey("inter_command_delay_ms")
@@ -121,6 +131,13 @@ class SettingsManager @Inject constructor(
             stepInputDelayMs = (prefs[Keys.STEP_INPUT_DELAY_MS] ?: 350L).coerceIn(50L, 5000L),
             tier2TimeoutMs = (prefs[Keys.TIER2_TIMEOUT_MS] ?: 35000L).coerceIn(5000L, 120000L),
             settlingDelayMs = (prefs[Keys.SETTLING_DELAY_MS] ?: 600L).coerceIn(0L, 5000L),
+            smsSenderAllowlist = prefs[Keys.SMS_SENDER_ALLOWLIST]
+                .orEmpty()
+                .split('\n')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(50),
             configVersion = prefs[Keys.CONFIG_VERSION] ?: 0
         )
     }
@@ -234,6 +251,10 @@ class SettingsManager @Inject constructor(
             remote.stepInputDelayMs?.let { prefs[Keys.STEP_INPUT_DELAY_MS] = it.coerceIn(50L, 5000L) }
             remote.tier2TimeoutMs?.let { prefs[Keys.TIER2_TIMEOUT_MS] = it.coerceIn(5000L, 120000L) }
             remote.settlingDelayMs?.let { prefs[Keys.SETTLING_DELAY_MS] = it.coerceIn(0L, 5000L) }
+            remote.smsSenderAllowlist?.let { list ->
+                val clean = list.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(50)
+                prefs[Keys.SMS_SENDER_ALLOWLIST] = clean.joinToString("\n")
+            }
             if (remote.version > 0) {
                 prefs[Keys.CONFIG_VERSION] = remote.version
             }
@@ -253,6 +274,65 @@ class SettingsManager @Inject constructor(
         context.dataStore.edit { prefs ->
             val prev = prefs[Keys.LAST_SYNCED_SMS_TS] ?: 0L
             if (ts > prev) prefs[Keys.LAST_SYNCED_SMS_TS] = ts
+        }
+    }
+
+    /** Persistent offline SMS retry queue (bounded to 200 entries; zero Room migration risk). */
+    suspend fun enqueuePendingSms(items: List<SmsItemDto>) {
+        if (items.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val raw = prefs[Keys.PENDING_SMS_QUEUE].orEmpty()
+            val existing: MutableList<SmsItemDto> = if (raw.isNotBlank()) {
+                runCatching { gson.fromJson<List<SmsItemDto>>(raw, smsListType).orEmpty().toMutableList() }
+                    .getOrDefault(mutableListOf())
+            } else {
+                mutableListOf()
+            }
+            val seen = HashSet<String>(existing.size + items.size)
+            for (e in existing) {
+                seen.add("${e.sender}|${e.timestamp}|${e.body.hashCode()}")
+            }
+            for (item in items) {
+                val key = "${item.sender}|${item.timestamp}|${item.body.hashCode()}"
+                if (seen.add(key)) existing.add(item)
+            }
+            val trimmed = if (existing.size > 200) existing.takeLast(200) else existing
+            prefs[Keys.PENDING_SMS_QUEUE] = gson.toJson(trimmed)
+        }
+    }
+
+    suspend fun getPendingSms(): List<SmsItemDto> {
+        val raw = context.dataStore.data.first()[Keys.PENDING_SMS_QUEUE].orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return runCatching { gson.fromJson<List<SmsItemDto>>(raw, smsListType).orEmpty() }
+            .getOrDefault(emptyList())
+    }
+
+    suspend fun setPendingSms(remaining: List<SmsItemDto>) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.PENDING_SMS_QUEUE] = if (remaining.isEmpty()) "" else gson.toJson(remaining.takeLast(200))
+        }
+    }
+
+    /** Persists recent execution IDs across process kills/reboots to prevent double-dialing. */
+    suspend fun loadSeenExecutionIds(): List<String> {
+        val raw = context.dataStore.data.first()[Keys.SEEN_EXECUTION_IDS].orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.takeLast(250)
+    }
+
+    suspend fun recordSeenExecutionId(executionId: String) {
+        val id = executionId.trim()
+        if (id.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val cur = prefs[Keys.SEEN_EXECUTION_IDS]
+                .orEmpty()
+                .split('\n')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it != id }
+                .toMutableList()
+            cur.add(id)
+            prefs[Keys.SEEN_EXECUTION_IDS] = cur.takeLast(250).joinToString("\n")
         }
     }
 }

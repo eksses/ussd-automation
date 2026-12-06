@@ -41,13 +41,35 @@ class UssdAccessibilityService : AccessibilityService() {
     @Volatile private var retryCountForStep: Int = 0
     @Volatile private var simPickerHandledForSession: String = ""
 
+    // Keep Send labels distinct from Dismiss labels so dismiss never triggers Send
     private val sendLabels = listOf(
-        "send", "reply", "submit", "ok", "next", "confirm", "yes",
-        "পাঠান", "ঠিক আছে", "উত্তর"
+        "send", "reply", "submit", "next", "confirm", "yes",
+        "পাঠান", "উত্তর"
     )
+    private val sendFallbackLabels = listOf("ok", "ঠিক আছে")
     private val dismissLabels = listOf(
-        "ok", "cancel", "close", "dismiss", "done",
-        "ঠিক আছে", "বাতিল", "বন্ধ"
+        "cancel", "close", "dismiss", "done", "ok",
+        "বাতিল", "বন্ধ", "ঠিক আছে"
+    )
+    private val carrierErrorPatterns = listOf(
+        "connection problem or invalid mmi code",
+        "invalid mmi code",
+        "invalid input",
+        "wrong pin",
+        "incorrect pin",
+        "insufficient balance",
+        "insufficient fund",
+        "not enough balance",
+        "service unavailable",
+        "service is temporarily unavailable",
+        "session expired",
+        "session timed out",
+        "transaction failed",
+        "request failed",
+        "unable to process",
+        "invalid option",
+        "wrong menu",
+        "error performing request"
     )
 
     override fun onServiceConnected() {
@@ -102,7 +124,7 @@ class UssdAccessibilityService : AccessibilityService() {
         return try {
             val pkg = candidate.packageName?.toString().orEmpty().lowercase()
             if (pkg.contains("phone") || pkg.contains("telecom") || pkg.contains("stk")) {
-                clickMatchingButton(candidate, dismissLabels)
+                clickMatchingButton(candidate, dismissLabels, isPositive = false)
             } else {
                 false
             }
@@ -180,7 +202,7 @@ class UssdAccessibilityService : AccessibilityService() {
                     if (now - session.startedAtMs >= session.gracePeriodMs &&
                         (lastStepActionAtMs == 0L || now - lastStepActionAtMs >= session.settlingDelayMs)
                     ) {
-                        if (session.dismissAfterUssd) clickMatchingButton(root, dismissLabels)
+                        if (session.dismissAfterUssd) clickMatchingButton(root, dismissLabels, isPositive = false)
                         AccessibilityStateManager.completeSession(
                             session.executionId,
                             UssdExecutionResult.Failure(
@@ -219,7 +241,8 @@ class UssdAccessibilityService : AccessibilityService() {
                                 return@launch
                             }
                             delay(session.stepInputDelayMs)
-                            val clicked = clickMatchingButton(freshRoot, sendLabels)
+                            val clicked = clickMatchingButton(freshRoot, sendLabels, isPositive = true) ||
+                                clickMatchingButton(freshRoot, sendFallbackLabels, isPositive = true)
                             if (!clicked) {
                                 handleInputRetry(session, "Could not tap Send for step ${currentIdx + 1}")
                                 return@launch
@@ -249,12 +272,14 @@ class UssdAccessibilityService : AccessibilityService() {
             }
 
             if (session.dismissAfterUssd) {
-                clickMatchingButton(root, dismissLabels)
+                clickMatchingButton(root, dismissLabels, isPositive = false)
             }
-            AccessibilityStateManager.completeSession(
-                session.executionId,
+            val finalResult = if (isCarrierErrorText(extracted)) {
+                UssdExecutionResult.Failure(extracted, "failed")
+            } else {
                 UssdExecutionResult.Success(extracted)
-            )
+            }
+            AccessibilityStateManager.completeSession(session.executionId, finalResult)
         } finally {
             safeRecycle(root)
         }
@@ -472,7 +497,16 @@ class UssdAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun clickMatchingButton(root: AccessibilityNodeInfo, labels: List<String>): Boolean {
+    private fun isCarrierErrorText(text: String): Boolean {
+        val lower = text.lowercase()
+        return carrierErrorPatterns.any { lower.contains(it) }
+    }
+
+    private fun clickMatchingButton(
+        root: AccessibilityNodeInfo,
+        labels: List<String>,
+        isPositive: Boolean
+    ): Boolean {
         for (label in labels) {
             val matches = root.findAccessibilityNodeInfosByText(label) ?: continue
             var clicked = false
@@ -490,12 +524,13 @@ class UssdAccessibilityService : AccessibilityService() {
             }
             if (clicked) return true
         }
-        return clickButtonRecursive(root, labels, depth = 0)
+        return clickButtonRecursive(root, labels, isPositive, depth = 0)
     }
 
     private fun clickButtonRecursive(
         node: AccessibilityNodeInfo,
         labels: List<String>,
+        isPositive: Boolean,
         depth: Int
     ): Boolean {
         if (depth > 12) return false
@@ -503,14 +538,19 @@ class UssdAccessibilityService : AccessibilityService() {
         if (cls.endsWith("Button", ignoreCase = true) && node.isClickable && node.isEnabled) {
             val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
             val resId = node.viewIdResourceName.orEmpty().lowercase()
-            if (resId.endsWith("button1") || resId.endsWith("send") || labels.any { txt == it.lowercase() }) {
+            val matchesId = if (isPositive) {
+                resId.endsWith("button1") || resId.endsWith("send")
+            } else {
+                resId.endsWith("button2") || resId.endsWith("button3") || resId.endsWith("cancel")
+            }
+            if (matchesId || labels.any { txt == it.lowercase() }) {
                 return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             }
         }
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             try {
-                if (clickButtonRecursive(child, labels, depth + 1)) return true
+                if (clickButtonRecursive(child, labels, isPositive, depth + 1)) return true
             } finally {
                 safeRecycle(child)
             }

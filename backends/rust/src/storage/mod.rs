@@ -1,16 +1,17 @@
 use crate::auth::sha256_hex;
-use crate::extractor::{format_minor, parse_amount_to_minor};
+use crate::extractor::{format_minor, parse_amount_to_minor, redact_steps};
 use crate::models::{
     normalize_timestamp_ms, DeviceActionDoc, DeviceConfig, DeviceConfigDoc, DeviceConfigPatch,
     DeviceDoc, DeviceLogDoc, DevicePatch, Extractor, Payment, PaymentMethod, PaymentView,
     SmsLogDoc, UssdCommandDoc, UssdRequest, UssdResponseDoc, UssdScript, ACTION_TTL_MS,
-    COMMAND_TTL_MS, PAYMENT_WINDOW_MS,
+    COMMAND_TTL_MS, DISPATCHED_TIMEOUT_MS, PAYMENT_WINDOW_MS,
 };
 use futures_util::stream::StreamExt;
 use mongodb::bson::{doc, oid::ObjectId, to_bson, Document};
 use mongodb::error::ErrorKind;
 use mongodb::options::{IndexOptions, ReturnDocument};
 use mongodb::{Client, Collection, Database, IndexModel};
+use regex::Regex;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -20,6 +21,20 @@ pub enum VerifyError {
     Conflict(&'static str, String),
     Gone(String),
     Internal(String),
+}
+
+pub enum CommandTransition {
+    Updated(String),
+    AlreadyTerminal,
+    NotFound,
+    DeviceMismatch,
+}
+
+fn is_terminal_ussd_status(st: &str) -> bool {
+    matches!(
+        st,
+        "success" | "success_forced" | "failed" | "error" | "timeout" | "cancelled"
+    )
 }
 
 pub struct DbState {
@@ -171,10 +186,11 @@ impl DbState {
                     id: Some(ObjectId::new()),
                     name: "bKash".to_string(),
                     identifier: "bkash".to_string(),
+                    allowed_senders: vec!["bKash".to_string()],
                     extractors: vec![
                         Extractor {
                             field_name: "amount".to_string(),
-                            regex: r"(?i)(?:received|cash in|payment|sent)\s+Tk\s+([\d,]+(?:\.\d{1,2})?)".to_string(),
+                            regex: r"(?i)(?:received|cash in|payment received)\s+Tk\s+([\d,]+(?:\.\d{1,2})?)".to_string(),
                             group_index: 1,
                         },
                         Extractor {
@@ -184,7 +200,7 @@ impl DbState {
                         },
                         Extractor {
                             field_name: "sender".to_string(),
-                            regex: r"(?i)(?:from|to)\s+(0?1[0-9]{9}|\+?[0-9]{7,15})".to_string(),
+                            regex: r"(?i)from\s+(0?1[0-9]{9}|\+?[0-9]{7,15})".to_string(),
                             group_index: 1,
                         },
                     ],
@@ -196,6 +212,7 @@ impl DbState {
                     id: Some(ObjectId::new()),
                     name: "Nagad".to_string(),
                     identifier: "nagad".to_string(),
+                    allowed_senders: vec!["NAGAD".to_string(), "Nagad".to_string()],
                     extractors: vec![
                         Extractor {
                             field_name: "amount".to_string(),
@@ -477,45 +494,145 @@ impl DbState {
     pub async fn list_payments(
         &self,
         status_filter: Option<&str>,
+        method_filter: Option<&str>,
+        search_q: Option<&str>,
         limit: usize,
+        offset: u64,
     ) -> mongodb::error::Result<Vec<PaymentView>> {
         let now = chrono::Utc::now().timestamp_millis();
+        let cutoff = now - PAYMENT_WINDOW_MS;
+        let mut filter = doc! {};
+
+        if let Some(m) = method_filter.map(|s| s.trim().to_lowercase()) {
+            if !m.is_empty() && m != "all" {
+                filter.insert("method", m);
+            }
+        }
+        if let Some(st) = status_filter.map(|s| s.trim().to_uppercase()) {
+            match st.as_str() {
+                "" | "ALL" => {}
+                "UNUSED" => {
+                    filter.insert("status", "UNUSED");
+                    filter.insert("timestamp", doc! { "$gte": cutoff });
+                }
+                "EXPIRED" => {
+                    filter.insert("status", "UNUSED");
+                    filter.insert("timestamp", doc! { "$lt": cutoff });
+                }
+                "CLAIMED" => {
+                    filter.insert("status", doc! { "$in": ["CLAIMED", "SUCCESS"] });
+                }
+                other => {
+                    filter.insert("status", other);
+                }
+            }
+        }
+        if let Some(q) = search_q.map(str::trim).filter(|s| !s.is_empty()) {
+            let rx = regex::escape(q);
+            filter.insert(
+                "$or",
+                vec![
+                    doc! { "trx_id": { "$regex": rx.clone(), "$options": "i" } },
+                    doc! { "sender": { "$regex": rx.clone(), "$options": "i" } },
+                    doc! { "amount": { "$regex": rx.clone(), "$options": "i" } },
+                    doc! { "device_id": { "$regex": rx.clone(), "$options": "i" } },
+                    doc! { "claimed_reference": { "$regex": rx, "$options": "i" } },
+                ],
+            );
+        }
+
         let mut cursor = self
             .db
             .collection::<Payment>("payments")
-            .find(doc! {})
+            .find(filter)
             .sort(doc! { "timestamp": -1, "_id": -1 })
-            .limit((limit * 2) as i64)
+            .skip(offset)
+            .limit(limit as i64)
             .await?;
         let mut out = Vec::new();
         while let Some(res) = cursor.next().await {
             if let Ok(p) = res {
-                let view = p.into_view(now);
-                if let Some(st) = status_filter {
-                    if !st.is_empty() && st != "ALL" && view.status != st {
-                        continue;
-                    }
-                }
-                out.push(view);
-                if out.len() >= limit {
-                    break;
-                }
+                out.push(p.into_view(now));
             }
         }
         Ok(out)
+    }
+
+    pub async fn update_payment_status(
+        &self,
+        id: &str,
+        next_status: &str,
+        note: Option<String>,
+    ) -> Result<PaymentView, (axum::http::StatusCode, &'static str, String)> {
+        let st = next_status.trim().to_uppercase();
+        if !matches!(st.as_str(), "UNUSED" | "CLAIMED" | "VOID" | "REFUNDED") {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                "INVALID_STATUS",
+                "Allowed statuses: UNUSED, CLAIMED, VOID, REFUNDED.".to_string(),
+            ));
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut set_doc = doc! { "status": &st };
+        if st == "CLAIMED" {
+            set_doc.insert("claimed_at", now);
+        } else if st == "UNUSED" {
+            set_doc.insert("claimed_at", mongodb::bson::Bson::Null);
+            set_doc.insert("claimed_reference", mongodb::bson::Bson::Null);
+        }
+        if let Some(n) = note {
+            let trimmed: String = n.trim().chars().take(256).collect();
+            if trimmed.is_empty() {
+                set_doc.insert("note", mongodb::bson::Bson::Null);
+            } else {
+                set_doc.insert("note", trimmed);
+            }
+        }
+        let filter = if let Ok(oid) = ObjectId::parse_str(id) {
+            doc! { "$or": [{ "internal_id": id }, { "_id": oid }] }
+        } else {
+            doc! { "internal_id": id }
+        };
+        let coll = self.db.collection::<Payment>("payments");
+        match coll
+            .find_one_and_update(filter, doc! { "$set": set_doc })
+            .return_document(ReturnDocument::After)
+            .await
+        {
+            Ok(Some(p)) => Ok(p.into_view(now)),
+            Ok(None) => Err((
+                axum::http::StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "Payment not found.".to_string(),
+            )),
+            Err(e) => Err((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "DB_ERROR",
+                e.to_string(),
+            )),
+        }
     }
 
     pub async fn verify_and_claim_payment(
         &self,
         trx_id: Option<String>,
         sender_suffix: Option<String>,
+        method: Option<String>,
+        order_id: Option<String>,
+        exact_amount: bool,
         required_amount: &str,
-    ) -> Result<PaymentView, VerifyError> {
+    ) -> Result<(PaymentView, bool, i64), VerifyError> {
         let clean_trx = trx_id
             .map(|s| s.trim().to_uppercase())
             .filter(|s| !s.is_empty());
         let clean_suffix = sender_suffix
             .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clean_method = method
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let clean_order: Option<String> = order_id
+            .map(|s| s.trim().chars().take(128).collect::<String>())
             .filter(|s| !s.is_empty());
 
         if clean_trx.is_none() && clean_suffix.is_none() {
@@ -524,11 +641,23 @@ impl DbState {
                 "Provide trx_id or sender_suffix to verify a payment.".to_string(),
             ));
         }
+        if clean_trx.is_none() {
+            if let Some(ref suf) = clean_suffix {
+                if suf.len() < 4 {
+                    return Err(VerifyError::BadRequest(
+                        "INVALID_SENDER_SUFFIX",
+                        "sender_suffix must be at least 4 characters when trx_id is omitted."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
 
         let required_minor = parse_amount_to_minor(required_amount).ok_or_else(|| {
             VerifyError::BadRequest(
                 "INVALID_AMOUNT",
-                "Amount must be a positive number (e.g. \"500.00\").".to_string(),
+                "Amount must be a positive number with up to 2 decimal places (e.g. \"500.00\")."
+                    .to_string(),
             )
         })?;
 
@@ -538,11 +667,30 @@ impl DbState {
 
         let coll: Collection<Payment> = self.db.collection("payments");
 
-        if let Some(ref tid) = clean_trx {
-            let mut by_trx_cur = coll
-                .find(doc! {
-                    "trx_id": { "$regex": format!("^{}$", regex::escape(tid)), "$options": "i" }
+        // Idempotent replay by merchant order_id
+        if let Some(ref oid_ref) = clean_order {
+            if let Ok(Some(existing)) = coll
+                .find_one(doc! {
+                    "claimed_reference": oid_ref,
+                    "status": { "$in": ["CLAIMED", "SUCCESS"] }
                 })
+                .await
+            {
+                let view = existing.into_view(now);
+                let over = (view.amount_minor - required_minor).max(0);
+                return Ok((view, true, over));
+            }
+        }
+
+        if let Some(ref tid) = clean_trx {
+            let mut by_trx_filter = doc! {
+                "trx_id": { "$regex": format!("^{}$", regex::escape(tid)), "$options": "i" }
+            };
+            if let Some(ref m) = clean_method {
+                by_trx_filter.insert("method", m.as_str());
+            }
+            let mut by_trx_cur = coll
+                .find(by_trx_filter)
                 .limit(5)
                 .await
                 .map_err(|e| VerifyError::Internal(e.to_string()))?;
@@ -555,7 +703,10 @@ impl DbState {
             if !by_trx.is_empty() {
                 if let Some(ref suf) = clean_suffix {
                     let suf_low = suf.to_lowercase();
-                    if !by_trx.iter().any(|p| p.sender.to_lowercase().ends_with(&suf_low)) {
+                    if !by_trx
+                        .iter()
+                        .any(|p| p.sender.to_lowercase().ends_with(&suf_low))
+                    {
                         return Err(VerifyError::NotFound(
                             "No matching payment found for TrxID and sender suffix.".to_string(),
                         ));
@@ -563,9 +714,29 @@ impl DbState {
                 }
                 let has_fresh_unused = by_trx.iter().any(|p| {
                     p.status.to_uppercase() == "UNUSED"
+                        && p.category.to_uppercase() != "DEBIT"
                         && normalize_timestamp_ms(p.timestamp) >= cutoff_ms
                 });
                 if !has_fresh_unused {
+                    if by_trx.iter().any(|p| {
+                        p.category.to_uppercase() == "DEBIT"
+                            || p.status.to_uppercase() == "RECORDED"
+                    }) {
+                        return Err(VerifyError::BadRequest(
+                            "REJECT_DEBIT",
+                            "Outgoing/debit transactions cannot be claimed as incoming payments."
+                                .to_string(),
+                        ));
+                    }
+                    if by_trx
+                        .iter()
+                        .any(|p| matches!(p.status.to_uppercase().as_str(), "VOID" | "REFUNDED"))
+                    {
+                        return Err(VerifyError::Conflict(
+                            "REJECT_VOIDED",
+                            "This payment was voided or refunded.".to_string(),
+                        ));
+                    }
                     let claimed_any = by_trx.iter().any(|p| {
                         let st = p.status.to_uppercase();
                         st == "CLAIMED" || st == "SUCCESS"
@@ -585,12 +756,16 @@ impl DbState {
 
         let mut filter = doc! {
             "status": "UNUSED",
+            "category": { "$ne": "DEBIT" },
             "$or": [
                 { "timestamp": { "$gte": cutoff_ms } },
                 { "timestamp": { "$lt": 1_000_000_000_000i64, "$gte": cutoff_sec } },
             ],
         };
 
+        if let Some(m) = clean_method {
+            filter.insert("method", m);
+        }
         if let Some(tid) = clean_trx {
             filter.insert(
                 "trx_id",
@@ -645,22 +820,37 @@ impl DbState {
                 ),
             ));
         }
+        if exact_amount && actual_minor != required_minor {
+            return Err(VerifyError::BadRequest(
+                "REJECT_OVERPAID",
+                format!(
+                    "Received {}; exact amount {} required.",
+                    format_minor(actual_minor),
+                    format_minor(required_minor)
+                ),
+            ));
+        }
 
         let target_oid = target
             .id
             .ok_or_else(|| VerifyError::Internal("Payment document missing _id.".to_string()))?;
 
+        let mut claim_set = doc! { "status": "CLAIMED", "claimed_at": now };
+        if let Some(ref oid_ref) = clean_order {
+            claim_set.insert("claimed_reference", oid_ref.as_str());
+        }
+
         let claimed = coll
             .find_one_and_update(
                 doc! { "_id": target_oid, "status": "UNUSED" },
-                doc! { "$set": { "status": "CLAIMED", "claimed_at": now } },
+                doc! { "$set": claim_set },
             )
             .return_document(ReturnDocument::After)
             .await
             .map_err(|e| VerifyError::Internal(e.to_string()))?;
 
         match claimed {
-            Some(p) => Ok(p.into_view(now)),
+            Some(p) => Ok((p.into_view(now), false, actual_minor - required_minor)),
             None => Err(VerifyError::Conflict(
                 "REJECT_ALREADY_CLAIMED",
                 "Payment was already claimed by another request.".to_string(),
@@ -673,6 +863,8 @@ impl DbState {
         execution_id: &str,
         device_id: &str,
         payload: UssdRequest,
+        sensitive_indices: Vec<usize>,
+        success_pattern: String,
         delivery: &str,
         status: &str,
     ) -> mongodb::error::Result<()> {
@@ -682,6 +874,8 @@ impl DbState {
             execution_id: execution_id.to_string(),
             device_id: device_id.to_string(),
             payload,
+            sensitive_indices,
+            success_pattern,
             delivery: delivery.to_string(),
             status: status.to_string(),
             created_at: now,
@@ -696,26 +890,43 @@ impl DbState {
         Ok(())
     }
 
-    pub async fn claim_pending_commands(
+    pub async fn requeue_command(
         &self,
-        device_id: &str,
-        limit: usize,
-    ) -> mongodb::error::Result<Vec<UssdRequest>> {
+        execution_id: &str,
+        orig_steps: &[String],
+    ) -> mongodb::error::Result<()> {
         let now = chrono::Utc::now().timestamp_millis();
+        let steps_vec: Vec<String> = orig_steps.to_vec();
+        self.db
+            .collection::<UssdCommandDoc>("ussd_commands")
+            .update_one(
+                doc! { "execution_id": execution_id, "status": "dispatched" },
+                doc! {
+                    "$set": {
+                        "status": "queued",
+                        "delivery": "http_poll",
+                        "updated_at": now,
+                        "payload.steps": steps_vec,
+                    }
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn expire_stale_commands(&self, device_id: Option<&str>) -> mongodb::error::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let disp_cutoff = now - DISPATCHED_TIMEOUT_MS;
         let coll: Collection<UssdCommandDoc> = self.db.collection("ussd_commands");
 
-        // Expire stale queued commands cleanly
-        let mut stale_cur = coll
-            .find(doc! {
-                "device_id": device_id,
-                "status": "queued",
-                "expires_at": { "$lte": now }
-            })
-            .limit(20)
-            .await?;
-
+        let mut q_filter = doc! { "status": "queued", "expires_at": { "$lte": now } };
+        if let Some(dev) = device_id {
+            q_filter.insert("device_id", dev);
+        }
+        let mut stale_cur = coll.find(q_filter).limit(20).await?;
         while let Some(Ok(stale)) = stale_cur.next().await {
             if let Some(oid) = stale.id {
+                let scrubbed = redact_steps(&stale.payload.steps, &stale.sensitive_indices);
                 let updated = coll
                     .find_one_and_update(
                         doc! { "_id": oid, "status": "queued" },
@@ -723,6 +934,7 @@ impl DbState {
                             "$set": {
                                 "status": "timeout",
                                 "updated_at": now,
+                                "payload.steps": scrubbed,
                                 "final_response": "Command expired in queue before device polled."
                             }
                         },
@@ -743,6 +955,57 @@ impl DbState {
             }
         }
 
+        let mut d_filter = doc! {
+            "status": { "$in": ["dispatched", "running"] },
+            "updated_at": { "$lte": disp_cutoff }
+        };
+        if let Some(dev) = device_id {
+            d_filter.insert("device_id", dev);
+        }
+        let mut disp_cur = coll.find(d_filter).limit(20).await?;
+        while let Some(Ok(stale)) = disp_cur.next().await {
+            if let Some(oid) = stale.id {
+                let scrubbed = redact_steps(&stale.payload.steps, &stale.sensitive_indices);
+                let updated = coll
+                    .find_one_and_update(
+                        doc! { "_id": oid, "status": { "$in": ["dispatched", "running"] } },
+                        doc! {
+                            "$set": {
+                                "status": "timeout",
+                                "updated_at": now,
+                                "payload.steps": scrubbed,
+                                "final_response": "Execution timed out with no final response from device."
+                            }
+                        },
+                    )
+                    .await?;
+                if updated.is_some() {
+                    let _ = self
+                        .log_ussd(UssdResponseDoc {
+                            id: None,
+                            execution_id: stale.execution_id,
+                            device_id: stale.device_id,
+                            status: "timeout".to_string(),
+                            response: "Execution timed out with no final response from device."
+                                .to_string(),
+                            timestamp: now,
+                        })
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn claim_pending_commands(
+        &self,
+        device_id: &str,
+        limit: usize,
+    ) -> mongodb::error::Result<Vec<UssdRequest>> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let _ = self.expire_stale_commands(Some(device_id)).await;
+        let coll: Collection<UssdCommandDoc> = self.db.collection("ussd_commands");
+
         let mut claimed = Vec::new();
         for _ in 0..limit {
             let next_doc = coll
@@ -759,7 +1022,18 @@ impl DbState {
                 .await?;
 
             match next_doc {
-                Some(cmd) => claimed.push(cmd.payload),
+                Some(cmd) => {
+                    if !cmd.sensitive_indices.is_empty() {
+                        let scrubbed = redact_steps(&cmd.payload.steps, &cmd.sensitive_indices);
+                        let _ = coll
+                            .update_one(
+                                doc! { "execution_id": &cmd.execution_id },
+                                doc! { "$set": { "payload.steps": scrubbed } },
+                            )
+                            .await;
+                    }
+                    claimed.push(cmd.payload);
+                }
                 None => break,
             }
         }
@@ -769,24 +1043,60 @@ impl DbState {
     pub async fn update_command_status(
         &self,
         execution_id: &str,
+        device_id: &str,
         status: &str,
         response: &str,
-    ) -> mongodb::error::Result<()> {
-        let mut set_doc = doc! {
-            "status": status,
-            "updated_at": chrono::Utc::now().timestamp_millis(),
+    ) -> mongodb::error::Result<CommandTransition> {
+        let coll = self.db.collection::<UssdCommandDoc>("ussd_commands");
+        let existing = match coll.find_one(doc! { "execution_id": execution_id }).await? {
+            Some(c) => c,
+            None => return Ok(CommandTransition::NotFound),
         };
-        if matches!(
-            status,
-            "success" | "success_forced" | "failed" | "error" | "timeout"
-        ) {
-            set_doc.insert("final_response", response);
+        if existing.device_id != device_id {
+            return Ok(CommandTransition::DeviceMismatch);
         }
-        self.db
-            .collection::<UssdCommandDoc>("ussd_commands")
-            .update_one(doc! { "execution_id": execution_id }, doc! { "$set": set_doc })
-            .await?;
-        Ok(())
+        if is_terminal_ussd_status(&existing.status) {
+            return Ok(CommandTransition::AlreadyTerminal);
+        }
+
+        let mut resolved = status.to_string();
+        if (resolved == "success" || resolved == "success_forced")
+            && !existing.success_pattern.is_empty()
+            && !response.is_empty()
+        {
+            let matched = match Regex::new(&format!("(?i){}", existing.success_pattern)) {
+                Ok(re) => re.is_match(response),
+                Err(_) => response
+                    .to_lowercase()
+                    .contains(&existing.success_pattern.to_lowercase()),
+            };
+            if !matched {
+                resolved = "failed".to_string();
+            }
+        }
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut set_doc = doc! {
+            "status": &resolved,
+            "updated_at": now,
+        };
+        if is_terminal_ussd_status(&resolved) {
+            set_doc.insert("final_response", response);
+            if !existing.sensitive_indices.is_empty() {
+                let scrubbed = redact_steps(&existing.payload.steps, &existing.sensitive_indices);
+                set_doc.insert("payload.steps", scrubbed);
+            }
+        }
+        coll.update_one(
+            doc! {
+                "execution_id": execution_id,
+                "device_id": device_id,
+                "status": { "$nin": ["success", "success_forced", "failed", "error", "timeout", "cancelled"] }
+            },
+            doc! { "$set": set_doc },
+        )
+        .await?;
+        Ok(CommandTransition::Updated(resolved))
     }
 
     pub async fn get_execution(
@@ -936,6 +1246,15 @@ impl DbState {
             .await
         {
             Ok(Some(hit)) => {
+                if !hit.sensitive_indices.is_empty() {
+                    let scrubbed = redact_steps(&hit.payload.steps, &hit.sensitive_indices);
+                    let _ = coll
+                        .update_one(
+                            doc! { "execution_id": execution_id },
+                            doc! { "$set": { "payload.steps": scrubbed } },
+                        )
+                        .await;
+                }
                 let _ = self
                     .log_ussd(UssdResponseDoc {
                         id: None,

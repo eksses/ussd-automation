@@ -1,6 +1,6 @@
 {
   "name": "epa-gateway",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "description": "EPA Gateway — Unified USSD Automation & SMS Payment Verification Platform",
   "engines": {

@@ -48,6 +48,17 @@ class UssdDialerActivity : Activity() {
                 WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         )
 
+        handleLaunchIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handler.removeCallbacksAndMessages(null)
+        handleLaunchIntent(intent)
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
         val wakeAndHome = intent?.getBooleanExtra(EXTRA_WAKE_AND_HOME, true) ?: true
         val ussdCode = intent?.getStringExtra(EXTRA_USSD_CODE).orEmpty().trim()
         val simSlot = intent?.getIntExtra(EXTRA_SIM_SLOT, -1) ?: -1
@@ -104,15 +115,36 @@ class UssdDialerActivity : Activity() {
             return
         }
         try {
-            val encoded = Uri.encode(ussdCode)
-            val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$encoded")).apply {
+            val uri = Uri.parse("tel:${Uri.encode(ussdCode)}")
+            val handle = if (simSlot >= 0) resolvePhoneAccountHandle(simSlot) else null
+
+            // Prefer official TelecomManager.placeCall() for reliable dual-SIM & Android 10+ BAL behavior
+            val telecom = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            if (telecom != null) {
+                val extras = Bundle().apply {
+                    if (handle != null) {
+                        putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
+                    }
+                    if (simSlot >= 0) {
+                        putInt("com.android.phone.extra.slot", simSlot)
+                        putInt("simSlot", simSlot)
+                    }
+                }
+                val placed = runCatching {
+                    @Suppress("MissingPermission")
+                    telecom.placeCall(uri, extras)
+                    true
+                }.getOrDefault(false)
+                if (placed) return
+            }
+
+            val callIntent = Intent(Intent.ACTION_CALL, uri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+            if (handle != null) {
+                callIntent.putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
+            }
             if (simSlot >= 0) {
-                val handle = resolvePhoneAccountHandle(simSlot)
-                if (handle != null) {
-                    callIntent.putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
-                }
                 callIntent.putExtra("com.android.phone.extra.slot", simSlot)
                 callIntent.putExtra("simSlot", simSlot)
             }

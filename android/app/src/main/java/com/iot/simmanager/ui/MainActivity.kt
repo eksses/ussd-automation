@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -56,6 +57,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -89,6 +91,7 @@ import com.iot.simmanager.data.local.UssdResultEntity
 import com.iot.simmanager.data.remote.HttpGatewayClient
 import com.iot.simmanager.service.BackgroundUssdService
 import com.iot.simmanager.utils.DeviceTelemetry
+import com.iot.simmanager.utils.SetupLinkData
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -112,6 +115,8 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var httpClient: HttpGatewayClient
     @Inject lateinit var ussdResultDao: UssdResultDao
 
+    private val pendingSetupLink = mutableStateOf<SetupLinkData?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -128,6 +133,7 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 var openSettings by remember { mutableStateOf(false) }
+                val pending = pendingSetupLink.value
 
                 if (openSettings) {
                     SettingsScreen(
@@ -142,6 +148,51 @@ class MainActivity : ComponentActivity() {
                         onOpenSettings = { openSettings = true }
                     )
                 }
+
+                // C4: Explicit confirmation dialog before overwriting gateway URL/token from deep links
+                if (pending != null) {
+                    AlertDialog(
+                        onDismissRequest = { pendingSetupLink.value = null },
+                        title = { Text("Apply Gateway Setup?") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "Only confirm if you scanned or opened this setup link from your own EPA dashboard.",
+                                    fontSize = 13.sp,
+                                    color = SubtleInk
+                                )
+                                Text("Server: ${pending.serverUrl}", fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+                                if (!pending.deviceId.isNullOrBlank()) {
+                                    Text("Device ID: ${pending.deviceId}", fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+                                }
+                                Text(
+                                    "Device token: ${if (pending.deviceToken.isNullOrBlank()) "unchanged" else "included (will replace current token)"}",
+                                    fontSize = 12.sp,
+                                    color = SubtleInk
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            Button(onClick = {
+                                val data = pending
+                                pendingSetupLink.value = null
+                                lifecycleScope.launch {
+                                    settingsManager.saveQuickSetup(data.serverUrl, data.deviceId, data.deviceToken)
+                                    if (BackgroundUssdService.isServiceRunning.value) {
+                                        BackgroundUssdService.start(this@MainActivity)
+                                    }
+                                }
+                            }) {
+                                Text("Apply Setup")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingSetupLink.value = null }) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
+                }
             }
         }
     }
@@ -154,12 +205,7 @@ class MainActivity : ComponentActivity() {
     private fun handleSetupIntent(intent: Intent?) {
         val data = intent?.data?.toString() ?: return
         val parsed = DeviceTelemetry.parseSetupCode(data) ?: return
-        lifecycleScope.launch {
-            settingsManager.saveQuickSetup(parsed.serverUrl, parsed.deviceId, parsed.deviceToken)
-            if (BackgroundUssdService.isServiceRunning.value) {
-                BackgroundUssdService.start(this@MainActivity)
-            }
-        }
+        pendingSetupLink.value = parsed
     }
 }
 
@@ -465,7 +511,7 @@ private fun HomeScreen(
                                 CheckRow(Icons.Rounded.AccessibilityNew, "Multi-step USSD", perms.accessibility) {
                                     PermissionsHelper.openAccessibilitySettings(context)
                                 }
-                                CheckRow(Icons.Rounded.Layers, "Overlay", perms.overlay) {
+                                CheckRow(Icons.Rounded.Layers, "Overlay (background USSD)", perms.overlay) {
                                     PermissionsHelper.openOverlaySettings(context)
                                 }
                                 CheckRow(Icons.Rounded.PowerSettingsNew, "Unrestricted battery", perms.batteryUnrestricted) {

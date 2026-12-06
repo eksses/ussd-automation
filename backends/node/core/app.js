@@ -6,6 +6,7 @@ const {
   authenticateAdmin,
   authenticateAdminOrDevice,
   authenticateDevice,
+  authenticateMerchantOrAdmin,
   getAuthConfig,
   safeEqual,
   sanitizeDeviceId,
@@ -13,22 +14,100 @@ const {
 } = require('./auth');
 const { ALLOWED_DEVICE_ACTIONS, clampInt } = require('./config');
 const {
+  MAX_TEST_TEXT_LENGTH,
+  compileSafeRegex,
+  csvEscapeCell,
+  dispatchSignedJsonWebhook,
   dispatchWebhook,
   extractPayment,
+  isSensitiveVarName,
   isValidWebhookUrl,
+  normalizeAllowedSenders,
   parseAmountToMinor,
+  redactSteps,
   testExtractors,
   validateExtractors,
 } = require('./extractor');
-const { SlidingWindowLimiter, createRateLimitMiddleware } = require('./ratelimit');
+const {
+  SlidingWindowLimiter,
+  createRateLimitMiddleware,
+  getClientIp,
+} = require('./ratelimit');
 const {
   MAX_PENDING_PER_DEVICE,
   getConfiguredStorageKind,
   normalizeTimestampMs,
+  sanitizeSimSlot,
 } = require('./store');
 
-const ENGINE_VERSION = '2.1.0';
+const ENGINE_VERSION = '2.2.0';
 const BURST_WINDOW_MS = 3_000;
+const ALERT_COOLDOWN_MS = 15 * 60_000;
+
+const alertCooldowns = new Map();
+const prevChargingState = new Map();
+
+function maybeSendDeviceAlert(eventName, deviceId, details, { isServerless = false } = {}) {
+  const alertUrl = (process.env.ALERT_WEBHOOK_URL || '').trim();
+  if (!alertUrl || !isValidWebhookUrl(alertUrl)) return null;
+  const key = `${eventName}:${deviceId}`;
+  const now = Date.now();
+  const prev = alertCooldowns.get(key) || 0;
+  if (now - prev < ALERT_COOLDOWN_MS) return null;
+  if (alertCooldowns.size > 1000) alertCooldowns.clear();
+  alertCooldowns.set(key, now);
+  return dispatchSignedJsonWebhook(
+    alertUrl,
+    eventName,
+    { device_id: deviceId, timestamp: now, ...details },
+    { isServerless }
+  ).catch(() => null);
+}
+
+function evaluateTelemetryAlerts(deviceId, telemetry, opts) {
+  const tasks = [];
+  if (typeof telemetry?.battery_temp_c === 'number' && telemetry.battery_temp_c >= 45) {
+    const t = maybeSendDeviceAlert(
+      'device.overheat',
+      deviceId,
+      { battery_temp_c: telemetry.battery_temp_c, battery_level: telemetry.battery_level ?? null },
+      opts
+    );
+    if (t) tasks.push(t);
+  }
+  if (typeof telemetry?.is_charging === 'boolean') {
+    const wasCharging = prevChargingState.get(deviceId);
+    prevChargingState.set(deviceId, telemetry.is_charging);
+    if (wasCharging === true && telemetry.is_charging === false) {
+      const t = maybeSendDeviceAlert(
+        'device.unplugged',
+        deviceId,
+        { battery_level: telemetry.battery_level ?? null },
+        opts
+      );
+      if (t) tasks.push(t);
+    }
+  }
+  if (telemetry?.is_device_secure === true) {
+    const t = maybeSendDeviceAlert(
+      'device.lock_warning',
+      deviceId,
+      { message: 'Secure screen lock PIN/pattern detected; unattended multi-step USSD may be blocked.' },
+      opts
+    );
+    if (t) tasks.push(t);
+  }
+  return tasks;
+}
+
+async function deliverAndRecordPaymentWebhook(store, webhookUrl, payment, { isServerless = false } = {}) {
+  if (!webhookUrl) return { delivered: false, skipped: true };
+  const outcome = await dispatchWebhook(webhookUrl, payment, { isServerless });
+  if (!outcome.skipped && typeof store.recordPaymentWebhook === 'function') {
+    await store.recordPaymentWebhook(payment.internal_id, outcome).catch(() => {});
+  }
+  return outcome;
+}
 
 async function processIncomingSms(
   store,
@@ -47,12 +126,17 @@ async function processIncomingSms(
     const body = String(raw?.body || '').trim().slice(0, 2000);
     if (!body) continue;
     const sender = String(raw?.sender || 'Unknown').trim().slice(0, 64) || 'Unknown';
+    const simSlot = sanitizeSimSlot(raw?.sim_slot);
     const timestamp = normalizeTimestampMs(raw?.timestamp);
 
     let matchedPayment = null;
     let matchedWebhook = '';
     for (const m of methods) {
-      const candidate = extractPayment(body, deviceId, m);
+      const candidate = extractPayment(body, deviceId, m, {
+        source: 'sms',
+        smsSender: sender,
+        simSlot,
+      });
       if (candidate) {
         const now = Date.now();
         candidate.timestamp = timestamp > 0 ? Math.min(timestamp, now) : now;
@@ -66,6 +150,7 @@ async function processIncomingSms(
       device_id: deviceId,
       sender,
       body,
+      sim_slot: simSlot,
       timestamp,
       is_payment: Boolean(matchedPayment),
       payment_id: matchedPayment ? matchedPayment.internal_id : null,
@@ -82,6 +167,7 @@ async function processIncomingSms(
       device_id: deviceId,
       sender,
       body,
+      sim_slot: simSlot,
       timestamp,
       is_payment: Boolean(matchedPayment),
     });
@@ -95,16 +181,16 @@ async function processIncomingSms(
           payment: saved,
           timestamp: Date.now(),
         });
-        if (matchedWebhook) {
+        // Never fire payment.captured webhook for outgoing DEBIT records
+        if (matchedWebhook && saved.status === 'UNUSED' && saved.category !== 'DEBIT') {
           webhookTasks.push(
-            dispatchWebhook(matchedWebhook, saved, { isServerless }).catch(() => {})
+            deliverAndRecordPaymentWebhook(store, matchedWebhook, saved, { isServerless }).catch(() => {})
           );
         }
       }
     }
   }
 
-  // On Vercel serverless, wait up to short timeout so outbound webhooks aren't frozen mid-flight
   if (webhookTasks.length > 0 && isServerless) {
     await Promise.allSettled(webhookTasks);
   }
@@ -120,18 +206,50 @@ async function processIncomingUssdResponse(
   { isServerless = false } = {}
 ) {
   const executionId = String(payload?.execution_id || '').trim().slice(0, 96);
-  const status = String(payload?.status || '').trim().toLowerCase().slice(0, 32);
+  let status = String(payload?.status || '').trim().toLowerCase().slice(0, 32);
   const response = String(payload?.response || '').slice(0, 4000);
   const timestamp = normalizeTimestampMs(payload?.timestamp);
 
-  if (!executionId || !status) return null;
+  if (!executionId || !status) return { ok: false, reason: 'INVALID_PAYLOAD', payment: null };
   if (status === 'heartbeat') {
     await store.upsertDevice(deviceId, {});
-    return null;
+    return { ok: true, payment: null };
+  }
+
+  // Enforce execution existence, device ownership, and non-terminal transition guard
+  const transition = await store.updateCommandStatus(executionId, deviceId, status, response);
+  if (!transition.ok) {
+    return { ok: false, reason: transition.reason, payment: null };
+  }
+
+  // Evaluate script success_pattern if specified on success responses
+  if (
+    (status === 'success' || status === 'success_forced') &&
+    transition.successPattern &&
+    response
+  ) {
+    let matched = false;
+    try {
+      matched = compileSafeRegex(transition.successPattern).test(response);
+    } catch {
+      matched = response.toLowerCase().includes(transition.successPattern.toLowerCase());
+    }
+    if (!matched) {
+      status = 'failed';
+      // Update final stored status directly if store allows reading logs accurately
+      if (store.kind === 'file') {
+        const hit = store.state.ussd_commands.find((c) => c.execution_id === executionId);
+        if (hit) hit.status = 'failed';
+        store._persist(true);
+      } else if (store.kind === 'postgres') {
+        await store.pool.query('UPDATE epa_ussd_commands SET status = $1 WHERE execution_id = $2', ['failed', executionId]);
+      } else if (store.kind === 'mongodb') {
+        await store.db.collection('ussd_commands').updateOne({ execution_id: executionId }, { $set: { status: 'failed' } });
+      }
+    }
   }
 
   await store.logUssdResponse({ execution_id: executionId, device_id: deviceId, status, response, timestamp });
-  await store.updateCommandStatus(executionId, status, response);
 
   broadcastToUi({
     type: 'USSD_RESULT',
@@ -145,7 +263,7 @@ async function processIncomingUssdResponse(
   if (status === 'success' || status === 'success_forced') {
     const methods = await store.listMethods();
     for (const m of methods) {
-      const candidate = extractPayment(response, deviceId, m);
+      const candidate = extractPayment(response, deviceId, m, { source: 'ussd' });
       if (candidate) {
         const saved = await store.savePaymentIfNew(candidate);
         if (saved) {
@@ -154,17 +272,17 @@ async function processIncomingUssdResponse(
             payment: saved,
             timestamp: Date.now(),
           });
-          if (m.webhook_url) {
-            const p = dispatchWebhook(m.webhook_url, saved, { isServerless }).catch(() => {});
+          if (m.webhook_url && saved.status === 'UNUSED' && saved.category !== 'DEBIT') {
+            const p = deliverAndRecordPaymentWebhook(store, m.webhook_url, saved, { isServerless }).catch(() => {});
             if (isServerless) await p;
           }
-          return saved;
+          return { ok: true, payment: saved };
         }
         break;
       }
     }
   }
-  return null;
+  return { ok: true, payment: null };
 }
 
 function createApp({
@@ -174,6 +292,7 @@ function createApp({
   getStore,
   isWsDeviceConnected = () => false,
   dispatchToWsDevice = () => false,
+  disconnectWsDevice = () => {},
   broadcastToUi = () => {},
   mountFallbackNotFound = true,
 }) {
@@ -187,8 +306,14 @@ function createApp({
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    } else {
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss: http: https:; font-src 'self' data:; object-src 'none'; base-uri 'self'"
+      );
     }
     next();
   });
@@ -202,14 +327,15 @@ function createApp({
     const origin = req.headers.origin;
     if (allowList.length === 0) {
       res.setHeader('Access-Control-Allow-Origin', origin || '*');
+      if (origin) res.setHeader('Vary', 'Origin');
     } else if (origin && allowList.includes(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
     }
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-API-Key, X-Device-Id, Idempotency-Key'
+      'Content-Type, Authorization, X-API-Key, X-Device-Token, X-Device-Id, Idempotency-Key'
     );
     if (req.method === 'OPTIONS') return res.status(204).end();
     next();
@@ -224,7 +350,7 @@ function createApp({
     scope: 'device',
     limit: 180,
     windowMs: 60_000,
-    keyFn: (req) => req.deviceId || 'anon',
+    keyFn: (req) => req.deviceId || getClientIp(req),
   });
 
   const withStore = (handler) => async (req, res, next) => {
@@ -242,17 +368,32 @@ function createApp({
     }
   };
 
+  function audit(store, req, action, target = '', detail = '') {
+    if (!store || typeof store.addAuditLog !== 'function') return;
+    store
+      .addAuditLog({
+        actor: req.user?.sub || req.deviceId || 'anon',
+        role: req.user?.role || (req.deviceId ? 'device' : 'public'),
+        action,
+        target,
+        detail,
+        ip: getClientIp(req),
+      })
+      .catch(() => {});
+  }
+
   function credentialsSnapshot() {
     const cfg = getAuthConfig();
     return {
       apiKey: cfg.apiKey || null,
       apiKeyConfigured: Boolean(cfg.apiKey),
       webhookSigningConfigured: Boolean(cfg.webhookSecret),
-      deviceAuthConfigured: cfg.deviceTokens.length > 0,
+      deviceAuthConfigured: cfg.deviceAuthConfigured,
+      alertWebhookConfigured: Boolean((process.env.ALERT_WEBHOOK_URL || '').trim()),
     };
   }
 
-  // ---- Public ----
+  // ---- Public (minimal metadata — never advertises default passwords or raw env gaps) ----
   app.get('/api/health', (req, res) => {
     const cfg = getAuthConfig();
     const storageKind = getConfiguredStorageKind({ isServerless });
@@ -261,12 +402,10 @@ function createApp({
       ok,
       engine,
       version: ENGINE_VERSION,
-      node_version: process.version,
       realtime,
       storage: storageKind,
       auth_configured: cfg.configured,
-      missing_env: cfg.missing,
-      using_dev_defaults: cfg.usingDevDefaults,
+      device_auth_configured: cfg.deviceAuthConfigured,
       timestamp: Date.now(),
     });
   });
@@ -276,7 +415,7 @@ function createApp({
     if (!cfg.configured) {
       return res.status(503).json({
         error: 'AUTH_NOT_CONFIGURED',
-        message: `Configure ${cfg.missing.join(', ')} in environment variables.`,
+        message: 'Server authentication environment variables are not configured.',
       });
     }
     const username = String(req.body?.username || '').trim().toLowerCase();
@@ -289,6 +428,17 @@ function createApp({
     ) {
       const ttl = 7 * 24 * 60 * 60;
       const token = signJwt({ sub: cfg.adminUsername }, cfg.jwtSecret, ttl);
+      getStore()
+        .then((store) =>
+          store.addAuditLog({
+            actor: cfg.adminUsername,
+            role: 'admin',
+            action: 'admin.login',
+            target: cfg.adminUsername,
+            ip: getClientIp(req),
+          })
+        )
+        .catch(() => {});
       return res.json({ token, username: cfg.adminUsername, expires_in: ttl });
     }
     return res.status(401).json({
@@ -323,6 +473,11 @@ function createApp({
         timestamp: now,
       });
 
+      const alertTasks = evaluateTelemetryAlerts(req.deviceId, device, { isServerless });
+      if (alertTasks.length > 0 && isServerless) {
+        await Promise.allSettled(alertTasks);
+      }
+
       const clientCfgVer = Number(body.config_version ?? req.query.config_version ?? 0);
       const needsConfig = !Number.isFinite(clientCfgVer) || clientCfgVer < config.version;
 
@@ -345,7 +500,6 @@ function createApp({
       const wsOn = Boolean(isWsDeviceConnected(req.deviceId));
       await store.upsertDevice(req.deviceId, { transport: wsOn ? 'websocket' : 'http' });
       const config = await store.getDeviceConfig(req.deviceId);
-      // Respect remote pause switch so paused handsets do not claim queued commands
       if (config.paused) {
         return res.json([]);
       }
@@ -368,17 +522,34 @@ function createApp({
         });
       }
       await store.upsertDevice(req.deviceId, {});
-      const pay = await processIncomingUssdResponse(
+      const out = await processIncomingUssdResponse(
         store,
         req.deviceId,
         req.body,
         broadcastToUi,
         { isServerless }
       );
+      if (!out.ok) {
+        if (out.reason === 'DEVICE_MISMATCH') {
+          return res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Execution belongs to a different device.',
+          });
+        }
+        if (out.reason === 'NOT_FOUND') {
+          return res.status(404).json({
+            error: 'NOT_FOUND',
+            message: 'Unknown execution_id.',
+          });
+        }
+        if (out.reason === 'ALREADY_TERMINAL') {
+          return res.json({ success: true, ignored: true, reason: 'already_terminal', payment_extracted: false, payment_id: null });
+        }
+      }
       res.json({
         success: true,
-        payment_extracted: Boolean(pay),
-        payment_id: pay ? pay.internal_id : null,
+        payment_extracted: Boolean(out.payment),
+        payment_id: out.payment ? out.payment.internal_id : null,
       });
     })
   );
@@ -437,7 +608,7 @@ function createApp({
     })
   );
 
-  // ---- Admin & Merchant REST API ----
+  // ---- Admin-Only Snapshot, Inbox & Audit ----
   app.get(
     '/api/sync',
     authenticateAdmin,
@@ -474,7 +645,7 @@ function createApp({
 
   app.get(
     '/api/devices',
-    authenticateAdmin,
+    authenticateMerchantOrAdmin,
     withStore(async (req, res, store) => {
       const devices = await store.listDevices(isWsDeviceConnected);
       const sims = {};
@@ -490,7 +661,10 @@ function createApp({
       const deviceId = sanitizeDeviceId(req.params.id);
       if (!deviceId) return res.status(400).json({ error: 'INVALID_DEVICE_ID' });
       const deleted = await store.deleteDevice(deviceId);
+      // Close any live WebSocket so removed device does not immediately re-appear
+      disconnectWsDevice(deviceId);
       if (!deleted) return res.status(404).json({ error: 'NOT_FOUND', message: 'Device not found.' });
+      audit(store, req, 'device.delete', deviceId);
       broadcastToUi({ type: 'DEVICE_REMOVED', device_id: deviceId, timestamp: Date.now() });
       res.json({ deleted: true, device_id: deviceId });
     })
@@ -516,6 +690,7 @@ function createApp({
       if (!deviceId) return res.status(400).json({ error: 'INVALID_DEVICE_ID' });
       const patch = req.body && typeof req.body === 'object' ? req.body : {};
       const config = await store.setDeviceConfig(deviceId, patch);
+      audit(store, req, 'device.config', deviceId, `v${config.version} paused=${config.paused}`);
       const pushed = Boolean(
         isWsDeviceConnected(deviceId) &&
           dispatchToWsDevice(deviceId, JSON.stringify({ type: 'CONFIG_UPDATE', config }))
@@ -549,6 +724,7 @@ function createApp({
           message: `Allowed actions: ${Array.from(ALLOWED_DEVICE_ACTIONS).join(', ')}`,
         });
       }
+      audit(store, req, 'device.action', deviceId, action);
       const pushed = Boolean(
         isWsDeviceConnected(deviceId) &&
           dispatchToWsDevice(
@@ -589,21 +765,145 @@ function createApp({
   );
 
   app.get(
-    '/api/payments',
+    '/api/audit',
     authenticateAdmin,
     withStore(async (req, res, store) => {
+      const limit = clampInt(req.query.limit, 100, 1, 500);
+      res.json(await store.listAuditLogs(limit));
+    })
+  );
+
+  // ---- Payments (Server-Side Search/Pagination, Formula-Safe CSV, Manual Override, Webhook Retry) ----
+  app.get(
+    '/api/payments/export.csv',
+    authenticateAdmin,
+    withStore(async (req, res, store) => {
+      const rows = await store.listPayments({
+        status: req.query.status || '',
+        method: req.query.method || '',
+        q: req.query.q || '',
+        limit: 5000,
+        offset: 0,
+      });
+      const header = [
+        'timestamp',
+        'method',
+        'category',
+        'status',
+        'amount',
+        'trx_id',
+        'sender',
+        'sms_sender',
+        'sim_slot',
+        'device_id',
+        'order_id',
+        'webhook_status',
+      ];
+      const lines = [header.join(',')];
+      for (const p of rows) {
+        lines.push(
+          [
+            p.timestamp ? new Date(p.timestamp).toISOString() : '',
+            p.method,
+            p.category,
+            p.status,
+            p.amount,
+            p.trx_id || '',
+            p.sender || '',
+            p.sms_sender || '',
+            p.sim_slot !== null && p.sim_slot !== undefined ? `SIM ${p.sim_slot + 1}` : '',
+            p.device_id || '',
+            p.claimed_reference || '',
+            p.webhook_status || '',
+          ]
+            .map(csvEscapeCell)
+            .join(',')
+        );
+      }
+      const dateStr = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="epa-payments-${dateStr}.csv"`);
+      res.send(lines.join('\n'));
+    })
+  );
+
+  app.get(
+    '/api/payments',
+    authenticateMerchantOrAdmin,
+    withStore(async (req, res, store) => {
       const limit = clampInt(req.query.limit, 200, 1, 500);
-      res.json(await store.listPayments({ status: req.query.status || '', limit }));
+      const offset = clampInt(req.query.offset, 0, 0, 100_000);
+      const rows = await store.listPayments({
+        status: req.query.status || '',
+        method: req.query.method || '',
+        q: req.query.q || '',
+        limit,
+        offset,
+      });
+      if (req.user?.role === 'api') {
+        return res.json(rows.map(({ raw_log, ...safe }) => safe));
+      }
+      return res.json(rows);
+    })
+  );
+
+  app.patch(
+    '/api/payments/:id',
+    authenticateAdmin,
+    withStore(async (req, res, store) => {
+      const result = await store.updatePaymentStatus(req.params.id, {
+        status: req.body?.status,
+        note: req.body?.note,
+      });
+      if (!result.ok) {
+        return res.status(result.status).json({
+          error: result.error,
+          message:
+            result.error === 'NOT_FOUND'
+              ? 'Payment not found.'
+              : 'Allowed statuses: UNUSED, CLAIMED, VOID, REFUNDED.',
+        });
+      }
+      audit(store, req, 'payment.status', req.params.id, `${result.payment.status} ${result.payment.note || ''}`.trim());
+      broadcastToUi({ type: 'PAYMENT_DETECTED', payment: result.payment, timestamp: Date.now() });
+      res.json({ ok: true, payment: result.payment });
+    })
+  );
+
+  app.post(
+    '/api/payments/:id/retry-webhook',
+    authenticateAdmin,
+    withStore(async (req, res, store) => {
+      const payment = await store.getPaymentById(req.params.id);
+      if (!payment) return res.status(404).json({ error: 'NOT_FOUND', message: 'Payment not found.' });
+      const methods = await store.listMethods();
+      const method = methods.find((m) => m.identifier === payment.method);
+      if (!method || !method.webhook_url) {
+        return res.status(400).json({ error: 'NO_WEBHOOK', message: 'No webhook URL configured for this method.' });
+      }
+      const outcome = await deliverAndRecordPaymentWebhook(store, method.webhook_url, payment, { isServerless });
+      const updated = (await store.getPaymentById(payment.internal_id)) || payment;
+      audit(store, req, 'payment.retry_webhook', payment.internal_id, outcome.delivered ? 'delivered' : outcome.error || 'failed');
+      broadcastToUi({ type: 'PAYMENT_DETECTED', payment: updated, timestamp: Date.now() });
+      res.status(outcome.delivered ? 200 : 502).json({
+        ok: outcome.delivered,
+        ...outcome,
+        payment: updated,
+      });
     })
   );
 
   app.post(
     '/api/verify',
-    authenticateAdmin,
+    authenticateMerchantOrAdmin,
     verifyLimit,
     withStore(async (req, res, store) => {
       const trxId = String(req.body?.trx_id || '').trim();
       const senderSuffix = String(req.body?.sender_suffix || '').trim();
+      const method = String(req.body?.method || '').trim().toLowerCase();
+      const orderId = String(req.body?.order_id || req.body?.reference || '').trim().slice(0, 128);
+      const exactAmount = req.body?.exact_amount === true;
+
       if (!trxId && !senderSuffix) {
         return res.status(400).json({
           status: 'FAILED',
@@ -611,15 +911,29 @@ function createApp({
           message: 'Provide trx_id or sender_suffix to verify a payment.',
         });
       }
+      if (!trxId && senderSuffix.length < 4) {
+        return res.status(400).json({
+          status: 'FAILED',
+          error: 'INVALID_SENDER_SUFFIX',
+          message: 'sender_suffix must be at least 4 characters when trx_id is omitted.',
+        });
+      }
       const requiredMinor = parseAmountToMinor(req.body?.amount);
       if (requiredMinor === null) {
         return res.status(400).json({
           status: 'FAILED',
           error: 'INVALID_AMOUNT',
-          message: 'Amount must be a positive number (e.g. "500.00").',
+          message: 'Amount must be a positive number with up to 2 decimal places (e.g. "500.00").',
         });
       }
-      const result = await store.verifyAndClaimPayment({ trxId, senderSuffix, requiredMinor });
+      const result = await store.verifyAndClaimPayment({
+        trxId,
+        senderSuffix,
+        method,
+        orderId,
+        exactAmount,
+        requiredMinor,
+      });
       if (!result.ok) {
         return res.status(result.status).json({
           status: 'FAILED',
@@ -627,15 +941,30 @@ function createApp({
           message: result.message,
         });
       }
-      broadcastToUi({
-        type: 'PAYMENT_DETECTED',
-        payment: result.payment,
-        timestamp: Date.now(),
+      if (!result.replayed) {
+        audit(store, req, 'payment.verify', result.payment.internal_id, `${result.payment.amount} ref=${orderId || '-'}`);
+        broadcastToUi({
+          type: 'PAYMENT_DETECTED',
+          payment: result.payment,
+          timestamp: Date.now(),
+        });
+      } else {
+        res.setHeader('X-Idempotent-Replay', 'true');
+      }
+      const paymentOut =
+        req.user?.role === 'api'
+          ? (({ raw_log, ...safe }) => safe)(result.payment)
+          : result.payment;
+      return res.json({
+        status: 'SUCCESS',
+        replayed: Boolean(result.replayed),
+        overpaid_minor: result.overpaidMinor || 0,
+        payment: paymentOut,
       });
-      return res.json({ status: 'SUCCESS', payment: result.payment });
     })
   );
 
+  // ---- Payment Methods / Extraction Rules (Admin JWT only) ----
   app.get(
     '/api/methods',
     authenticateAdmin,
@@ -645,9 +974,11 @@ function createApp({
   );
 
   app.post('/api/methods/test', authenticateAdmin, (req, res) => {
-    const rawText = String(req.body?.raw_text || '');
+    const rawText = String(req.body?.raw_text || '').slice(0, MAX_TEST_TEXT_LENGTH);
     const extractors = Array.isArray(req.body?.extractors) ? req.body.extractors : [];
-    res.json(testExtractors(rawText, extractors));
+    const smsSender = String(req.body?.sms_sender || '').trim().slice(0, 64);
+    const allowedSenders = normalizeAllowedSenders(req.body?.allowed_senders);
+    res.json(testExtractors(rawText, extractors, { smsSender, allowedSenders }));
   });
 
   app.post(
@@ -657,6 +988,7 @@ function createApp({
       const name = String(req.body?.name || '').trim().slice(0, 64);
       const identifier = String(req.body?.identifier || '').trim().toLowerCase();
       const webhookUrl = String(req.body?.webhook_url || '').trim();
+      const allowedSenders = normalizeAllowedSenders(req.body?.allowed_senders);
       const active = req.body?.active !== false;
 
       if (!name) return res.status(400).json({ error: 'INVALID_NAME', message: 'Method name is required.' });
@@ -669,7 +1001,7 @@ function createApp({
       if (webhookUrl && !isValidWebhookUrl(webhookUrl)) {
         return res.status(400).json({
           error: 'INVALID_WEBHOOK_URL',
-          message: 'webhook_url must be a public http:// or https:// URL.',
+          message: 'webhook_url must be a public http:// or https:// URL without embedded credentials.',
         });
       }
       const checked = validateExtractors(req.body?.extractors);
@@ -679,10 +1011,12 @@ function createApp({
       const saved = await store.saveMethod({
         name,
         identifier,
+        allowed_senders: allowedSenders,
         webhook_url: webhookUrl,
         active,
         extractors: checked.extractors,
       });
+      audit(store, req, 'method.save', identifier, `senders=${allowedSenders.join(',') || '*'}`);
       res.json(saved);
     })
   );
@@ -694,13 +1028,15 @@ function createApp({
       const ident = String(req.params.identifier || '').trim().toLowerCase();
       const ok = await store.deleteMethod(ident);
       if (!ok) return res.status(404).json({ error: 'NOT_FOUND', message: 'Payment method not found.' });
+      audit(store, req, 'method.delete', ident);
       res.json({ deleted: true, identifier: ident });
     })
   );
 
+  // ---- Scripts ----
   app.get(
     '/api/scripts',
-    authenticateAdmin,
+    authenticateMerchantOrAdmin,
     withStore(async (req, res, store) => {
       res.json(await store.listScripts());
     })
@@ -718,6 +1054,13 @@ function createApp({
       }
       const steps = rawSteps.map((s) => String(s ?? '').trim().slice(0, 128)).filter(Boolean);
       const successPattern = String(req.body?.success_pattern || '').trim().slice(0, 128);
+      if (successPattern) {
+        try {
+          compileSafeRegex(successPattern);
+        } catch (err) {
+          return res.status(400).json({ error: 'INVALID_SUCCESS_PATTERN', message: err.message });
+        }
+      }
       if (!name || !ussdCode) {
         return res.status(400).json({ error: 'INVALID_SCRIPT', message: 'name and ussd_code are required.' });
       }
@@ -729,6 +1072,7 @@ function createApp({
         steps,
         success_pattern: successPattern,
       });
+      audit(store, req, created ? 'script.create' : 'script.update', script.id, name);
       res.status(created ? 201 : 200).json(script);
     })
   );
@@ -739,14 +1083,15 @@ function createApp({
     withStore(async (req, res, store) => {
       const ok = await store.deleteScript(String(req.params.id || '').trim());
       if (!ok) return res.status(404).json({ error: 'NOT_FOUND', message: 'Script not found.' });
+      audit(store, req, 'script.delete', req.params.id);
       res.json({ deleted: true, id: req.params.id });
     })
   );
 
-  // ---- Trigger USSD (with Idempotency-Key, 3s duplicate burst guard, & queue cap) ----
+  // ---- Trigger USSD (Atomic Idempotency-Key reservation, PIN redaction, DB-before-WS) ----
   app.post(
     '/api/trigger',
-    authenticateAdmin,
+    authenticateMerchantOrAdmin,
     triggerLimit,
     withStore(async (req, res, store) => {
       const idempKey = String(
@@ -755,23 +1100,16 @@ function createApp({
         .trim()
         .slice(0, 128);
 
-      if (idempKey) {
-        const cached = await store.findIdempotentCommand(idempKey);
-        if (cached) {
-          res.setHeader('X-Idempotent-Replay', 'true');
-          return res.status(cached.httpStatus || 200).json({ ...cached.body, replayed: true });
-        }
-      }
-
       const deviceId = sanitizeDeviceId(req.body?.device_id || req.body?.device || '');
       if (!deviceId) {
         return res.status(400).json({ error: 'MISSING_DEVICE_ID', message: 'device_id is required.' });
       }
 
       let finalCode = String(req.body?.ussd_code || '').trim();
-      let finalSteps = Array.isArray(req.body?.steps)
+      let rawSteps = Array.isArray(req.body?.steps)
         ? req.body.steps.map((s) => String(s ?? '').trim()).filter(Boolean)
         : [];
+      let successPattern = String(req.body?.success_pattern || '').trim().slice(0, 128);
 
       const scriptId = String(req.body?.script_id || '').trim();
       if (scriptId) {
@@ -780,20 +1118,42 @@ function createApp({
           return res.status(404).json({ error: 'SCRIPT_NOT_FOUND', message: `Script "${scriptId}" not found.` });
         }
         finalCode = script.ussd_code;
-        finalSteps = script.steps.slice();
+        rawSteps = script.steps.slice();
+        if (!successPattern && script.success_pattern) successPattern = script.success_pattern;
       }
 
-      if (finalSteps.length > 15) {
+      if (rawSteps.length > 15) {
         return res.status(400).json({ error: 'TOO_MANY_STEPS', message: 'Maximum 15 interactive steps allowed.' });
       }
 
+      // Detect sensitive step indices (e.g. {{PIN}}, {{OTP}}, {{PASSWORD}}) before substitution
+      const sensitiveSet = new Set();
+      if (Array.isArray(req.body?.sensitive_indices)) {
+        for (const i of req.body.sensitive_indices) {
+          const n = Number(i);
+          if (Number.isInteger(n) && n >= 0 && n < rawSteps.length) sensitiveSet.add(n);
+        }
+      }
+      rawSteps.forEach((st, idx) => {
+        for (const m of st.matchAll(/\{\{([^}]+)\}\}/g)) {
+          if (isSensitiveVarName(m[1])) sensitiveSet.add(idx);
+        }
+      });
+
+      let finalSteps = rawSteps.slice();
+      let maskedCode = finalCode;
       const vars = req.body?.variables;
       if (vars && typeof vars === 'object') {
         for (const [k, v] of Object.entries(vars)) {
           const placeholder = `{{${k}}}`;
           const val = String(v ?? '').trim();
+          const sensitive = isSensitiveVarName(k);
           finalCode = finalCode.split(placeholder).join(val);
-          finalSteps = finalSteps.map((st) => st.split(placeholder).join(val));
+          maskedCode = maskedCode.split(placeholder).join(sensitive ? '••••' : val);
+          finalSteps = finalSteps.map((st, idx) => {
+            if (st.includes(placeholder) && sensitive) sensitiveSet.add(idx);
+            return st.split(placeholder).join(val);
+          });
         }
       }
 
@@ -823,140 +1183,208 @@ function createApp({
         });
       }
 
-      // Check device remote pause switch
-      const devCfg = await store.getDeviceConfig(deviceId);
-      if (devCfg.paused) {
-        return res.status(409).json({
-          success: false,
-          error: 'DEVICE_PAUSED',
-          message: `Device "${deviceId}" is currently paused via remote configuration.`,
-        });
-      }
-
-      const wsOnline = Boolean(isWsDeviceConnected(deviceId));
-      const devView = await store.getDevice(deviceId, isWsDeviceConnected);
-      const httpOnline = !wsOnline && devView?.status === 'online';
-      if (!wsOnline && !httpOnline) {
-        return res.status(404).json({
-          success: false,
-          status: 'ERROR',
-          error: 'DEVICE_OFFLINE',
-          message: `Device "${deviceId}" is offline.`,
-        });
-      }
-
-      // Burst double-tap duplicate guard (when caller omits Idempotency-Key)
-      const now = Date.now();
       const simSlot =
         req.body?.sim_slot !== undefined && req.body?.sim_slot !== null && req.body?.sim_slot !== ''
           ? clampInt(req.body.sim_slot, 0, 0, 3)
           : undefined;
+      const sensitiveIndices = Array.from(sensitiveSet).sort((a, b) => a - b);
+      const maskedSteps = redactSteps(finalSteps.map((s) => s.slice(0, 128)), sensitiveIndices);
+
       const fp = crypto
         .createHash('sha256')
         .update(`${deviceId}|${finalCode}|${finalSteps.join('|')}|${simSlot ?? ''}`)
         .digest('hex');
-      if (!idempKey && req.body?.allow_duplicate !== true) {
-        const prev = recentTriggerFingerprints.get(fp);
-        if (prev && now - prev.at < BURST_WINDOW_MS) {
+
+      // Atomic Idempotency-Key reservation BEFORE dispatch prevents concurrent TOCTOU double-dial
+      if (idempKey) {
+        const reservation = await store.reserveIdempotencyKey(idempKey, fp);
+        if (reservation.state === 'mismatch') {
           return res.status(409).json({
             success: false,
-            error: 'DUPLICATE_BURST',
-            message: 'Identical command sent moments ago. Use Idempotency-Key for safe retries.',
-            execution_id: prev.executionId,
+            error: 'IDEMPOTENCY_KEY_MISMATCH',
+            message: 'Idempotency-Key was already used with a different command payload.',
           });
         }
-      }
-
-      // Enforce per-device pending queue cap to prevent spam pile-up
-      if (!wsOnline) {
-        const pendingCount = await store.countQueuedCommands(deviceId);
-        if (pendingCount >= MAX_PENDING_PER_DEVICE) {
-          return res.status(429).json({
+        if (reservation.state === 'in_progress') {
+          return res.status(409).json({
             success: false,
-            error: 'DEVICE_QUEUE_FULL',
-            message: `Device already has ${pendingCount} queued commands (max ${MAX_PENDING_PER_DEVICE}). Wait or cancel pending runs.`,
+            error: 'IDEMPOTENCY_IN_PROGRESS',
+            message: 'A request with this Idempotency-Key is currently being processed.',
           });
+        }
+        if (reservation.state === 'replay' && reservation.response) {
+          res.setHeader('X-Idempotent-Replay', 'true');
+          return res
+            .status(reservation.response.httpStatus || 200)
+            .json({ ...reservation.response.body, replayed: true });
         }
       }
 
-      const executionId = `exec_${now}_${crypto.randomBytes(3).toString('hex')}`;
-      if (recentTriggerFingerprints.size > 2000) recentTriggerFingerprints.clear();
-      recentTriggerFingerprints.set(fp, { at: now, executionId });
-      const rawMethod = String(req.body?.execution_method || '').trim().toUpperCase();
-      const executionMethod = ['AUTO', 'ACCESSIBILITY', 'TELEPHONY'].includes(rawMethod)
-        ? rawMethod
-        : undefined;
+      let commandCommitted = false;
+      try {
+        const devCfg = await store.getDeviceConfig(deviceId);
+        if (devCfg.paused) {
+          await store.releaseIdempotencyKey(idempKey);
+          return res.status(409).json({
+            success: false,
+            error: 'DEVICE_PAUSED',
+            message: `Device "${deviceId}" is currently paused via remote configuration.`,
+          });
+        }
 
-      const payload = {
-        execution_id: executionId,
-        ussd_code: finalCode,
-        steps: finalSteps.map((s) => s.slice(0, 128)),
-        timeout: clampInt(req.body?.timeout, 30_000, 3_000, 120_000),
-      };
-      if (simSlot !== undefined) payload.sim_slot = simSlot;
-      if (req.body?.grace_period_ms !== undefined) payload.grace_period_ms = clampInt(req.body.grace_period_ms, 2000, 300, 15000);
-      if (req.body?.step_cooldown_ms !== undefined) payload.step_cooldown_ms = clampInt(req.body.step_cooldown_ms, 2000, 300, 15000);
-      if (req.body?.step_input_delay_ms !== undefined) payload.step_input_delay_ms = clampInt(req.body.step_input_delay_ms, 350, 50, 5000);
-      if (req.body?.tier2_timeout_ms !== undefined) payload.tier2_timeout_ms = clampInt(req.body.tier2_timeout_ms, 35000, 5000, 120000);
-      if (req.body?.settling_delay_ms !== undefined) payload.settling_delay_ms = clampInt(req.body.settling_delay_ms, 600, 0, 5000);
-      if (executionMethod) payload.execution_method = executionMethod;
+        const wsOnline = Boolean(isWsDeviceConnected(deviceId));
+        const devView = await store.getDevice(deviceId, isWsDeviceConnected);
+        const httpOnline = !wsOnline && devView?.status === 'online';
+        if (!wsOnline && !httpOnline) {
+          await store.releaseIdempotencyKey(idempKey);
+          return res.status(404).json({
+            success: false,
+            status: 'ERROR',
+            error: 'DEVICE_OFFLINE',
+            message: `Device "${deviceId}" is offline.`,
+          });
+        }
 
-      const expiresAt = now + 120_000;
-      const wirePayload = { ...payload, expires_at: expiresAt };
+        const now = Date.now();
+        if (!idempKey && req.body?.allow_duplicate !== true) {
+          const prev = recentTriggerFingerprints.get(fp);
+          if (prev && now - prev.at < BURST_WINDOW_MS) {
+            return res.status(409).json({
+              success: false,
+              error: 'DUPLICATE_BURST',
+              message: 'Identical command sent moments ago. Use Idempotency-Key for safe retries.',
+              execution_id: prev.executionId,
+            });
+          }
+        }
 
-      const sentWs = wsOnline && Boolean(dispatchToWsDevice(deviceId, JSON.stringify(wirePayload)));
-      const delivery = sentWs ? 'websocket' : 'http_poll';
-      const cmdStatus = sentWs ? 'dispatched' : 'queued';
-      const respStatus = sentWs ? 'DISPATCHED' : 'QUEUED';
-      const httpStatus = sentWs ? 200 : 202;
+        if (!wsOnline) {
+          const pendingCount = await store.countQueuedCommands(deviceId);
+          if (pendingCount >= MAX_PENDING_PER_DEVICE) {
+            await store.releaseIdempotencyKey(idempKey);
+            return res.status(429).json({
+              success: false,
+              error: 'DEVICE_QUEUE_FULL',
+              message: `Device already has ${pendingCount} queued commands (max ${MAX_PENDING_PER_DEVICE}). Wait or cancel pending runs.`,
+            });
+          }
+        }
 
-      await store.enqueueCommand({ executionId, deviceId, payload, delivery, status: cmdStatus });
-      await store.logUssdResponse({
-        execution_id: executionId,
-        device_id: deviceId,
-        status: cmdStatus,
-        response: sentWs
-          ? `Dispatched ${finalCode} via WebSocket`
-          : `Queued ${finalCode} for device HTTP poll`,
-        timestamp: now,
-      });
+        const executionId = `exec_${now}_${crypto.randomBytes(3).toString('hex')}`;
+        const rawMethod = String(req.body?.execution_method || '').trim().toUpperCase();
+        const executionMethod = ['AUTO', 'ACCESSIBILITY', 'TELEPHONY'].includes(rawMethod)
+          ? rawMethod
+          : undefined;
+        const expiresAt = now + 120_000;
 
-      broadcastToUi({
-        type: 'COMMAND_DISPATCHED',
-        device_id: deviceId,
-        execution_id: executionId,
-        ussd_code: finalCode,
-        steps: finalSteps,
-        delivery,
-        timestamp: now,
-      });
+        const wirePayload = {
+          execution_id: executionId,
+          ussd_code: finalCode,
+          steps: finalSteps.map((s) => s.slice(0, 128)),
+          timeout: clampInt(req.body?.timeout, 30_000, 3_000, 120_000),
+          expires_at: expiresAt,
+        };
+        if (simSlot !== undefined) wirePayload.sim_slot = simSlot;
+        if (req.body?.grace_period_ms !== undefined) wirePayload.grace_period_ms = clampInt(req.body.grace_period_ms, 2000, 300, 15000);
+        if (req.body?.step_cooldown_ms !== undefined) wirePayload.step_cooldown_ms = clampInt(req.body.step_cooldown_ms, 2000, 300, 15000);
+        if (req.body?.step_input_delay_ms !== undefined) wirePayload.step_input_delay_ms = clampInt(req.body.step_input_delay_ms, 350, 50, 5000);
+        if (req.body?.tier2_timeout_ms !== undefined) wirePayload.tier2_timeout_ms = clampInt(req.body.tier2_timeout_ms, 35000, 5000, 120000);
+        if (req.body?.settling_delay_ms !== undefined) wirePayload.settling_delay_ms = clampInt(req.body.settling_delay_ms, 600, 0, 5000);
+        if (executionMethod) wirePayload.execution_method = executionMethod;
+        if (successPattern) wirePayload.success_pattern = successPattern;
 
-      const responseBody = {
-        success: true,
-        status: respStatus,
-        delivery,
-        execution_id: executionId,
-        expires_at: expiresAt,
-        payload: wirePayload,
-      };
+        const dbPayload =
+          sensitiveIndices.length > 0 || maskedCode !== finalCode
+            ? {
+                ...wirePayload,
+                ...(sensitiveIndices.length > 0 ? { sensitive_indices: sensitiveIndices } : {}),
+                ...(maskedCode !== finalCode ? { masked_ussd_code: maskedCode } : {}),
+              }
+            : wirePayload;
 
-      if (idempKey) {
-        await store.saveIdempotencyKey(idempKey, { httpStatus, body: responseBody });
-      } else if (req.body?.allow_duplicate !== true) {
-        const fp = crypto
-          .createHash('sha256')
-          .update(`${deviceId}|${finalCode}|${finalSteps.join('|')}|${simSlot ?? ''}`)
-          .digest('hex');
+        // Persist command BEFORE sending over WebSocket so fast responses never race ahead of DB insert.
+        // For live WS dispatches, scrub PIN/secret steps immediately in persisted storage.
+        await store.enqueueCommand({
+          executionId,
+          deviceId,
+          payload: dbPayload,
+          delivery: wsOnline ? 'websocket' : 'http_poll',
+          status: wsOnline ? 'dispatched' : 'queued',
+          successPattern,
+          scrubImmediately: wsOnline,
+        });
+        commandCommitted = true;
+
+        let delivery = 'http_poll';
+        let cmdStatus = 'queued';
+        if (wsOnline) {
+          const sentWs = Boolean(dispatchToWsDevice(deviceId, JSON.stringify(wirePayload)));
+          if (sentWs) {
+            delivery = 'websocket';
+            cmdStatus = 'dispatched';
+          } else {
+            // Socket dropped between check and write — safely roll back to HTTP queue
+            await store.requeueCommand(executionId, dbPayload);
+          }
+        }
+
+        if (recentTriggerFingerprints.size > 2000) recentTriggerFingerprints.clear();
         recentTriggerFingerprints.set(fp, { at: now, executionId });
-      }
 
-      res.status(httpStatus).json(responseBody);
+        const respStatus = delivery === 'websocket' ? 'DISPATCHED' : 'QUEUED';
+        const httpStatus = delivery === 'websocket' ? 200 : 202;
+
+        await store.logUssdResponse({
+          execution_id: executionId,
+          device_id: deviceId,
+          status: cmdStatus,
+          response:
+            delivery === 'websocket'
+              ? `Dispatched ${maskedCode} via WebSocket`
+              : `Queued ${maskedCode} for device HTTP poll`,
+          timestamp: now,
+        });
+
+        audit(store, req, 'ussd.trigger', deviceId, `${maskedCode} (${finalSteps.length} steps) [${executionId}]`);
+
+        // Always redact PINs/secrets from WebSocket UI broadcasts and HTTP trigger responses
+        const safePayload = { ...wirePayload, ussd_code: maskedCode, steps: maskedSteps };
+        broadcastToUi({
+          type: 'COMMAND_DISPATCHED',
+          device_id: deviceId,
+          execution_id: executionId,
+          ussd_code: maskedCode,
+          steps: maskedSteps,
+          delivery,
+          timestamp: now,
+        });
+
+        const responseBody = {
+          success: true,
+          status: respStatus,
+          delivery,
+          execution_id: executionId,
+          expires_at: expiresAt,
+          payload: safePayload,
+        };
+
+        if (idempKey) {
+          await store.completeIdempotencyKey(idempKey, fp, { httpStatus, body: responseBody });
+        }
+
+        return res.status(httpStatus).json(responseBody);
+      } catch (err) {
+        if (!commandCommitted) {
+          await store.releaseIdempotencyKey(idempKey).catch(() => {});
+        }
+        throw err;
+      }
     })
   );
 
   app.get(
     '/api/executions/:id',
-    authenticateAdmin,
+    authenticateMerchantOrAdmin,
     withStore(async (req, res, store) => {
       const exec = await store.getExecution(String(req.params.id || '').trim());
       if (!exec) return res.status(404).json({ error: 'NOT_FOUND', message: 'Execution not found.' });
@@ -976,6 +1404,7 @@ function createApp({
             : `Cannot cancel execution in status "${result.currentStatus}".`,
       });
     }
+    audit(store, req, 'ussd.cancel', id);
     broadcastToUi({
       type: 'USSD_RESULT',
       execution_id: id,
@@ -986,8 +1415,8 @@ function createApp({
     res.json({ ok: true, execution_id: id, status: 'cancelled' });
   });
 
-  app.post('/api/executions/:id/cancel', authenticateAdmin, handleCancel);
-  app.delete('/api/executions/:id', authenticateAdmin, handleCancel);
+  app.post('/api/executions/:id/cancel', authenticateMerchantOrAdmin, handleCancel);
+  app.delete('/api/executions/:id', authenticateMerchantOrAdmin, handleCancel);
 
   app.get(
     '/api/ussd/history',
@@ -1028,6 +1457,8 @@ function createApp({
 module.exports = {
   ENGINE_VERSION,
   createApp,
+  evaluateTelemetryAlerts,
+  maybeSendDeviceAlert,
   processIncomingSms,
   processIncomingUssdResponse,
 };

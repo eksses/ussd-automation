@@ -4,23 +4,42 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { defaultDeviceConfig, mergeDeviceConfig } = require('./config');
-const { formatMinorAmount, parseAmountToMinor } = require('./extractor');
+const {
+  formatMinorAmount,
+  normalizeAllowedSenders,
+  parseAmountToMinor,
+  redactSteps,
+} = require('./extractor');
 
 const ONLINE_TTL_MS = 45_000;
 const COMMAND_TTL_MS = 120_000;
+const DISPATCHED_TIMEOUT_MS = 180_000;
 const ACTION_TTL_MS = 120_000;
 const IDEMPOTENCY_TTL_MS = 10 * 60_000;
 const PAYMENT_WINDOW_MS = 48 * 60 * 60 * 1000;
 const MAX_PENDING_PER_DEVICE = 10;
+const LOG_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+const USSD_LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const TERMINAL_CMD_STATUSES = new Set([
+  'success',
+  'success_forced',
+  'failed',
+  'error',
+  'timeout',
+  'cancelled',
+]);
+const ALLOWED_MANUAL_PAYMENT_STATUSES = new Set(['UNUSED', 'CLAIMED', 'VOID', 'REFUNDED']);
 
 const DEFAULT_SCRIPTS = [
   {
+    id: 'scr_default_bkash',
     name: 'bKash Send Money',
     ussd_code: '*247#',
     steps: ['1', '{{RECIPIENT}}', '{{AMOUNT}}', '{{REFERENCE}}', '{{PIN}}'],
     success_pattern: 'successful',
   },
   {
+    id: 'scr_default_balance',
     name: 'Balance Check',
     ussd_code: '*121#',
     steps: [],
@@ -28,16 +47,19 @@ const DEFAULT_SCRIPTS = [
   },
 ];
 
+// Default methods enforce official SMS sender allowlists (anti-spoofing)
+// and match incoming CREDIT transfers only (never outgoing `sent` payouts).
 const DEFAULT_METHODS = [
   {
     name: 'bKash',
     identifier: 'bkash',
     active: true,
     webhook_url: '',
+    allowed_senders: ['bKash'],
     extractors: [
       {
         field_name: 'amount',
-        regex: '(?i)(?:received|cash in|payment|sent)\\s+Tk\\s+([\\d,]+(?:\\.\\d{1,2})?)',
+        regex: '(?i)(?:received|cash in|payment received)\\s+Tk\\s+([\\d,]+(?:\\.\\d{1,2})?)',
         group_index: 1,
       },
       {
@@ -47,7 +69,7 @@ const DEFAULT_METHODS = [
       },
       {
         field_name: 'sender',
-        regex: '(?i)(?:from|to)\\s+(0?1[0-9]{9}|\\+?[0-9]{7,15})',
+        regex: '(?i)from\\s+(0?1[0-9]{9}|\\+?[0-9]{7,15})',
         group_index: 1,
       },
     ],
@@ -57,6 +79,7 @@ const DEFAULT_METHODS = [
     identifier: 'nagad',
     active: true,
     webhook_url: '',
+    allowed_senders: ['NAGAD', 'Nagad'],
     extractors: [
       {
         field_name: 'amount',
@@ -89,6 +112,13 @@ function sha256(str) {
 
 function escapeRegex(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sanitizeSimSlot(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  if (!Number.isInteger(n) || n < 0 || n > 3) return null;
+  return n;
 }
 
 function sanitizeSims(sims) {
@@ -133,6 +163,26 @@ function sanitizeDevicePatch(patch = {}) {
     out.transport = patch.transport;
   }
   return out;
+}
+
+function scrubPayloadSecrets(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  const indices = Array.isArray(payload.sensitive_indices) ? payload.sensitive_indices : [];
+  const hasMaskedCode = typeof payload.masked_ussd_code === 'string' && payload.masked_ussd_code.length > 0;
+  if (indices.length === 0 && !hasMaskedCode) return payload;
+  return {
+    ...payload,
+    ...(hasMaskedCode ? { ussd_code: payload.masked_ussd_code } : {}),
+    ...(indices.length > 0 ? { steps: redactSteps(payload.steps, indices) } : {}),
+  };
+}
+
+function stripInternalPayloadFields(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  const copy = { ...payload };
+  delete copy.sensitive_indices;
+  delete copy.masked_ussd_code;
+  return copy;
 }
 
 function formatDeviceView(doc, isWsConnected, nowMs = Date.now(), config = null) {
@@ -182,10 +232,18 @@ function formatPaymentView(doc, nowMs = Date.now()) {
     status,
     raw_log: doc.raw_log || '',
     device_id: doc.device_id || '',
+    sim_slot: sanitizeSimSlot(doc.sim_slot),
+    sms_sender: doc.sms_sender || null,
     timestamp: ts,
     claimed_at: doc.claimed_at ? normalizeTimestampMs(doc.claimed_at) : null,
+    claimed_reference: doc.claimed_reference || null,
+    note: doc.note || null,
     fee: doc.fee || null,
     balance: doc.balance || null,
+    webhook_status: doc.webhook_status || null,
+    webhook_http_status:
+      typeof doc.webhook_http_status === 'number' ? doc.webhook_http_status : null,
+    webhook_error: doc.webhook_error || null,
   };
 }
 
@@ -195,6 +253,7 @@ function formatMethodView(doc) {
     id: String(doc.id || doc._id || ident),
     name: doc.name || ident,
     identifier: ident,
+    allowed_senders: normalizeAllowedSenders(doc.allowed_senders),
     extractors: Array.isArray(doc.extractors) ? doc.extractors : [],
     webhook_url: doc.webhook_url || '',
     active: doc.active !== false,
@@ -250,6 +309,20 @@ function getConfiguredStorageKind({ isServerless = false } = {}) {
   return 'file';
 }
 
+function safeRenameSync(tmp, target) {
+  try {
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    // Windows fallback when antivirus/indexer briefly holds target handle
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      fs.copyFileSync(tmp, target);
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      return;
+    }
+    throw err;
+  }
+}
+
 // ============================================================================
 // 1. Atomic Local JSON FileStore (dev & lightweight standalone)
 // ============================================================================
@@ -266,14 +339,21 @@ class FileStore {
       device_configs: {},
       device_actions: [],
       payments: [],
+      seen_payment_keys: [],
       sms_logs: [],
+      seen_sms_keys: [],
       ussd_logs: [],
       device_logs: [],
+      audit_logs: [],
       ussd_commands: [],
       idempotency: {},
       scripts: [],
       methods: [],
     };
+    this._paymentKeySet = new Set();
+    this._smsKeySet = new Set();
+    this._flushTimer = null;
+    this._dirty = false;
   }
 
   async init() {
@@ -283,19 +363,22 @@ class FileStore {
         const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
         this.state = { ...this.state, ...(parsed || {}) };
       } catch {
-        // Backup corrupt file and start fresh cleanly
         const backup = `${this.filePath}.corrupt.${Date.now()}`;
         try { fs.renameSync(this.filePath, backup); } catch { /* ignore */ }
       }
     }
+    if (!Array.isArray(this.state.seen_payment_keys)) this.state.seen_payment_keys = [];
+    if (!Array.isArray(this.state.seen_sms_keys)) this.state.seen_sms_keys = [];
+    if (!Array.isArray(this.state.audit_logs)) this.state.audit_logs = [];
+    for (const k of this.state.seen_payment_keys) this._paymentKeySet.add(k);
+    for (const p of this.state.payments) if (p.dedup_key) this._paymentKeySet.add(p.dedup_key);
+    for (const k of this.state.seen_sms_keys) this._smsKeySet.add(k);
+    for (const s of this.state.sms_logs) if (s.dedup_key) this._smsKeySet.add(s.dedup_key);
+
     if (!this.state.seeded_v2) {
       const now = Date.now();
       if (this.state.scripts.length === 0) {
-        this.state.scripts = DEFAULT_SCRIPTS.map((s) => ({
-          id: `scr_${crypto.randomBytes(6).toString('hex')}`,
-          ...s,
-          updated_at: now,
-        }));
+        this.state.scripts = DEFAULT_SCRIPTS.map((s) => ({ ...s, updated_at: now }));
       }
       if (this.state.methods.length === 0) {
         this.state.methods = DEFAULT_METHODS.map((m) => ({
@@ -305,14 +388,41 @@ class FileStore {
         }));
       }
       this.state.seeded_v2 = true;
-      this._persist();
+      this._persistSync();
     }
   }
 
-  _persist() {
+  _persistSync() {
+    if (this._flushTimer) {
+      clearTimeout(this._flushTimer);
+      this._flushTimer = null;
+    }
+    this._dirty = false;
     const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
-    fs.renameSync(tmp, this.filePath);
+    safeRenameSync(tmp, this.filePath);
+  }
+
+  _persist(immediate = false) {
+    if (immediate || process.env.NODE_ENV === 'test') {
+      this._persistSync();
+      return;
+    }
+    this._dirty = true;
+    if (this._flushTimer) return;
+    this._flushTimer = setTimeout(() => {
+      this._flushTimer = null;
+      if (this._dirty) {
+        try { this._persistSync(); } catch (err) {
+          console.error('[FileStore] persist error:', err.message);
+        }
+      }
+    }, 150);
+    if (typeof this._flushTimer.unref === 'function') this._flushTimer.unref();
+  }
+
+  async flush() {
+    if (this._dirty) this._persistSync();
   }
 
   async upsertDevice(deviceId, patch = {}) {
@@ -354,22 +464,27 @@ class FileStore {
   }
 
   async deleteDevice(deviceId) {
-    const existed = Boolean(this.state.devices[deviceId]);
+    const existed = Boolean(this.state.devices[deviceId] || this.state.device_configs[deviceId]);
     delete this.state.devices[deviceId];
     delete this.state.device_configs[deviceId];
     this.state.device_actions = this.state.device_actions.filter((a) => a.device_id !== deviceId);
-    if (existed) this._persist();
+    if (existed) this._persist(true);
     return existed;
   }
 
   async getDeviceConfig(deviceId) {
-    return mergeDeviceConfig(this.state.device_configs[deviceId], {}, this.state.device_configs[deviceId]?.updated_at || 0, false);
+    return mergeDeviceConfig(
+      this.state.device_configs[deviceId],
+      {},
+      this.state.device_configs[deviceId]?.updated_at || 0,
+      false
+    );
   }
 
   async setDeviceConfig(deviceId, patch) {
     const next = mergeDeviceConfig(this.state.device_configs[deviceId], patch, Date.now(), true);
     this.state.device_configs[deviceId] = next;
-    this._persist();
+    this._persist(true);
     return next;
   }
 
@@ -417,6 +532,7 @@ class FileStore {
       id: ident,
       name: data.name,
       identifier: ident,
+      allowed_senders: normalizeAllowedSenders(data.allowed_senders),
       extractors: data.extractors,
       webhook_url: data.webhook_url || '',
       active: data.active !== false,
@@ -425,7 +541,7 @@ class FileStore {
     const idx = this.state.methods.findIndex((m) => m.identifier === ident);
     if (idx >= 0) this.state.methods[idx] = doc;
     else this.state.methods.push(doc);
-    this._persist();
+    this._persist(true);
     return formatMethodView(doc);
   }
 
@@ -434,7 +550,7 @@ class FileStore {
     const before = this.state.methods.length;
     this.state.methods = this.state.methods.filter((m) => m.identifier !== ident);
     if (this.state.methods.length !== before) {
-      this._persist();
+      this._persist(true);
       return true;
     }
     return false;
@@ -464,7 +580,7 @@ class FileStore {
     };
     if (isUpdate) this.state.scripts[idx] = doc;
     else this.state.scripts.push(doc);
-    this._persist();
+    this._persist(true);
     return { script: formatScriptView(doc), created: !isUpdate };
   }
 
@@ -472,7 +588,7 @@ class FileStore {
     const before = this.state.scripts.length;
     this.state.scripts = this.state.scripts.filter((s) => s.id !== id && s._id !== id);
     if (this.state.scripts.length !== before) {
-      this._persist();
+      this._persist(true);
       return true;
     }
     return false;
@@ -481,8 +597,14 @@ class FileStore {
   async saveSmsIfNew(entry) {
     const ts = normalizeTimestampMs(entry.timestamp);
     const dedupKey = sha256(`${entry.device_id}|${entry.sender}|${entry.body}|${ts}`);
-    if (this.state.sms_logs.some((s) => s.dedup_key === dedupKey)) {
+    if (this._smsKeySet.has(dedupKey)) {
       return { inserted: false };
+    }
+    this._smsKeySet.add(dedupKey);
+    this.state.seen_sms_keys.push(dedupKey);
+    if (this.state.seen_sms_keys.length > 5000) {
+      const removed = this.state.seen_sms_keys.splice(0, this.state.seen_sms_keys.length - 5000);
+      for (const k of removed) this._smsKeySet.delete(k);
     }
     const doc = {
       id: `sms_${crypto.randomBytes(6).toString('hex')}`,
@@ -490,6 +612,7 @@ class FileStore {
       device_id: entry.device_id,
       sender: entry.sender,
       body: entry.body,
+      sim_slot: sanitizeSimSlot(entry.sim_slot),
       timestamp: ts,
       is_payment: Boolean(entry.is_payment),
       payment_id: entry.payment_id || null,
@@ -505,8 +628,14 @@ class FileStore {
   }
 
   async savePaymentIfNew(payment) {
-    if (this.state.payments.some((p) => p.dedup_key === payment.dedup_key)) {
+    if (this._paymentKeySet.has(payment.dedup_key)) {
       return null;
+    }
+    this._paymentKeySet.add(payment.dedup_key);
+    this.state.seen_payment_keys.push(payment.dedup_key);
+    if (this.state.seen_payment_keys.length > 10000) {
+      const removed = this.state.seen_payment_keys.splice(0, this.state.seen_payment_keys.length - 10000);
+      for (const k of removed) this._paymentKeySet.delete(k);
     }
     const doc = {
       id: payment.internal_id,
@@ -515,54 +644,129 @@ class FileStore {
     };
     this.state.payments.unshift(doc);
     if (this.state.payments.length > 2000) this.state.payments.length = 2000;
-    this._persist();
+    this._persist(true);
     return formatPaymentView(doc);
   }
 
-  async listPayments({ status = '', limit = 200 } = {}) {
+  async getPaymentById(id) {
+    const clean = String(id || '').trim();
+    const hit = this.state.payments.find((p) => p.internal_id === clean || p.id === clean);
+    return hit ? formatPaymentView(hit) : null;
+  }
+
+  async recordPaymentWebhook(internalId, { delivered, status, error }) {
+    const hit = this.state.payments.find((p) => p.internal_id === internalId);
+    if (!hit) return;
+    hit.webhook_status = delivered ? 'delivered' : 'failed';
+    hit.webhook_http_status = typeof status === 'number' ? status : null;
+    hit.webhook_error = error || null;
+    this._persist();
+  }
+
+  async updatePaymentStatus(id, { status, note = null }) {
+    const targetStatus = String(status || '').trim().toUpperCase();
+    if (!ALLOWED_MANUAL_PAYMENT_STATUSES.has(targetStatus)) {
+      return { ok: false, status: 400, error: 'INVALID_STATUS' };
+    }
+    const clean = String(id || '').trim();
+    const hit = this.state.payments.find((p) => p.internal_id === clean || p.id === clean);
+    if (!hit) return { ok: false, status: 404, error: 'NOT_FOUND' };
+    hit.status = targetStatus;
+    if (targetStatus === 'CLAIMED') {
+      hit.claimed_at = hit.claimed_at || Date.now();
+    } else if (targetStatus === 'UNUSED') {
+      hit.claimed_at = null;
+      hit.claimed_reference = null;
+    }
+    if (note !== null && note !== undefined) {
+      hit.note = String(note).trim().slice(0, 200) || null;
+    }
+    this._persist(true);
+    return { ok: true, payment: formatPaymentView(hit) };
+  }
+
+  async listPayments({ status = '', method = '', q = '', limit = 200, offset = 0 } = {}) {
     const now = Date.now();
     const filter = String(status || '').trim().toUpperCase();
-    const out = [];
+    const methodFilter = String(method || '').trim().toLowerCase();
+    const search = String(q || '').trim().toLowerCase();
+    const matched = [];
     for (const p of this.state.payments) {
       const view = formatPaymentView(p, now);
       if (filter && filter !== 'ALL' && view.status !== filter) continue;
-      out.push(view);
-      if (out.length >= limit) break;
+      if (methodFilter && view.method !== methodFilter) continue;
+      if (search) {
+        const hay = `${view.trx_id || ''} ${view.sender || ''} ${view.method} ${view.amount} ${view.claimed_reference || ''}`.toLowerCase();
+        if (!hay.includes(search)) continue;
+      }
+      matched.push(view);
     }
-    return out;
+    return matched.slice(offset, offset + limit);
   }
 
-  async verifyAndClaimPayment({ trxId, senderSuffix, requiredMinor }) {
+  async verifyAndClaimPayment({
+    trxId = '',
+    senderSuffix = '',
+    method = '',
+    orderId = '',
+    exactAmount = false,
+    requiredMinor,
+  }) {
     const now = Date.now();
     const cutoff = now - PAYMENT_WINDOW_MS;
     const cleanTrx = trxId ? trxId.trim().toUpperCase() : '';
     const cleanSuffix = senderSuffix ? senderSuffix.trim().toLowerCase() : '';
+    const cleanMethod = method ? method.trim().toLowerCase() : '';
+    const cleanOrderId = orderId ? orderId.trim().slice(0, 128) : '';
 
-    // Exact TrxID lookup first to give accurate ALREADY_CLAIMED / EXPIRED feedback
     if (cleanTrx) {
-      const byTrx = this.state.payments.filter(
-        (p) => String(p.trx_id || '').toUpperCase() === cleanTrx
-      );
-      if (byTrx.length > 0 && cleanSuffix) {
-        const matchedSuffix = byTrx.filter((p) =>
-          String(p.sender || '').toLowerCase().endsWith(cleanSuffix)
-        );
-        if (matchedSuffix.length === 0) {
-          return { ok: false, status: 404, error: 'REJECT_NOT_FOUND', message: 'No matching payment found for TrxID and sender suffix.' };
-        }
-      }
+      const byTrx = this.state.payments.filter((p) => {
+        if (String(p.trx_id || '').toUpperCase() !== cleanTrx) return false;
+        if (cleanMethod && String(p.method || '').toLowerCase() !== cleanMethod) return false;
+        if (cleanSuffix && !String(p.sender || '').toLowerCase().endsWith(cleanSuffix)) return false;
+        return true;
+      });
       if (byTrx.length > 0) {
+        // Idempotent replay when same merchant order_id retries after timeout
+        if (cleanOrderId) {
+          const sameOrder = byTrx.find(
+            (p) =>
+              ['CLAIMED', 'SUCCESS'].includes(String(p.status || '').toUpperCase()) &&
+              p.claimed_reference === cleanOrderId
+          );
+          if (sameOrder) {
+            const actual = sameOrder.amount_minor || parseAmountToMinor(sameOrder.amount) || 0;
+            return {
+              ok: true,
+              replayed: true,
+              overpaidMinor: Math.max(0, actual - requiredMinor),
+              payment: formatPaymentView(sameOrder, now),
+            };
+          }
+        }
+        // Reject outgoing DEBIT payouts explicitly
+        if (byTrx.every((p) => String(p.category || '').toUpperCase() === 'DEBIT' || String(p.status || '').toUpperCase() === 'RECORDED')) {
+          return {
+            ok: false,
+            status: 400,
+            error: 'REJECT_DEBIT',
+            message: 'Transaction is an outgoing transfer (DEBIT), not an incoming deposit.',
+          };
+        }
         const unusedFresh = byTrx.filter((p) => {
           const st = String(p.status || '').toUpperCase();
-          return st === 'UNUSED' && normalizeTimestampMs(p.timestamp) >= cutoff;
+          return (
+            st === 'UNUSED' &&
+            String(p.category || '').toUpperCase() !== 'DEBIT' &&
+            normalizeTimestampMs(p.timestamp) >= cutoff
+          );
         });
         if (unusedFresh.length === 0) {
-          const alreadyClaimed = byTrx.some((p) => {
-            const st = String(p.status || '').toUpperCase();
-            return st === 'CLAIMED' || st === 'SUCCESS';
-          });
-          if (alreadyClaimed) {
+          if (byTrx.some((p) => ['CLAIMED', 'SUCCESS'].includes(String(p.status || '').toUpperCase()))) {
             return { ok: false, status: 409, error: 'REJECT_ALREADY_CLAIMED', message: 'This payment was already claimed.' };
+          }
+          if (byTrx.some((p) => ['VOID', 'REFUNDED'].includes(String(p.status || '').toUpperCase()))) {
+            return { ok: false, status: 409, error: 'REJECT_VOIDED', message: 'This payment was voided or refunded.' };
           }
           return { ok: false, status: 410, error: 'REJECT_EXPIRED', message: 'This payment is older than the 48-hour claim window.' };
         }
@@ -572,7 +776,9 @@ class FileStore {
     const candidates = this.state.payments.filter((p) => {
       const st = String(p.status || '').toUpperCase();
       if (st !== 'UNUSED') return false;
+      if (String(p.category || '').toUpperCase() === 'DEBIT') return false;
       if (normalizeTimestampMs(p.timestamp) < cutoff) return false;
+      if (cleanMethod && String(p.method || '').toLowerCase() !== cleanMethod) return false;
       if (cleanTrx && String(p.trx_id || '').toUpperCase() !== cleanTrx) return false;
       if (cleanSuffix && !String(p.sender || '').toLowerCase().endsWith(cleanSuffix)) return false;
       return true;
@@ -582,7 +788,7 @@ class FileStore {
       return { ok: false, status: 404, error: 'REJECT_NOT_FOUND', message: 'No unused matching payment found within the last 48 hours.' };
     }
     if (candidates.length > 1) {
-      return { ok: false, status: 409, error: 'REJECT_AMBIGUOUS', message: 'Multiple unused payments match. Provide trx_id to uniquely verify.' };
+      return { ok: false, status: 409, error: 'REJECT_AMBIGUOUS', message: 'Multiple unused payments match. Provide trx_id or method to uniquely verify.' };
     }
 
     const target = candidates[0];
@@ -599,11 +805,25 @@ class FileStore {
         message: `Received ${formatMinorAmount(actualMinor)} but required ${formatMinorAmount(requiredMinor)}.`,
       };
     }
+    if (exactAmount && actualMinor > requiredMinor) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'REJECT_OVERPAID',
+        message: `Received ${formatMinorAmount(actualMinor)} which differs from exact required ${formatMinorAmount(requiredMinor)}.`,
+      };
+    }
 
     target.status = 'CLAIMED';
     target.claimed_at = now;
-    this._persist();
-    return { ok: true, payment: formatPaymentView(target, now) };
+    if (cleanOrderId) target.claimed_reference = cleanOrderId;
+    this._persist(true);
+    return {
+      ok: true,
+      replayed: false,
+      overpaidMinor: Math.max(0, actualMinor - requiredMinor),
+      payment: formatPaymentView(target, now),
+    };
   }
 
   async logUssdResponse(entry) {
@@ -647,6 +867,27 @@ class FileStore {
     return this.state.device_logs.slice(0, limit);
   }
 
+  async addAuditLog({ actor = 'system', role = 'system', action, target = '', detail = '', ip = '' }) {
+    const entry = {
+      id: `aud_${crypto.randomBytes(6).toString('hex')}`,
+      actor: String(actor).slice(0, 64),
+      role: String(role).slice(0, 24),
+      action: String(action).slice(0, 64),
+      target: String(target).slice(0, 96),
+      detail: String(detail).slice(0, 256),
+      ip: String(ip).slice(0, 64),
+      timestamp: Date.now(),
+    };
+    this.state.audit_logs.unshift(entry);
+    if (this.state.audit_logs.length > 500) this.state.audit_logs.length = 500;
+    this._persist();
+    return entry;
+  }
+
+  async listAuditLogs(limit = 100) {
+    return this.state.audit_logs.slice(0, limit);
+  }
+
   async expireStaleCommands(deviceId = null) {
     const now = Date.now();
     let changed = false;
@@ -655,7 +896,26 @@ class FileStore {
       if (cmd.status === 'queued' && cmd.expires_at <= now) {
         cmd.status = 'timeout';
         cmd.updated_at = now;
+        cmd.payload = scrubPayloadSecrets(cmd.payload);
         cmd.final_response = 'Command expired in queue before device claimed it.';
+        this.state.ussd_logs.unshift({
+          id: `ul_${crypto.randomBytes(6).toString('hex')}`,
+          execution_id: cmd.execution_id,
+          device_id: cmd.device_id,
+          status: 'timeout',
+          response: cmd.final_response,
+          timestamp: now,
+        });
+        changed = true;
+      } else if (
+        (cmd.status === 'dispatched' || cmd.status === 'running') &&
+        now - (cmd.updated_at || cmd.created_at) >= DISPATCHED_TIMEOUT_MS
+      ) {
+        cmd.status = 'timeout';
+        cmd.updated_at = now;
+        cmd.payload = scrubPayloadSecrets(cmd.payload);
+        cmd.final_response =
+          'No response from phone after dispatch — check carrier SMS/balance before retrying.';
         this.state.ussd_logs.unshift({
           id: `ul_${crypto.randomBytes(6).toString('hex')}`,
           execution_id: cmd.execution_id,
@@ -680,32 +940,70 @@ class FileStore {
     ).length;
   }
 
-  async findIdempotentCommand(key) {
-    if (!key) return null;
+  /**
+   * Atomic reservation to prevent concurrent Idempotency-Key TOCTOU double-execution.
+   */
+  async reserveIdempotencyKey(key, requestHash, ttlMs = IDEMPOTENCY_TTL_MS) {
+    if (!key) return { state: 'acquired' };
     const now = Date.now();
     const rec = this.state.idempotency[key];
-    if (!rec || rec.expires_at <= now) return null;
-    return rec.response;
+    if (rec && rec.expires_at > now) {
+      if (rec.request_hash && requestHash && rec.request_hash !== requestHash) {
+        return { state: 'mismatch' };
+      }
+      if (rec.in_progress) return { state: 'in_progress' };
+      return { state: 'replay', response: rec.response };
+    }
+    this.state.idempotency[key] = {
+      in_progress: true,
+      request_hash: requestHash || '',
+      response: null,
+      expires_at: now + ttlMs,
+    };
+    return { state: 'acquired' };
   }
 
-  async saveIdempotencyKey(key, response, ttlMs = IDEMPOTENCY_TTL_MS) {
+  async completeIdempotencyKey(key, requestHash, response, ttlMs = IDEMPOTENCY_TTL_MS) {
     if (!key) return;
     const now = Date.now();
     for (const [k, v] of Object.entries(this.state.idempotency)) {
       if (v.expires_at <= now) delete this.state.idempotency[k];
     }
-    this.state.idempotency[key] = { response, expires_at: now + ttlMs };
+    this.state.idempotency[key] = {
+      in_progress: false,
+      request_hash: requestHash || '',
+      response,
+      expires_at: now + ttlMs,
+    };
     this._persist();
   }
 
-  async enqueueCommand({ executionId, deviceId, payload, delivery, status }) {
+  async releaseIdempotencyKey(key) {
+    if (!key) return;
+    if (this.state.idempotency[key]?.in_progress) {
+      delete this.state.idempotency[key];
+    }
+  }
+
+  async enqueueCommand({
+    executionId,
+    deviceId,
+    payload,
+    delivery,
+    status,
+    successPattern = '',
+    scrubImmediately = false,
+  }) {
     const now = Date.now();
-    const expiresAt = now + COMMAND_TTL_MS;
-    const enrichedPayload = { ...payload, expires_at: expiresAt };
+    const expiresAt = payload.expires_at || now + COMMAND_TTL_MS;
+    const storedPayload = scrubImmediately
+      ? scrubPayloadSecrets({ ...payload, expires_at: expiresAt })
+      : { ...payload, expires_at: expiresAt };
     const doc = {
       execution_id: executionId,
       device_id: deviceId,
-      payload: enrichedPayload,
+      payload: storedPayload,
+      success_pattern: String(successPattern || '').slice(0, 128),
       delivery,
       status,
       created_at: now,
@@ -717,7 +1015,7 @@ class FileStore {
     if (this.state.ussd_commands.length > 500) {
       this.state.ussd_commands = this.state.ussd_commands.slice(-500);
     }
-    this._persist();
+    this._persist(true);
     return doc;
   }
 
@@ -727,25 +1025,47 @@ class FileStore {
     const claimed = [];
     for (const cmd of this.state.ussd_commands) {
       if (cmd.device_id === deviceId && cmd.status === 'queued' && cmd.expires_at > now) {
+        const wirePayload = stripInternalPayloadFields(cmd.payload);
         cmd.status = 'dispatched';
         cmd.updated_at = now;
-        claimed.push(cmd.payload);
+        // Scrub PIN/secret step values from persisted state once claimed by the phone
+        cmd.payload = scrubPayloadSecrets(cmd.payload);
+        claimed.push(wirePayload);
         if (claimed.length >= limit) break;
       }
     }
-    if (claimed.length > 0) this._persist();
+    if (claimed.length > 0) this._persist(true);
     return claimed;
   }
 
-  async updateCommandStatus(executionId, status, response) {
+  async requeueCommand(executionId, originalPayload = null) {
     const cmd = this.state.ussd_commands.find((c) => c.execution_id === executionId);
-    if (!cmd) return;
+    if (!cmd || cmd.status !== 'dispatched') return false;
+    cmd.status = 'queued';
+    cmd.delivery = 'http_poll';
+    cmd.updated_at = Date.now();
+    if (originalPayload) cmd.payload = originalPayload;
+    this._persist(true);
+    return true;
+  }
+
+  async updateCommandStatus(executionId, deviceId, status, response) {
+    const cmd = this.state.ussd_commands.find((c) => c.execution_id === executionId);
+    if (!cmd) return { ok: false, reason: 'NOT_FOUND' };
+    if (deviceId && cmd.device_id !== deviceId) {
+      return { ok: false, reason: 'DEVICE_MISMATCH' };
+    }
+    if (TERMINAL_CMD_STATUSES.has(cmd.status)) {
+      return { ok: false, reason: 'ALREADY_TERMINAL', currentStatus: cmd.status };
+    }
     cmd.status = status;
     cmd.updated_at = Date.now();
-    if (['success', 'success_forced', 'failed', 'error', 'timeout', 'cancelled'].includes(status)) {
+    if (TERMINAL_CMD_STATUSES.has(status)) {
       cmd.final_response = response;
+      cmd.payload = scrubPayloadSecrets(cmd.payload);
     }
-    this._persist();
+    this._persist(TERMINAL_CMD_STATUSES.has(status));
+    return { ok: true, successPattern: cmd.success_pattern || '' };
   }
 
   async cancelExecution(executionId) {
@@ -758,6 +1078,7 @@ class FileStore {
     const now = Date.now();
     cmd.status = 'cancelled';
     cmd.updated_at = now;
+    cmd.payload = scrubPayloadSecrets(cmd.payload);
     cmd.final_response = 'Cancelled by operator before device claimed command.';
     this.state.ussd_logs.unshift({
       id: `ul_${crypto.randomBytes(6).toString('hex')}`,
@@ -767,7 +1088,7 @@ class FileStore {
       response: cmd.final_response,
       timestamp: now,
     });
-    this._persist();
+    this._persist(true);
     return { ok: true, execution_id: executionId, status: 'cancelled' };
   }
 
@@ -780,13 +1101,14 @@ class FileStore {
       .reverse();
     if (!cmd && logs.length === 0) return null;
     const latest = logs[logs.length - 1] || null;
+    const safePayload = cmd ? scrubPayloadSecrets(cmd.payload) : null;
     return {
       execution_id: executionId,
       device_id: cmd?.device_id || latest?.device_id || null,
       status: cmd?.status || latest?.status || 'unknown',
       delivery: cmd?.delivery || null,
-      ussd_code: cmd?.payload?.ussd_code || null,
-      steps: cmd?.payload?.steps || [],
+      ussd_code: safePayload?.ussd_code || null,
+      steps: safePayload?.steps || [],
       created_at: cmd?.created_at || logs[0]?.timestamp || null,
       updated_at: cmd?.updated_at || latest?.timestamp || null,
       expires_at: cmd?.expires_at || null,
@@ -836,11 +1158,13 @@ CREATE INDEX IF NOT EXISTS idx_epa_actions_dev ON epa_device_actions (device_id,
 CREATE TABLE IF NOT EXISTS epa_payment_methods (
   identifier TEXT PRIMARY KEY,
   name TEXT NOT NULL,
+  allowed_senders JSONB NOT NULL DEFAULT '[]'::jsonb,
   extractors JSONB NOT NULL DEFAULT '[]'::jsonb,
   webhook_url TEXT NOT NULL DEFAULT '',
   active BOOLEAN NOT NULL DEFAULT TRUE,
   updated_at BIGINT NOT NULL
 );
+ALTER TABLE epa_payment_methods ADD COLUMN IF NOT EXISTS allowed_senders JSONB NOT NULL DEFAULT '[]'::jsonb;
 CREATE TABLE IF NOT EXISTS epa_ussd_scripts (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -855,10 +1179,12 @@ CREATE TABLE IF NOT EXISTS epa_sms_logs (
   device_id TEXT NOT NULL,
   sender TEXT NOT NULL,
   body TEXT NOT NULL,
+  sim_slot INTEGER,
   timestamp BIGINT NOT NULL,
   is_payment BOOLEAN NOT NULL DEFAULT FALSE,
   payment_id TEXT
 );
+ALTER TABLE epa_sms_logs ADD COLUMN IF NOT EXISTS sim_slot INTEGER;
 CREATE INDEX IF NOT EXISTS idx_epa_sms_ts ON epa_sms_logs (timestamp DESC);
 CREATE TABLE IF NOT EXISTS epa_payments (
   internal_id TEXT PRIMARY KEY,
@@ -872,11 +1198,25 @@ CREATE TABLE IF NOT EXISTS epa_payments (
   status TEXT NOT NULL DEFAULT 'UNUSED',
   raw_log TEXT NOT NULL DEFAULT '',
   device_id TEXT NOT NULL DEFAULT '',
+  sim_slot INTEGER,
+  sms_sender TEXT,
   timestamp BIGINT NOT NULL,
   claimed_at BIGINT,
+  claimed_reference TEXT,
+  note TEXT,
   fee TEXT,
-  balance TEXT
+  balance TEXT,
+  webhook_status TEXT,
+  webhook_http_status INTEGER,
+  webhook_error TEXT
 );
+ALTER TABLE epa_payments ADD COLUMN IF NOT EXISTS sim_slot INTEGER;
+ALTER TABLE epa_payments ADD COLUMN IF NOT EXISTS sms_sender TEXT;
+ALTER TABLE epa_payments ADD COLUMN IF NOT EXISTS claimed_reference TEXT;
+ALTER TABLE epa_payments ADD COLUMN IF NOT EXISTS note TEXT;
+ALTER TABLE epa_payments ADD COLUMN IF NOT EXISTS webhook_status TEXT;
+ALTER TABLE epa_payments ADD COLUMN IF NOT EXISTS webhook_http_status INTEGER;
+ALTER TABLE epa_payments ADD COLUMN IF NOT EXISTS webhook_error TEXT;
 CREATE INDEX IF NOT EXISTS idx_epa_payments_ts ON epa_payments (timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_epa_payments_trx ON epa_payments (UPPER(trx_id));
 CREATE INDEX IF NOT EXISTS idx_epa_payments_status ON epa_payments (status, timestamp DESC);
@@ -884,6 +1224,7 @@ CREATE TABLE IF NOT EXISTS epa_ussd_commands (
   execution_id TEXT PRIMARY KEY,
   device_id TEXT NOT NULL,
   payload JSONB NOT NULL,
+  success_pattern TEXT NOT NULL DEFAULT '',
   delivery TEXT NOT NULL,
   status TEXT NOT NULL,
   created_at BIGINT NOT NULL,
@@ -891,6 +1232,7 @@ CREATE TABLE IF NOT EXISTS epa_ussd_commands (
   expires_at BIGINT NOT NULL,
   final_response TEXT
 );
+ALTER TABLE epa_ussd_commands ADD COLUMN IF NOT EXISTS success_pattern TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_epa_cmd_poll ON epa_ussd_commands (device_id, status, created_at ASC);
 CREATE TABLE IF NOT EXISTS epa_ussd_logs (
   id TEXT PRIMARY KEY,
@@ -909,11 +1251,27 @@ CREATE TABLE IF NOT EXISTS epa_device_logs (
   timestamp BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_epa_dlogs_ts ON epa_device_logs (timestamp DESC);
+CREATE TABLE IF NOT EXISTS epa_audit_logs (
+  id TEXT PRIMARY KEY,
+  actor TEXT NOT NULL,
+  role TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  ip TEXT NOT NULL DEFAULT '',
+  timestamp BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_epa_audit_ts ON epa_audit_logs (timestamp DESC);
 CREATE TABLE IF NOT EXISTS epa_idempotency (
   key TEXT PRIMARY KEY,
-  response JSONB NOT NULL,
+  request_hash TEXT NOT NULL DEFAULT '',
+  in_progress BOOLEAN NOT NULL DEFAULT FALSE,
+  response JSONB,
   expires_at BIGINT NOT NULL
 );
+ALTER TABLE epa_idempotency ADD COLUMN IF NOT EXISTS request_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE epa_idempotency ADD COLUMN IF NOT EXISTS in_progress BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE epa_idempotency ALTER COLUMN response DROP NOT NULL;
 `;
 
 class PostgresStore {
@@ -922,6 +1280,7 @@ class PostgresStore {
     this.uri = uri;
     this.pool = pool;
     this.isServerless = isServerless;
+    this._lastPruneAt = 0;
   }
 
   async init() {
@@ -930,61 +1289,81 @@ class PostgresStore {
       const needsSsl =
         /sslmode=(require|verify-ca|verify-full)/i.test(this.uri) ||
         /neon\.tech|supabase\.co|railway\.app|render\.com/i.test(this.uri);
+      const insecureTls = process.env.PG_TLS_INSECURE === '1';
       this.pool = new Pool({
         connectionString: this.uri,
         max: this.isServerless ? 3 : 10,
         idleTimeoutMillis: this.isServerless ? 10_000 : 30_000,
         connectionTimeoutMillis: 10_000,
-        ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+        ssl: needsSsl ? { rejectUnauthorized: !insecureTls } : undefined,
+      });
+      // Prevent unhandled 'error' event crashes when Neon scale-to-zero drops idle sockets
+      this.pool.on('error', (err) => {
+        if (process.env.NODE_ENV !== 'test') {
+          console.error('[PG Pool] idle client error:', err?.message || err);
+        }
       });
     }
     await this.pool.query(POSTGRES_DDL);
 
-    const meta = await this.pool.query("SELECT key FROM epa_meta WHERE key = 'seed_v2'");
-    if (meta.rowCount === 0) {
+    // Concurrent-safe deterministic seeding via ON CONFLICT DO NOTHING
+    const seedRes = await this.pool.query(
+      "INSERT INTO epa_meta (key, value) VALUES ('seed_v2', '{\"ok\":true}'::jsonb) ON CONFLICT (key) DO NOTHING RETURNING key"
+    );
+    if (seedRes.rowCount > 0) {
       const now = Date.now();
-      const sc = await this.pool.query('SELECT COUNT(*)::int AS c FROM epa_ussd_scripts');
-      if (Number(sc.rows[0]?.c || 0) === 0) {
-        for (const s of DEFAULT_SCRIPTS) {
-          await this.pool.query(
-            `INSERT INTO epa_ussd_scripts (id, name, ussd_code, steps, success_pattern, updated_at)
-             VALUES ($1, $2, $3, $4::jsonb, $5, $6) ON CONFLICT (id) DO NOTHING`,
-            [`scr_${crypto.randomBytes(6).toString('hex')}`, s.name, s.ussd_code, JSON.stringify(s.steps), s.success_pattern, now]
-          );
-        }
+      for (const s of DEFAULT_SCRIPTS) {
+        await this.pool.query(
+          `INSERT INTO epa_ussd_scripts (id, name, ussd_code, steps, success_pattern, updated_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+           ON CONFLICT (id) DO NOTHING`,
+          [s.id, s.name, s.ussd_code, JSON.stringify(s.steps), s.success_pattern, now]
+        );
       }
-      const mc = await this.pool.query('SELECT COUNT(*)::int AS c FROM epa_payment_methods');
-      if (Number(mc.rows[0]?.c || 0) === 0) {
-        for (const m of DEFAULT_METHODS) {
-          await this.pool.query(
-            `INSERT INTO epa_payment_methods (identifier, name, extractors, webhook_url, active, updated_at)
-             VALUES ($1, $2, $3::jsonb, $4, $5, $6) ON CONFLICT (identifier) DO NOTHING`,
-            [m.identifier, m.name, JSON.stringify(m.extractors), m.webhook_url, m.active, now]
-          );
-        }
+      for (const m of DEFAULT_METHODS) {
+        await this.pool.query(
+          `INSERT INTO epa_payment_methods (identifier, name, allowed_senders, extractors, webhook_url, active, updated_at)
+           VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7)
+           ON CONFLICT (identifier) DO NOTHING`,
+          [
+            m.identifier,
+            m.name,
+            JSON.stringify(m.allowed_senders),
+            JSON.stringify(m.extractors),
+            m.webhook_url,
+            m.active,
+            now,
+          ]
+        );
       }
-      await this.pool.query(
-        `INSERT INTO epa_meta (key, value) VALUES ('seed_v2', $1::jsonb) ON CONFLICT (key) DO NOTHING`,
-        [JSON.stringify({ seeded_at: now })]
-      );
     }
   }
 
+  async _maybePruneRetention(nowMs = Date.now()) {
+    if (nowMs - this._lastPruneAt < 10 * 60_000) return;
+    this._lastPruneAt = nowMs;
+    await Promise.allSettled([
+      this.pool.query('DELETE FROM epa_idempotency WHERE expires_at <= $1', [nowMs]),
+      this.pool.query('DELETE FROM epa_device_actions WHERE expires_at <= $1', [nowMs]),
+      this.pool.query('DELETE FROM epa_device_logs WHERE timestamp < $1', [nowMs - LOG_RETENTION_MS]),
+      this.pool.query('DELETE FROM epa_ussd_logs WHERE timestamp < $1', [nowMs - USSD_LOG_RETENTION_MS]),
+    ]);
+  }
+
+  async flush() {}
+
   async upsertDevice(deviceId, patch = {}) {
-    const now = patch.last_seen ? normalizeTimestampMs(patch.last_seen) : Date.now();
-    const clean = sanitizeDevicePatch(patch);
+    const now = Date.now();
+    const lastSeen = patch.last_seen ? normalizeTimestampMs(patch.last_seen) : now;
+    const c = sanitizeDevicePatch(patch);
     const res = await this.pool.query(
       `INSERT INTO epa_devices (
         device_id, transport, last_seen, battery_level, is_charging, battery_temp_c,
         signal_level, is_screen_on, is_locked, is_device_secure, queue_size,
         config_version, model, app_version, sims
-      ) VALUES (
-        $1, COALESCE($2, 'http'), $3, $4, $5, $6,
-        $7, $8, $9, $10, $11,
-        $12, $13, $14, COALESCE($15::jsonb, '[]'::jsonb)
-      )
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb)
       ON CONFLICT (device_id) DO UPDATE SET
-        transport = COALESCE($2, epa_devices.transport),
+        transport = COALESCE($16, epa_devices.transport),
         last_seen = $3,
         battery_level = COALESCE($4, epa_devices.battery_level),
         is_charging = COALESCE($5, epa_devices.is_charging),
@@ -997,65 +1376,70 @@ class PostgresStore {
         config_version = COALESCE($12, epa_devices.config_version),
         model = COALESCE($13, epa_devices.model),
         app_version = COALESCE($14, epa_devices.app_version),
-        sims = COALESCE($15::jsonb, epa_devices.sims)
+        sims = COALESCE($17::jsonb, epa_devices.sims)
       RETURNING *`,
       [
         deviceId,
-        clean.transport ?? null,
-        now,
-        clean.battery_level ?? null,
-        clean.is_charging ?? null,
-        clean.battery_temp_c ?? null,
-        clean.signal_level ?? null,
-        clean.is_screen_on ?? null,
-        clean.is_locked ?? null,
-        clean.is_device_secure ?? null,
-        clean.queue_size ?? null,
-        clean.config_version ?? null,
-        clean.model ?? null,
-        clean.app_version ?? null,
-        clean.sims ? JSON.stringify(clean.sims) : null,
+        c.transport || 'http',
+        lastSeen,
+        c.battery_level ?? null,
+        c.is_charging ?? null,
+        c.battery_temp_c ?? null,
+        c.signal_level ?? null,
+        c.is_screen_on ?? null,
+        c.is_locked ?? null,
+        c.is_device_secure ?? null,
+        c.queue_size ?? null,
+        c.config_version ?? null,
+        c.model ?? null,
+        c.app_version ?? null,
+        JSON.stringify(c.sims || []),
+        c.transport ?? null,
+        c.sims ? JSON.stringify(c.sims) : null,
       ]
     );
     return res.rows[0];
   }
 
   async getDevice(deviceId, isWsConnected) {
-    const res = await this.pool.query(
-      `SELECT d.*, c.config AS cfg
-       FROM epa_devices d
-       LEFT JOIN epa_device_configs c ON c.device_id = d.device_id
-       WHERE d.device_id = $1`,
-      [deviceId]
-    );
-    if (res.rowCount === 0) return null;
-    const row = res.rows[0];
-    return formatDeviceView(row, isWsConnected, Date.now(), row.cfg ? mergeDeviceConfig(row.cfg, {}, row.cfg.updated_at || 0, false) : null);
+    const [dRes, cfg] = await Promise.all([
+      this.pool.query('SELECT * FROM epa_devices WHERE device_id = $1', [deviceId]),
+      this.getDeviceConfig(deviceId),
+    ]);
+    if (dRes.rowCount === 0) return null;
+    const row = dRes.rows[0];
+    return formatDeviceView({ ...row, last_seen: Number(row.last_seen) }, isWsConnected, Date.now(), cfg);
   }
 
   async listDevices(isWsConnected) {
+    const [dRes, cRes] = await Promise.all([
+      this.pool.query('SELECT * FROM epa_devices'),
+      this.pool.query('SELECT device_id, config FROM epa_device_configs'),
+    ]);
+    const cfgMap = new Map(cRes.rows.map((r) => [r.device_id, r.config]));
     const now = Date.now();
-    const res = await this.pool.query(
-      `SELECT d.*, c.config AS cfg
-       FROM epa_devices d
-       LEFT JOIN epa_device_configs c ON c.device_id = d.device_id
-       ORDER BY d.last_seen DESC`
-    );
-    return res.rows
-      .map((row) =>
-        formatDeviceView(row, isWsConnected, now, row.cfg ? mergeDeviceConfig(row.cfg, {}, row.cfg.updated_at || 0, false) : null)
+    return dRes.rows
+      .map((r) =>
+        formatDeviceView(
+          { ...r, last_seen: Number(r.last_seen) },
+          isWsConnected,
+          now,
+          mergeDeviceConfig(cfgMap.get(r.device_id), {}, cfgMap.get(r.device_id)?.updated_at || 0, false)
+        )
       )
       .sort((a, b) => {
-        if ((b.status === 'online') !== (a.status === 'online')) return b.status === 'online' ? 1 : -1;
+        if ((b.status === 'online') !== (a.status === 'online')) {
+          return b.status === 'online' ? 1 : -1;
+        }
         return b.last_seen - a.last_seen;
       });
   }
 
   async deleteDevice(deviceId) {
-    await this.pool.query('DELETE FROM epa_device_actions WHERE device_id = $1', [deviceId]);
-    await this.pool.query('DELETE FROM epa_device_configs WHERE device_id = $1', [deviceId]);
     const res = await this.pool.query('DELETE FROM epa_devices WHERE device_id = $1', [deviceId]);
-    return res.rowCount > 0;
+    const cRes = await this.pool.query('DELETE FROM epa_device_configs WHERE device_id = $1', [deviceId]);
+    await this.pool.query('DELETE FROM epa_device_actions WHERE device_id = $1', [deviceId]);
+    return res.rowCount > 0 || cRes.rowCount > 0;
   }
 
   async getDeviceConfig(deviceId) {
@@ -1065,11 +1449,12 @@ class PostgresStore {
   }
 
   async setDeviceConfig(deviceId, patch) {
-    const current = await this.getDeviceConfig(deviceId);
-    const next = mergeDeviceConfig(current, patch, Date.now(), true);
+    const existing = await this.getDeviceConfig(deviceId);
+    const hasRow = existing.updated_at > 0 || existing.version > 1;
+    const next = mergeDeviceConfig(hasRow ? existing : null, patch, Date.now(), true);
     await this.pool.query(
       `INSERT INTO epa_device_configs (device_id, config) VALUES ($1, $2::jsonb)
-       ON CONFLICT (device_id) DO UPDATE SET config = $2::jsonb`,
+       ON CONFLICT (device_id) DO UPDATE SET config = EXCLUDED.config`,
       [deviceId, JSON.stringify(next)]
     );
     return next;
@@ -1077,54 +1462,60 @@ class PostgresStore {
 
   async enqueueDeviceAction(deviceId, action) {
     const now = Date.now();
-    const entry = {
-      id: `act_${crypto.randomBytes(6).toString('hex')}`,
-      device_id: deviceId,
-      action,
-      created_at: now,
-      expires_at: now + ACTION_TTL_MS,
-    };
+    const id = `act_${crypto.randomBytes(6).toString('hex')}`;
+    const expiresAt = now + ACTION_TTL_MS;
     await this.pool.query(
-      `INSERT INTO epa_device_actions (id, device_id, action, created_at, expires_at)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [entry.id, deviceId, action, now, entry.expires_at]
+      'INSERT INTO epa_device_actions (id, device_id, action, created_at, expires_at) VALUES ($1,$2,$3,$4,$5)',
+      [id, deviceId, action, now, expiresAt]
     );
-    return entry;
+    return { id, device_id: deviceId, action, created_at: now, expires_at: expiresAt };
   }
 
   async drainDeviceActions(deviceId) {
     const now = Date.now();
-    await this.pool.query('DELETE FROM epa_device_actions WHERE expires_at <= $1', [now]);
     const res = await this.pool.query(
       `DELETE FROM epa_device_actions
        WHERE device_id = $1 AND expires_at > $2
        RETURNING id, action, created_at`,
       [deviceId, now]
     );
-    return res.rows.map((r) => ({ id: r.id, action: r.action, created_at: Number(r.created_at) }));
+    return res.rows
+      .map((r) => ({ id: r.id, action: r.action, created_at: Number(r.created_at) }))
+      .sort((a, b) => a.created_at - b.created_at);
   }
 
   async listMethods() {
     const res = await this.pool.query('SELECT * FROM epa_payment_methods ORDER BY identifier ASC');
-    return res.rows.map(formatMethodView);
+    return res.rows.map((r) => formatMethodView({ ...r, updated_at: Number(r.updated_at) }));
   }
 
   async saveMethod(data) {
     const now = Date.now();
     const ident = String(data.identifier).toLowerCase();
+    const allowedSenders = normalizeAllowedSenders(data.allowed_senders);
     const res = await this.pool.query(
-      `INSERT INTO epa_payment_methods (identifier, name, extractors, webhook_url, active, updated_at)
-       VALUES ($1, $2, $3::jsonb, $4, $5, $6)
+      `INSERT INTO epa_payment_methods (identifier, name, allowed_senders, extractors, webhook_url, active, updated_at)
+       VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7)
        ON CONFLICT (identifier) DO UPDATE SET
          name = EXCLUDED.name,
+         allowed_senders = EXCLUDED.allowed_senders,
          extractors = EXCLUDED.extractors,
          webhook_url = EXCLUDED.webhook_url,
          active = EXCLUDED.active,
          updated_at = EXCLUDED.updated_at
        RETURNING *`,
-      [ident, data.name, JSON.stringify(data.extractors), data.webhook_url || '', data.active !== false, now]
+      [
+        ident,
+        data.name,
+        JSON.stringify(allowedSenders),
+        JSON.stringify(data.extractors),
+        data.webhook_url || '',
+        data.active !== false,
+        now,
+      ]
     );
-    return formatMethodView(res.rows[0]);
+    const r = res.rows[0];
+    return formatMethodView({ ...r, updated_at: Number(r.updated_at) });
   }
 
   async deleteMethod(identifier) {
@@ -1136,20 +1527,20 @@ class PostgresStore {
 
   async listScripts() {
     const res = await this.pool.query('SELECT * FROM epa_ussd_scripts ORDER BY updated_at DESC');
-    return res.rows.map(formatScriptView);
+    return res.rows.map((r) => formatScriptView({ ...r, updated_at: Number(r.updated_at) }));
   }
 
   async getScript(id) {
     const res = await this.pool.query('SELECT * FROM epa_ussd_scripts WHERE id = $1', [id]);
-    return res.rowCount > 0 ? formatScriptView(res.rows[0]) : null;
+    if (res.rowCount === 0) return null;
+    const r = res.rows[0];
+    return formatScriptView({ ...r, updated_at: Number(r.updated_at) });
   }
 
   async saveScript(data) {
     const now = Date.now();
     const existingId = String(data.id || data._id || '').trim();
-    const existed = existingId
-      ? (await this.pool.query('SELECT id FROM epa_ussd_scripts WHERE id = $1', [existingId])).rowCount > 0
-      : false;
+    const existed = existingId ? Boolean(await this.getScript(existingId)) : false;
     const id = existingId || `scr_${crypto.randomBytes(6).toString('hex')}`;
     const res = await this.pool.query(
       `INSERT INTO epa_ussd_scripts (id, name, ussd_code, steps, success_pattern, updated_at)
@@ -1163,7 +1554,7 @@ class PostgresStore {
        RETURNING *`,
       [id, data.name, data.ussd_code, JSON.stringify(data.steps), data.success_pattern || '', now]
     );
-    return { script: formatScriptView(res.rows[0]), created: !existed };
+    return { script: formatScriptView({ ...res.rows[0], updated_at: Number(res.rows[0].updated_at) }), created: !existed };
   }
 
   async deleteScript(id) {
@@ -1175,12 +1566,13 @@ class PostgresStore {
     const ts = normalizeTimestampMs(entry.timestamp);
     const dedupKey = sha256(`${entry.device_id}|${entry.sender}|${entry.body}|${ts}`);
     const id = `sms_${crypto.randomBytes(6).toString('hex')}`;
+    const simSlot = sanitizeSimSlot(entry.sim_slot);
     const res = await this.pool.query(
-      `INSERT INTO epa_sms_logs (id, dedup_key, device_id, sender, body, timestamp, is_payment, payment_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO epa_sms_logs (id, dedup_key, device_id, sender, body, sim_slot, timestamp, is_payment, payment_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        ON CONFLICT (dedup_key) DO NOTHING
-       RETURNING id, device_id, sender, body, timestamp, is_payment, payment_id`,
-      [id, dedupKey, entry.device_id, entry.sender, entry.body, ts, Boolean(entry.is_payment), entry.payment_id || null]
+       RETURNING id, device_id, sender, body, sim_slot, timestamp, is_payment, payment_id`,
+      [id, dedupKey, entry.device_id, entry.sender, entry.body, simSlot, ts, Boolean(entry.is_payment), entry.payment_id || null]
     );
     if (res.rowCount === 0) return { inserted: false };
     const r = res.rows[0];
@@ -1189,7 +1581,7 @@ class PostgresStore {
 
   async listSms(limit = 100) {
     const res = await this.pool.query(
-      `SELECT id, device_id, sender, body, timestamp, is_payment, payment_id
+      `SELECT id, device_id, sender, body, sim_slot, timestamp, is_payment, payment_id
        FROM epa_sms_logs ORDER BY timestamp DESC LIMIT $1`,
       [limit]
     );
@@ -1198,11 +1590,13 @@ class PostgresStore {
 
   async savePaymentIfNew(payment) {
     const ts = normalizeTimestampMs(payment.timestamp);
+    const initialStatus = payment.status === 'RECORDED' ? 'RECORDED' : 'UNUSED';
     const res = await this.pool.query(
       `INSERT INTO epa_payments (
         internal_id, dedup_key, trx_id, amount, amount_minor, sender, category,
-        method, status, raw_log, device_id, timestamp, claimed_at, fee, balance
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'UNUSED',$9,$10,$11,NULL,$12,$13)
+        method, status, raw_log, device_id, sim_slot, sms_sender, timestamp,
+        claimed_at, claimed_reference, note, fee, balance
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULL,NULL,NULL,$15,$16)
       ON CONFLICT (dedup_key) DO NOTHING
       RETURNING *`,
       [
@@ -1214,8 +1608,11 @@ class PostgresStore {
         payment.sender || 'UNKNOWN',
         payment.category || 'UNKNOWN',
         payment.method,
+        initialStatus,
         payment.raw_log || '',
         payment.device_id || '',
+        sanitizeSimSlot(payment.sim_slot),
+        payment.sms_sender || null,
         ts,
         payment.fee || null,
         payment.balance || null,
@@ -1226,16 +1623,114 @@ class PostgresStore {
     return formatPaymentView({ ...row, amount_minor: Number(row.amount_minor), timestamp: Number(row.timestamp) });
   }
 
-  async listPayments({ status = '', limit = 200 } = {}) {
-    const now = Date.now();
-    const filter = String(status || '').trim().toUpperCase();
-    const res = await this.pool.query(
-      'SELECT * FROM epa_payments ORDER BY timestamp DESC LIMIT $1',
-      [limit * 2]
+  async getPaymentById(id) {
+    const res = await this.pool.query('SELECT * FROM epa_payments WHERE internal_id = $1', [String(id || '').trim()]);
+    if (res.rowCount === 0) return null;
+    const r = res.rows[0];
+    return formatPaymentView({
+      ...r,
+      amount_minor: Number(r.amount_minor),
+      timestamp: Number(r.timestamp),
+      claimed_at: r.claimed_at ? Number(r.claimed_at) : null,
+    });
+  }
+
+  async recordPaymentWebhook(internalId, { delivered, status, error }) {
+    await this.pool.query(
+      `UPDATE epa_payments
+       SET webhook_status = $1, webhook_http_status = $2, webhook_error = $3
+       WHERE internal_id = $4`,
+      [delivered ? 'delivered' : 'failed', typeof status === 'number' ? status : null, error || null, internalId]
     );
-    const out = [];
-    for (const r of res.rows) {
-      const view = formatPaymentView(
+  }
+
+  async updatePaymentStatus(id, { status, note = null }) {
+    const targetStatus = String(status || '').trim().toUpperCase();
+    if (!ALLOWED_MANUAL_PAYMENT_STATUSES.has(targetStatus)) {
+      return { ok: false, status: 400, error: 'INVALID_STATUS' };
+    }
+    const cleanNote = note !== null && note !== undefined ? String(note).trim().slice(0, 200) || null : undefined;
+    const now = Date.now();
+    let res;
+    if (targetStatus === 'CLAIMED') {
+      res = await this.pool.query(
+        `UPDATE epa_payments
+         SET status = 'CLAIMED', claimed_at = COALESCE(claimed_at, $1), note = COALESCE($2, note)
+         WHERE internal_id = $3 RETURNING *`,
+        [now, cleanNote ?? null, String(id || '').trim()]
+      );
+    } else if (targetStatus === 'UNUSED') {
+      res = await this.pool.query(
+        `UPDATE epa_payments
+         SET status = 'UNUSED', claimed_at = NULL, claimed_reference = NULL, note = COALESCE($1, note)
+         WHERE internal_id = $2 RETURNING *`,
+        [cleanNote ?? null, String(id || '').trim()]
+      );
+    } else {
+      res = await this.pool.query(
+        `UPDATE epa_payments
+         SET status = $1, note = COALESCE($2, note)
+         WHERE internal_id = $3 RETURNING *`,
+        [targetStatus, cleanNote ?? null, String(id || '').trim()]
+      );
+    }
+    if (res.rowCount === 0) return { ok: false, status: 404, error: 'NOT_FOUND' };
+    const r = res.rows[0];
+    return {
+      ok: true,
+      payment: formatPaymentView({
+        ...r,
+        amount_minor: Number(r.amount_minor),
+        timestamp: Number(r.timestamp),
+        claimed_at: r.claimed_at ? Number(r.claimed_at) : null,
+      }),
+    };
+  }
+
+  async listPayments({ status = '', method = '', q = '', limit = 200, offset = 0 } = {}) {
+    const now = Date.now();
+    const cutoff = now - PAYMENT_WINDOW_MS;
+    const filter = String(status || '').trim().toUpperCase();
+    const methodFilter = String(method || '').trim().toLowerCase();
+    const search = String(q || '').trim().toLowerCase();
+    const params = [];
+    const conds = [];
+
+    if (filter && filter !== 'ALL') {
+      if (filter === 'UNUSED') {
+        params.push(cutoff);
+        conds.push(`status = 'UNUSED' AND timestamp >= $${params.length}`);
+      } else if (filter === 'EXPIRED') {
+        params.push(cutoff);
+        conds.push(`(status = 'EXPIRED' OR (status = 'UNUSED' AND timestamp < $${params.length}))`);
+      } else if (filter === 'CLAIMED') {
+        conds.push(`status IN ('CLAIMED', 'SUCCESS')`);
+      } else {
+        params.push(filter);
+        conds.push(`status = $${params.length}`);
+      }
+    }
+    if (methodFilter) {
+      params.push(methodFilter);
+      conds.push(`LOWER(method) = $${params.length}`);
+    }
+    if (search) {
+      const escaped = search.replace(/[\\%_]/g, '\\$&');
+      params.push(`%${escaped}%`);
+      const p = `$${params.length}`;
+      conds.push(
+        `(LOWER(COALESCE(trx_id,'')) LIKE ${p} ESCAPE '\\' OR LOWER(sender) LIKE ${p} ESCAPE '\\' OR LOWER(method) LIKE ${p} ESCAPE '\\' OR amount LIKE ${p} ESCAPE '\\' OR LOWER(COALESCE(claimed_reference,'')) LIKE ${p} ESCAPE '\\')`
+      );
+    }
+
+    const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+    params.push(limit, offset);
+    const res = await this.pool.query(
+      `SELECT * FROM epa_payments ${where} ORDER BY timestamp DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+    return res.rows.map((r) =>
+      formatPaymentView(
         {
           ...r,
           amount_minor: Number(r.amount_minor),
@@ -1243,36 +1738,87 @@ class PostgresStore {
           claimed_at: r.claimed_at ? Number(r.claimed_at) : null,
         },
         now
-      );
-      if (filter && filter !== 'ALL' && view.status !== filter) continue;
-      out.push(view);
-      if (out.length >= limit) break;
-    }
-    return out;
+      )
+    );
   }
 
-  async verifyAndClaimPayment({ trxId, senderSuffix, requiredMinor }) {
+  async verifyAndClaimPayment({
+    trxId = '',
+    senderSuffix = '',
+    method = '',
+    orderId = '',
+    exactAmount = false,
+    requiredMinor,
+  }) {
     const now = Date.now();
     const cutoff = now - PAYMENT_WINDOW_MS;
     const cleanTrx = trxId ? trxId.trim().toUpperCase() : '';
     const cleanSuffix = senderSuffix ? senderSuffix.trim().toLowerCase() : '';
+    const cleanMethod = method ? method.trim().toLowerCase() : '';
+    const cleanOrderId = orderId ? orderId.trim().slice(0, 128) : '';
 
     if (cleanTrx) {
+      const pArr = [cleanTrx];
+      const cArr = ['UPPER(trx_id) = $1'];
+      if (cleanMethod) {
+        pArr.push(cleanMethod);
+        cArr.push(`LOWER(method) = $${pArr.length}`);
+      }
       const byTrxRes = await this.pool.query(
-        'SELECT * FROM epa_payments WHERE UPPER(trx_id) = $1 LIMIT 5',
-        [cleanTrx]
+        `SELECT * FROM epa_payments WHERE ${cArr.join(' AND ')} LIMIT 5`,
+        pArr
       );
       if (byTrxRes.rowCount > 0) {
-        const rows = byTrxRes.rows;
-        if (cleanSuffix && !rows.some((r) => String(r.sender || '').toLowerCase().endsWith(cleanSuffix))) {
+        const rows = cleanSuffix
+          ? byTrxRes.rows.filter((r) => String(r.sender || '').toLowerCase().endsWith(cleanSuffix))
+          : byTrxRes.rows;
+        if (rows.length === 0) {
           return { ok: false, status: 404, error: 'REJECT_NOT_FOUND', message: 'No matching payment found for TrxID and sender suffix.' };
         }
+        if (cleanOrderId) {
+          const sameOrder = rows.find(
+            (r) =>
+              ['CLAIMED', 'SUCCESS'].includes(String(r.status).toUpperCase()) &&
+              r.claimed_reference === cleanOrderId
+          );
+          if (sameOrder) {
+            const actual = Number(sameOrder.amount_minor) || parseAmountToMinor(sameOrder.amount) || 0;
+            return {
+              ok: true,
+              replayed: true,
+              overpaidMinor: Math.max(0, actual - requiredMinor),
+              payment: formatPaymentView(
+                {
+                  ...sameOrder,
+                  amount_minor: actual,
+                  timestamp: Number(sameOrder.timestamp),
+                  claimed_at: sameOrder.claimed_at ? Number(sameOrder.claimed_at) : null,
+                },
+                now
+              ),
+            };
+          }
+        }
+        if (rows.every((r) => String(r.category).toUpperCase() === 'DEBIT' || String(r.status).toUpperCase() === 'RECORDED')) {
+          return {
+            ok: false,
+            status: 400,
+            error: 'REJECT_DEBIT',
+            message: 'Transaction is an outgoing transfer (DEBIT), not an incoming deposit.',
+          };
+        }
         const unusedFresh = rows.filter(
-          (r) => String(r.status).toUpperCase() === 'UNUSED' && Number(r.timestamp) >= cutoff
+          (r) =>
+            String(r.status).toUpperCase() === 'UNUSED' &&
+            String(r.category).toUpperCase() !== 'DEBIT' &&
+            Number(r.timestamp) >= cutoff
         );
         if (unusedFresh.length === 0) {
           if (rows.some((r) => ['CLAIMED', 'SUCCESS'].includes(String(r.status).toUpperCase()))) {
             return { ok: false, status: 409, error: 'REJECT_ALREADY_CLAIMED', message: 'This payment was already claimed.' };
+          }
+          if (rows.some((r) => ['VOID', 'REFUNDED'].includes(String(r.status).toUpperCase()))) {
+            return { ok: false, status: 409, error: 'REJECT_VOIDED', message: 'This payment was voided or refunded.' };
           }
           return { ok: false, status: 410, error: 'REJECT_EXPIRED', message: 'This payment is older than the 48-hour claim window.' };
         }
@@ -1280,13 +1826,16 @@ class PostgresStore {
     }
 
     const params = [cutoff];
-    const conds = ["status = 'UNUSED'", 'timestamp >= $1'];
+    const conds = ["status = 'UNUSED'", "UPPER(category) <> 'DEBIT'", 'timestamp >= $1'];
+    if (cleanMethod) {
+      params.push(cleanMethod);
+      conds.push(`LOWER(method) = $${params.length}`);
+    }
     if (cleanTrx) {
       params.push(cleanTrx);
       conds.push(`UPPER(trx_id) = $${params.length}`);
     }
     if (cleanSuffix) {
-      // Escape SQL LIKE wildcards safely
       const escaped = cleanSuffix.replace(/[\\%_]/g, '\\$&');
       params.push(`%${escaped}`);
       conds.push(`LOWER(sender) LIKE $${params.length} ESCAPE '\\'`);
@@ -1300,7 +1849,7 @@ class PostgresStore {
       return { ok: false, status: 404, error: 'REJECT_NOT_FOUND', message: 'No unused matching payment found within the last 48 hours.' };
     }
     if (found.rowCount > 1) {
-      return { ok: false, status: 409, error: 'REJECT_AMBIGUOUS', message: 'Multiple unused payments match. Provide trx_id to uniquely verify.' };
+      return { ok: false, status: 409, error: 'REJECT_AMBIGUOUS', message: 'Multiple unused payments match. Provide trx_id or method to uniquely verify.' };
     }
 
     const target = found.rows[0];
@@ -1313,14 +1862,21 @@ class PostgresStore {
         message: `Received ${formatMinorAmount(actualMinor)} but required ${formatMinorAmount(requiredMinor)}.`,
       };
     }
+    if (exactAmount && actualMinor > requiredMinor) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'REJECT_OVERPAID',
+        message: `Received ${formatMinorAmount(actualMinor)} which differs from exact required ${formatMinorAmount(requiredMinor)}.`,
+      };
+    }
 
-    // Atomic single-winner claim
     const claimed = await this.pool.query(
       `UPDATE epa_payments
-       SET status = 'CLAIMED', claimed_at = $1
-       WHERE internal_id = $2 AND status = 'UNUSED'
+       SET status = 'CLAIMED', claimed_at = $1, claimed_reference = COALESCE($2, claimed_reference)
+       WHERE internal_id = $3 AND status = 'UNUSED' AND UPPER(category) <> 'DEBIT'
        RETURNING *`,
-      [now, target.internal_id]
+      [now, cleanOrderId || null, target.internal_id]
     );
     if (claimed.rowCount === 0) {
       return { ok: false, status: 409, error: 'REJECT_ALREADY_CLAIMED', message: 'Payment was already claimed by another request.' };
@@ -1328,6 +1884,8 @@ class PostgresStore {
     const r = claimed.rows[0];
     return {
       ok: true,
+      replayed: false,
+      overpaidMinor: Math.max(0, actualMinor - requiredMinor),
       payment: formatPaymentView(
         { ...r, amount_minor: Number(r.amount_minor), timestamp: Number(r.timestamp), claimed_at: now },
         now
@@ -1349,60 +1907,103 @@ class PostgresStore {
   }
 
   async listUssdHistory(limit = 200) {
-    const res = await this.pool.query(
-      'SELECT * FROM epa_ussd_logs ORDER BY timestamp DESC LIMIT $1',
-      [limit]
-    );
+    const res = await this.pool.query('SELECT * FROM epa_ussd_logs ORDER BY timestamp DESC LIMIT $1', [limit]);
     return res.rows.map((r) => ({ ...r, timestamp: Number(r.timestamp) }));
   }
 
   async addDeviceLogs(deviceId, lines) {
-    let count = 0;
+    const ids = [];
+    const msgs = [];
+    const tss = [];
     for (const item of lines) {
       const msg = String(item.message || '').slice(0, 2000);
       if (!msg) continue;
-      await this.pool.query(
-        'INSERT INTO epa_device_logs (id, device_id, message, timestamp) VALUES ($1, $2, $3, $4)',
-        [`dl_${crypto.randomBytes(6).toString('hex')}`, deviceId, msg, normalizeTimestampMs(item.timestamp)]
-      );
-      count += 1;
+      ids.push(`dl_${crypto.randomBytes(6).toString('hex')}`);
+      msgs.push(msg);
+      tss.push(normalizeTimestampMs(item.timestamp));
     }
-    return count;
+    if (ids.length === 0) return 0;
+    // Single batched UNNEST insert (avoids N+1 round-trips on Neon Postgres)
+    await this.pool.query(
+      `INSERT INTO epa_device_logs (id, device_id, message, timestamp)
+       SELECT u.id, $1, u.msg, u.ts
+       FROM UNNEST($2::text[], $3::text[], $4::bigint[]) AS u(id, msg, ts)`,
+      [deviceId, ids, msgs, tss]
+    );
+    return ids.length;
   }
 
   async listDeviceLogs(limit = 200) {
-    const res = await this.pool.query(
-      'SELECT * FROM epa_device_logs ORDER BY timestamp DESC LIMIT $1',
-      [limit]
+    const res = await this.pool.query('SELECT * FROM epa_device_logs ORDER BY timestamp DESC LIMIT $1', [limit]);
+    return res.rows.map((r) => ({ ...r, timestamp: Number(r.timestamp) }));
+  }
+
+  async addAuditLog({ actor = 'system', role = 'system', action, target = '', detail = '', ip = '' }) {
+    const id = `aud_${crypto.randomBytes(6).toString('hex')}`;
+    const ts = Date.now();
+    await this.pool.query(
+      `INSERT INTO epa_audit_logs (id, actor, role, action, target, detail, ip, timestamp)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [
+        id,
+        String(actor).slice(0, 64),
+        String(role).slice(0, 24),
+        String(action).slice(0, 64),
+        String(target).slice(0, 96),
+        String(detail).slice(0, 256),
+        String(ip).slice(0, 64),
+        ts,
+      ]
     );
+    return { id, actor, role, action, target, detail, ip, timestamp: ts };
+  }
+
+  async listAuditLogs(limit = 100) {
+    const res = await this.pool.query('SELECT * FROM epa_audit_logs ORDER BY timestamp DESC LIMIT $1', [limit]);
     return res.rows.map((r) => ({ ...r, timestamp: Number(r.timestamp) }));
   }
 
   async expireStaleCommands(deviceId = null) {
     const now = Date.now();
-    const msg = 'Command expired in queue before device claimed it.';
-    const res = deviceId
+    const queueMsg = 'Command expired in queue before device claimed it.';
+    const dispMsg = 'No response from phone after dispatch — check carrier SMS/balance before retrying.';
+    const dispCutoff = now - DISPATCHED_TIMEOUT_MS;
+
+    const qRes = deviceId
       ? await this.pool.query(
           `UPDATE epa_ussd_commands SET status = 'timeout', updated_at = $1, final_response = $2
            WHERE device_id = $3 AND status = 'queued' AND expires_at <= $1
            RETURNING execution_id, device_id`,
-          [now, msg, deviceId]
+          [now, queueMsg, deviceId]
         )
       : await this.pool.query(
           `UPDATE epa_ussd_commands SET status = 'timeout', updated_at = $1, final_response = $2
            WHERE status = 'queued' AND expires_at <= $1
            RETURNING execution_id, device_id`,
-          [now, msg]
+          [now, queueMsg]
         );
-    for (const row of res.rows) {
-      await this.logUssdResponse({
-        execution_id: row.execution_id,
-        device_id: row.device_id,
-        status: 'timeout',
-        response: msg,
-        timestamp: now,
-      });
+    for (const row of qRes.rows) {
+      await this.logUssdResponse({ execution_id: row.execution_id, device_id: row.device_id, status: 'timeout', response: queueMsg, timestamp: now });
     }
+
+    const dRes = deviceId
+      ? await this.pool.query(
+          `UPDATE epa_ussd_commands SET status = 'timeout', updated_at = $1, final_response = $2
+           WHERE device_id = $3 AND status IN ('dispatched','running') AND updated_at <= $4
+           RETURNING execution_id, device_id`,
+          [now, dispMsg, deviceId, dispCutoff]
+        )
+      : await this.pool.query(
+          `UPDATE epa_ussd_commands SET status = 'timeout', updated_at = $1, final_response = $2
+           WHERE status IN ('dispatched','running') AND updated_at <= $3
+           RETURNING execution_id, device_id`,
+          [now, dispMsg, dispCutoff]
+        );
+    for (const row of dRes.rows) {
+      await this.logUssdResponse({ execution_id: row.execution_id, device_id: row.device_id, status: 'timeout', response: dispMsg, timestamp: now });
+    }
+
+    await this._maybePruneRetention(now);
   }
 
   async countQueuedCommands(deviceId) {
@@ -1414,42 +2015,87 @@ class PostgresStore {
     return Number(res.rows[0]?.c || 0);
   }
 
-  async findIdempotentCommand(key) {
-    if (!key) return null;
+  async reserveIdempotencyKey(key, requestHash, ttlMs = IDEMPOTENCY_TTL_MS) {
+    if (!key) return { state: 'acquired' };
     const now = Date.now();
-    const res = await this.pool.query(
-      'SELECT response FROM epa_idempotency WHERE key = $1 AND expires_at > $2',
-      [key, now]
+    // Purge expired row for this specific key before attempting atomic insert
+    await this.pool.query('DELETE FROM epa_idempotency WHERE key = $1 AND expires_at <= $2', [key, now]);
+    const ins = await this.pool.query(
+      `INSERT INTO epa_idempotency (key, request_hash, in_progress, response, expires_at)
+       VALUES ($1, $2, TRUE, NULL, $3)
+       ON CONFLICT (key) DO NOTHING
+       RETURNING key`,
+      [key, requestHash || '', now + ttlMs]
     );
-    return res.rows[0]?.response || null;
+    if (ins.rowCount > 0) return { state: 'acquired' };
+
+    const existing = await this.pool.query(
+      'SELECT request_hash, in_progress, response FROM epa_idempotency WHERE key = $1',
+      [key]
+    );
+    const row = existing.rows[0];
+    if (!row) return { state: 'in_progress' };
+    if (row.request_hash && requestHash && row.request_hash !== requestHash) {
+      return { state: 'mismatch' };
+    }
+    if (row.in_progress || !row.response) return { state: 'in_progress' };
+    return { state: 'replay', response: row.response };
   }
 
-  async saveIdempotencyKey(key, response, ttlMs = IDEMPOTENCY_TTL_MS) {
+  async completeIdempotencyKey(key, requestHash, response, ttlMs = IDEMPOTENCY_TTL_MS) {
     if (!key) return;
     const now = Date.now();
     await this.pool.query(
-      `INSERT INTO epa_idempotency (key, response, expires_at) VALUES ($1, $2::jsonb, $3)
-       ON CONFLICT (key) DO UPDATE SET response = EXCLUDED.response, expires_at = EXCLUDED.expires_at`,
-      [key, JSON.stringify(response), now + ttlMs]
+      `INSERT INTO epa_idempotency (key, request_hash, in_progress, response, expires_at)
+       VALUES ($1, $2, FALSE, $3::jsonb, $4)
+       ON CONFLICT (key) DO UPDATE SET
+         request_hash = EXCLUDED.request_hash,
+         in_progress = FALSE,
+         response = EXCLUDED.response,
+         expires_at = EXCLUDED.expires_at`,
+      [key, requestHash || '', JSON.stringify(response), now + ttlMs]
     );
   }
 
-  async enqueueCommand({ executionId, deviceId, payload, delivery, status }) {
+  async releaseIdempotencyKey(key) {
+    if (!key) return;
+    await this.pool.query('DELETE FROM epa_idempotency WHERE key = $1 AND in_progress = TRUE', [key]);
+  }
+
+  async enqueueCommand({
+    executionId,
+    deviceId,
+    payload,
+    delivery,
+    status,
+    successPattern = '',
+    scrubImmediately = false,
+  }) {
     const now = Date.now();
-    const expiresAt = now + COMMAND_TTL_MS;
-    const enrichedPayload = { ...payload, expires_at: expiresAt };
+    const expiresAt = payload.expires_at || now + COMMAND_TTL_MS;
+    const storedPayload = scrubImmediately
+      ? scrubPayloadSecrets({ ...payload, expires_at: expiresAt })
+      : { ...payload, expires_at: expiresAt };
     await this.pool.query(
-      `INSERT INTO epa_ussd_commands (execution_id, device_id, payload, delivery, status, created_at, updated_at, expires_at)
-       VALUES ($1, $2, $3::jsonb, $4, $5, $6, $6, $7)`,
-      [executionId, deviceId, JSON.stringify(enrichedPayload), delivery, status, now, expiresAt]
+      `INSERT INTO epa_ussd_commands (execution_id, device_id, payload, success_pattern, delivery, status, created_at, updated_at, expires_at)
+       VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $7, $8)`,
+      [
+        executionId,
+        deviceId,
+        JSON.stringify(storedPayload),
+        String(successPattern || '').slice(0, 128),
+        delivery,
+        status,
+        now,
+        expiresAt,
+      ]
     );
-    return { execution_id: executionId, expires_at: expiresAt, payload: enrichedPayload };
+    return { execution_id: executionId, expires_at: expiresAt, payload: storedPayload };
   }
 
   async claimPendingCommands(deviceId, limit = 5) {
     await this.expireStaleCommands(deviceId);
     const now = Date.now();
-    // Atomic FIFO claim with FOR UPDATE SKIP LOCKED (concurrent-safe under serverless scaling!)
     const res = await this.pool.query(
       `WITH picked AS (
          SELECT execution_id FROM epa_ussd_commands
@@ -1462,19 +2108,56 @@ class PostgresStore {
        SET status = 'dispatched', updated_at = $2
        FROM picked
        WHERE c.execution_id = picked.execution_id
-       RETURNING c.payload`,
+       RETURNING c.execution_id, c.payload`,
       [deviceId, now, limit]
     );
-    return res.rows.map((r) => r.payload);
+    const out = [];
+    for (const r of res.rows) {
+      out.push(stripInternalPayloadFields(r.payload));
+      if (Array.isArray(r.payload?.sensitive_indices) && r.payload.sensitive_indices.length > 0) {
+        await this.pool.query(
+          'UPDATE epa_ussd_commands SET payload = $1::jsonb WHERE execution_id = $2',
+          [JSON.stringify(scrubPayloadSecrets(r.payload)), r.execution_id]
+        );
+      }
+    }
+    return out;
   }
 
-  async updateCommandStatus(executionId, status, response) {
+  async requeueCommand(executionId, originalPayload = null) {
     const now = Date.now();
-    const isTerminal = ['success', 'success_forced', 'failed', 'error', 'timeout', 'cancelled'].includes(status);
+    const res = originalPayload
+      ? await this.pool.query(
+          `UPDATE epa_ussd_commands SET status = 'queued', delivery = 'http_poll', updated_at = $1, payload = $2::jsonb
+           WHERE execution_id = $3 AND status = 'dispatched'`,
+          [now, JSON.stringify(originalPayload), executionId]
+        )
+      : await this.pool.query(
+          `UPDATE epa_ussd_commands SET status = 'queued', delivery = 'http_poll', updated_at = $1
+           WHERE execution_id = $2 AND status = 'dispatched'`,
+          [now, executionId]
+        );
+    return res.rowCount > 0;
+  }
+
+  async updateCommandStatus(executionId, deviceId, status, response) {
+    const existing = await this.pool.query(
+      'SELECT device_id, status, success_pattern, payload FROM epa_ussd_commands WHERE execution_id = $1',
+      [executionId]
+    );
+    if (existing.rowCount === 0) return { ok: false, reason: 'NOT_FOUND' };
+    const row = existing.rows[0];
+    if (deviceId && row.device_id !== deviceId) return { ok: false, reason: 'DEVICE_MISMATCH' };
+    if (TERMINAL_CMD_STATUSES.has(row.status)) {
+      return { ok: false, reason: 'ALREADY_TERMINAL', currentStatus: row.status };
+    }
+    const now = Date.now();
+    const isTerminal = TERMINAL_CMD_STATUSES.has(status);
     if (isTerminal) {
+      const scrubbed = scrubPayloadSecrets(row.payload);
       await this.pool.query(
-        'UPDATE epa_ussd_commands SET status = $1, updated_at = $2, final_response = $3 WHERE execution_id = $4',
-        [status, now, response, executionId]
+        'UPDATE epa_ussd_commands SET status = $1, updated_at = $2, final_response = $3, payload = $4::jsonb WHERE execution_id = $5',
+        [status, now, response, JSON.stringify(scrubbed), executionId]
       );
     } else {
       await this.pool.query(
@@ -1482,6 +2165,7 @@ class PostgresStore {
         [status, now, executionId]
       );
     }
+    return { ok: true, successPattern: row.success_pattern || '' };
   }
 
   async cancelExecution(executionId) {
@@ -1491,48 +2175,43 @@ class PostgresStore {
     const res = await this.pool.query(
       `UPDATE epa_ussd_commands SET status = 'cancelled', updated_at = $1, final_response = $2
        WHERE execution_id = $3 AND status = 'queued'
-       RETURNING execution_id, device_id`,
+       RETURNING execution_id, device_id, payload`,
       [now, msg, executionId]
     );
     if (res.rowCount > 0) {
-      await this.logUssdResponse({
-        execution_id: executionId,
-        device_id: res.rows[0].device_id,
-        status: 'cancelled',
-        response: msg,
-        timestamp: now,
-      });
+      const row = res.rows[0];
+      if (Array.isArray(row.payload?.sensitive_indices) && row.payload.sensitive_indices.length > 0) {
+        await this.pool.query(
+          'UPDATE epa_ussd_commands SET payload = $1::jsonb WHERE execution_id = $2',
+          [JSON.stringify(scrubPayloadSecrets(row.payload)), executionId]
+        );
+      }
+      await this.logUssdResponse({ execution_id: executionId, device_id: row.device_id, status: 'cancelled', response: msg, timestamp: now });
       return { ok: true, execution_id: executionId, status: 'cancelled' };
     }
-    const existing = await this.pool.query(
-      'SELECT status FROM epa_ussd_commands WHERE execution_id = $1',
-      [executionId]
-    );
+    const existing = await this.pool.query('SELECT status FROM epa_ussd_commands WHERE execution_id = $1', [executionId]);
     if (existing.rowCount === 0) return { ok: false, status: 404, error: 'NOT_FOUND' };
     return { ok: false, status: 409, error: 'NOT_CANCELLABLE', currentStatus: existing.rows[0].status };
   }
 
   async getExecution(executionId) {
     await this.expireStaleCommands();
-    const cmdRes = await this.pool.query(
-      'SELECT * FROM epa_ussd_commands WHERE execution_id = $1',
-      [executionId]
-    );
-    const logsRes = await this.pool.query(
-      'SELECT * FROM epa_ussd_logs WHERE execution_id = $1 ORDER BY timestamp ASC',
-      [executionId]
-    );
+    const [cmdRes, logsRes] = await Promise.all([
+      this.pool.query('SELECT * FROM epa_ussd_commands WHERE execution_id = $1', [executionId]),
+      this.pool.query('SELECT * FROM epa_ussd_logs WHERE execution_id = $1 ORDER BY timestamp ASC', [executionId]),
+    ]);
     const cmd = cmdRes.rows[0] || null;
     const logs = logsRes.rows.map((r) => ({ ...r, timestamp: Number(r.timestamp) }));
     if (!cmd && logs.length === 0) return null;
     const latest = logs[logs.length - 1] || null;
+    const safePayload = cmd ? scrubPayloadSecrets(cmd.payload) : null;
     return {
       execution_id: executionId,
       device_id: cmd?.device_id || latest?.device_id || null,
       status: cmd?.status || latest?.status || 'unknown',
       delivery: cmd?.delivery || null,
-      ussd_code: cmd?.payload?.ussd_code || null,
-      steps: cmd?.payload?.steps || [],
+      ussd_code: safePayload?.ussd_code || null,
+      steps: safePayload?.steps || [],
       created_at: cmd ? Number(cmd.created_at) : logs[0]?.timestamp || null,
       updated_at: cmd ? Number(cmd.updated_at) : latest?.timestamp || null,
       expires_at: cmd ? Number(cmd.expires_at) : null,
@@ -1568,77 +2247,99 @@ class MongoStore {
       this.db.collection('device_configs').createIndex({ device_id: 1 }, { unique: true }),
       this.db.collection('payment_methods').createIndex({ identifier: 1 }, { unique: true }),
       this.db.collection('payments').createIndex({ dedup_key: 1 }, { unique: true, sparse: true }),
+      this.db.collection('payments').createIndex({ trx_id: 1 }),
+      this.db.collection('payments').createIndex({ status: 1, timestamp: -1 }),
       this.db.collection('sms_logs').createIndex({ dedup_key: 1 }, { unique: true, sparse: true }),
       this.db.collection('ussd_commands').createIndex({ execution_id: 1 }, { unique: true }),
       this.db.collection('idempotency').createIndex({ key: 1 }, { unique: true }),
+      // Automatic TTL retention indexes (prevents M0 free-tier 512MB quota exhaustion)
+      this.db.collection('idempotency').createIndex({ expire_at_date: 1 }, { expireAfterSeconds: 0 }),
+      this.db.collection('device_actions').createIndex({ expire_at_date: 1 }, { expireAfterSeconds: 0 }),
+      this.db.collection('device_logs').createIndex({ created_at_date: 1 }, { expireAfterSeconds: 14 * 86400 }),
+      this.db.collection('ussd_logs').createIndex({ created_at_date: 1 }, { expireAfterSeconds: 30 * 86400 }),
     ]);
 
-    const meta = this.db.collection('_meta');
-    const seeded = await meta.findOne({ _id: 'seed_v2' });
-    if (!seeded) {
+    try {
+      await this.db.collection('_meta').insertOne({ _id: 'seed_v2', at: Date.now() });
       const now = Date.now();
-      if ((await this.db.collection('ussd_scripts').countDocuments()) === 0) {
-        await this.db.collection('ussd_scripts').insertMany(
-          DEFAULT_SCRIPTS.map((s) => ({ ...s, updated_at: now }))
+      for (const s of DEFAULT_SCRIPTS) {
+        await this.db.collection('ussd_scripts').updateOne(
+          { id: s.id },
+          { $setOnInsert: { ...s, updated_at: now } },
+          { upsert: true }
         );
       }
-      if ((await this.db.collection('payment_methods').countDocuments()) === 0) {
-        await this.db.collection('payment_methods').insertMany(
-          DEFAULT_METHODS.map((m) => ({ ...m, updated_at: now }))
+      for (const m of DEFAULT_METHODS) {
+        await this.db.collection('payment_methods').updateOne(
+          { identifier: m.identifier },
+          { $setOnInsert: { ...m, updated_at: now } },
+          { upsert: true }
         );
       }
-      await meta.updateOne({ _id: 'seed_v2' }, { $set: { seeded_at: now } }, { upsert: true });
+    } catch (err) {
+      if (err?.code !== 11000) throw err;
     }
   }
 
-  _toObjectId(id) {
-    const { ObjectId } = require('mongodb');
-    if (typeof id === 'string' && ObjectId.isValid(id)) return new ObjectId(id);
-    return null;
-  }
+  async flush() {}
 
   async upsertDevice(deviceId, patch = {}) {
-    const now = patch.last_seen ? normalizeTimestampMs(patch.last_seen) : Date.now();
+    const now = Date.now();
     const clean = sanitizeDevicePatch(patch);
-    const update = { $set: { device_id: deviceId, last_seen: now, ...clean } };
-    if (!clean.sims) update.$setOnInsert = { sims: [] };
-    return this.db.collection('devices').findOneAndUpdate(
-      { device_id: deviceId },
-      update,
-      { upsert: true, returnDocument: 'after' }
-    );
+    const setFields = {
+      ...clean,
+      device_id: deviceId,
+      last_seen: patch.last_seen ? normalizeTimestampMs(patch.last_seen) : now,
+    };
+    const setOnInsert = {};
+    if (!clean.transport) setOnInsert.transport = 'http';
+    if (!clean.sims) setOnInsert.sims = [];
+    const update = { $set: setFields };
+    if (Object.keys(setOnInsert).length > 0) update.$setOnInsert = setOnInsert;
+    await this.db.collection('devices').updateOne({ device_id: deviceId }, update, { upsert: true });
+    return this.db.collection('devices').findOne({ device_id: deviceId });
   }
 
   async getDevice(deviceId, isWsConnected) {
-    const doc = await this.db.collection('devices').findOne({ device_id: deviceId });
+    const [doc, cfg] = await Promise.all([
+      this.db.collection('devices').findOne({ device_id: deviceId }),
+      this.getDeviceConfig(deviceId),
+    ]);
     if (!doc) return null;
-    const cfgDoc = await this.db.collection('device_configs').findOne({ device_id: deviceId });
-    return formatDeviceView(doc, isWsConnected, Date.now(), cfgDoc ? mergeDeviceConfig(cfgDoc.config, {}, cfgDoc.config?.updated_at || 0, false) : null);
+    return formatDeviceView(doc, isWsConnected, Date.now(), cfg);
   }
 
   async listDevices(isWsConnected) {
-    const now = Date.now();
     const [docs, cfgs] = await Promise.all([
-      this.db.collection('devices').find({}).sort({ last_seen: -1 }).toArray(),
+      this.db.collection('devices').find({}).toArray(),
       this.db.collection('device_configs').find({}).toArray(),
     ]);
     const cfgMap = new Map(cfgs.map((c) => [c.device_id, c.config]));
+    const now = Date.now();
     return docs
-      .map((d) => {
-        const c = cfgMap.get(d.device_id);
-        return formatDeviceView(d, isWsConnected, now, c ? mergeDeviceConfig(c, {}, c.updated_at || 0, false) : null);
-      })
+      .map((d) =>
+        formatDeviceView(
+          d,
+          isWsConnected,
+          now,
+          mergeDeviceConfig(cfgMap.get(d.device_id), {}, cfgMap.get(d.device_id)?.updated_at || 0, false)
+        )
+      )
       .sort((a, b) => {
-        if ((b.status === 'online') !== (a.status === 'online')) return b.status === 'online' ? 1 : -1;
+        if ((b.status === 'online') !== (a.status === 'online')) {
+          return b.status === 'online' ? 1 : -1;
+        }
         return b.last_seen - a.last_seen;
       });
   }
 
   async deleteDevice(deviceId) {
-    await this.db.collection('device_actions').deleteMany({ device_id: deviceId });
-    await this.db.collection('device_configs').deleteOne({ device_id: deviceId });
-    const res = await this.db.collection('devices').deleteOne({ device_id: deviceId });
-    return res.deletedCount > 0;
+    const [d, c] = await Promise.all([
+      this.db.collection('devices').deleteOne({ device_id: deviceId }),
+      this.db.collection('device_configs').deleteOne({ device_id: deviceId }),
+      this.db.collection('device_actions').deleteMany({ device_id: deviceId }),
+    ]);
+    return d.deletedCount > 0 || c.deletedCount > 0;
   }
 
   async getDeviceConfig(deviceId) {
@@ -1647,24 +2348,24 @@ class MongoStore {
   }
 
   async setDeviceConfig(deviceId, patch) {
-    const current = await this.getDeviceConfig(deviceId);
-    const next = mergeDeviceConfig(current, patch, Date.now(), true);
-    await this.db.collection('device_configs').updateOne(
-      { device_id: deviceId },
-      { $set: { device_id: deviceId, config: next } },
-      { upsert: true }
-    );
+    const existing = await this.db.collection('device_configs').findOne({ device_id: deviceId });
+    const next = mergeDeviceConfig(existing?.config, patch, Date.now(), true);
+    await this.db
+      .collection('device_configs')
+      .updateOne({ device_id: deviceId }, { $set: { device_id: deviceId, config: next } }, { upsert: true });
     return next;
   }
 
   async enqueueDeviceAction(deviceId, action) {
     const now = Date.now();
+    const expiresAt = now + ACTION_TTL_MS;
     const entry = {
       id: `act_${crypto.randomBytes(6).toString('hex')}`,
       device_id: deviceId,
       action,
       created_at: now,
-      expires_at: now + ACTION_TTL_MS,
+      expires_at: expiresAt,
+      expire_at_date: new Date(expiresAt),
     };
     await this.db.collection('device_actions').insertOne(entry);
     return entry;
@@ -1672,17 +2373,17 @@ class MongoStore {
 
   async drainDeviceActions(deviceId) {
     const now = Date.now();
-    await this.db.collection('device_actions').deleteMany({ expires_at: { $lte: now } });
-    const list = [];
-    for (let i = 0; i < 10; i++) {
-      const hit = await this.db.collection('device_actions').findOneAndDelete({
-        device_id: deviceId,
-        expires_at: { $gt: now },
-      });
+    const coll = this.db.collection('device_actions');
+    const out = [];
+    for (let i = 0; i < 20; i++) {
+      const hit = await coll.findOneAndDelete(
+        { device_id: deviceId, expires_at: { $gt: now } },
+        { sort: { created_at: 1 } }
+      );
       if (!hit) break;
-      list.push({ id: hit.id, action: hit.action, created_at: hit.created_at });
+      out.push({ id: hit.id, action: hit.action, created_at: hit.created_at });
     }
-    return list;
+    return out;
   }
 
   async listMethods() {
@@ -1693,21 +2394,17 @@ class MongoStore {
   async saveMethod(data) {
     const now = Date.now();
     const ident = String(data.identifier).toLowerCase();
-    const doc = await this.db.collection('payment_methods').findOneAndUpdate(
-      { identifier: ident },
-      {
-        $set: {
-          name: data.name,
-          identifier: ident,
-          extractors: data.extractors,
-          webhook_url: data.webhook_url || '',
-          active: data.active !== false,
-          updated_at: now,
-        },
-      },
-      { upsert: true, returnDocument: 'after' }
-    );
-    return formatMethodView(doc);
+    const doc = {
+      name: data.name,
+      identifier: ident,
+      allowed_senders: normalizeAllowedSenders(data.allowed_senders),
+      extractors: data.extractors,
+      webhook_url: data.webhook_url || '',
+      active: data.active !== false,
+      updated_at: now,
+    };
+    await this.db.collection('payment_methods').updateOne({ identifier: ident }, { $set: doc }, { upsert: true });
+    return formatMethodView({ id: ident, ...doc });
   }
 
   async deleteMethod(identifier) {
@@ -1716,44 +2413,34 @@ class MongoStore {
   }
 
   async listScripts() {
-    const docs = await this.db.collection('ussd_scripts').find({}).toArray();
+    const docs = await this.db.collection('ussd_scripts').find({}).sort({ updated_at: -1 }).toArray();
     return docs.map(formatScriptView);
   }
 
   async getScript(id) {
-    const oid = this._toObjectId(id);
-    if (!oid) return null;
-    const doc = await this.db.collection('ussd_scripts').findOne({ _id: oid });
+    const doc = await this.db.collection('ussd_scripts').findOne({ $or: [{ id }, { _id: id }] });
     return doc ? formatScriptView(doc) : null;
   }
 
   async saveScript(data) {
     const now = Date.now();
-    const rawId = data.id || (typeof data._id === 'object' ? data._id?.$oid : data._id) || '';
-    const oid = this._toObjectId(rawId);
-    const fields = {
+    const existingId = String(data.id || data._id || '').trim();
+    const existed = existingId ? Boolean(await this.getScript(existingId)) : false;
+    const id = existingId || `scr_${crypto.randomBytes(6).toString('hex')}`;
+    const doc = {
+      id,
       name: data.name,
       ussd_code: data.ussd_code,
       steps: data.steps,
       success_pattern: data.success_pattern || '',
       updated_at: now,
     };
-    if (oid) {
-      const updated = await this.db.collection('ussd_scripts').findOneAndUpdate(
-        { _id: oid },
-        { $set: fields },
-        { upsert: true, returnDocument: 'after' }
-      );
-      return { script: formatScriptView(updated), created: false };
-    }
-    const ins = await this.db.collection('ussd_scripts').insertOne(fields);
-    return { script: formatScriptView({ _id: ins.insertedId, ...fields }), created: true };
+    await this.db.collection('ussd_scripts').updateOne({ id }, { $set: doc }, { upsert: true });
+    return { script: formatScriptView(doc), created: !existed };
   }
 
   async deleteScript(id) {
-    const oid = this._toObjectId(id);
-    if (!oid) return false;
-    const res = await this.db.collection('ussd_scripts').deleteOne({ _id: oid });
+    const res = await this.db.collection('ussd_scripts').deleteOne({ $or: [{ id }, { _id: id }] });
     return res.deletedCount > 0;
   }
 
@@ -1765,6 +2452,7 @@ class MongoStore {
       device_id: entry.device_id,
       sender: entry.sender,
       body: entry.body,
+      sim_slot: sanitizeSimSlot(entry.sim_slot),
       timestamp: ts,
       is_payment: Boolean(entry.is_payment),
       payment_id: entry.payment_id || null,
@@ -1785,6 +2473,7 @@ class MongoStore {
       device_id: d.device_id,
       sender: d.sender,
       body: d.body,
+      sim_slot: sanitizeSimSlot(d.sim_slot),
       timestamp: normalizeTimestampMs(d.timestamp),
       is_payment: Boolean(d.is_payment),
       payment_id: d.payment_id || null,
@@ -1792,7 +2481,12 @@ class MongoStore {
   }
 
   async savePaymentIfNew(payment) {
-    const doc = { ...payment, timestamp: normalizeTimestampMs(payment.timestamp) };
+    const doc = {
+      ...payment,
+      trx_id: payment.trx_id ? String(payment.trx_id).toUpperCase() : null,
+      sim_slot: sanitizeSimSlot(payment.sim_slot),
+      timestamp: normalizeTimestampMs(payment.timestamp),
+    };
     try {
       const ins = await this.db.collection('payments').insertOne(doc);
       return formatPaymentView({ _id: ins.insertedId, ...doc });
@@ -1802,43 +2496,143 @@ class MongoStore {
     }
   }
 
-  async listPayments({ status = '', limit = 200 } = {}) {
-    const now = Date.now();
-    const filter = String(status || '').trim().toUpperCase();
-    const docs = await this.db.collection('payments').find({}).sort({ timestamp: -1, _id: -1 }).limit(limit * 2).toArray();
-    const out = [];
-    for (const d of docs) {
-      const view = formatPaymentView(d, now);
-      if (filter && filter !== 'ALL' && view.status !== filter) continue;
-      out.push(view);
-      if (out.length >= limit) break;
-    }
-    return out;
+  async getPaymentById(id) {
+    const doc = await this.db.collection('payments').findOne({ internal_id: String(id || '').trim() });
+    return doc ? formatPaymentView(doc) : null;
   }
 
-  async verifyAndClaimPayment({ trxId, senderSuffix, requiredMinor }) {
+  async recordPaymentWebhook(internalId, { delivered, status, error }) {
+    await this.db.collection('payments').updateOne(
+      { internal_id: internalId },
+      {
+        $set: {
+          webhook_status: delivered ? 'delivered' : 'failed',
+          webhook_http_status: typeof status === 'number' ? status : null,
+          webhook_error: error || null,
+        },
+      }
+    );
+  }
+
+  async updatePaymentStatus(id, { status, note = null }) {
+    const targetStatus = String(status || '').trim().toUpperCase();
+    if (!ALLOWED_MANUAL_PAYMENT_STATUSES.has(targetStatus)) {
+      return { ok: false, status: 400, error: 'INVALID_STATUS' };
+    }
+    const set = { status: targetStatus };
+    if (targetStatus === 'CLAIMED') set.claimed_at = Date.now();
+    if (targetStatus === 'UNUSED') {
+      set.claimed_at = null;
+      set.claimed_reference = null;
+    }
+    if (note !== null && note !== undefined) {
+      set.note = String(note).trim().slice(0, 200) || null;
+    }
+    const hit = await this.db.collection('payments').findOneAndUpdate(
+      { internal_id: String(id || '').trim() },
+      { $set: set },
+      { returnDocument: 'after' }
+    );
+    if (!hit) return { ok: false, status: 404, error: 'NOT_FOUND' };
+    return { ok: true, payment: formatPaymentView(hit) };
+  }
+
+  async listPayments({ status = '', method = '', q = '', limit = 200, offset = 0 } = {}) {
+    const now = Date.now();
+    const cutoff = now - PAYMENT_WINDOW_MS;
+    const filter = String(status || '').trim().toUpperCase();
+    const methodFilter = String(method || '').trim().toLowerCase();
+    const search = String(q || '').trim();
+    const query = {};
+    const andConds = [];
+
+    if (filter && filter !== 'ALL') {
+      if (filter === 'UNUSED') {
+        andConds.push({ status: 'UNUSED', timestamp: { $gte: cutoff } });
+      } else if (filter === 'EXPIRED') {
+        andConds.push({ $or: [{ status: 'EXPIRED' }, { status: 'UNUSED', timestamp: { $lt: cutoff } }] });
+      } else if (filter === 'CLAIMED') {
+        andConds.push({ status: { $in: ['CLAIMED', 'SUCCESS'] } });
+      } else {
+        andConds.push({ status: filter });
+      }
+    }
+    if (methodFilter) andConds.push({ method: methodFilter });
+    if (search) {
+      const rx = { $regex: escapeRegex(search), $options: 'i' };
+      andConds.push({ $or: [{ trx_id: rx }, { sender: rx }, { method: rx }, { amount: rx }, { claimed_reference: rx }] });
+    }
+    if (andConds.length > 0) query.$and = andConds;
+
+    const docs = await this.db
+      .collection('payments')
+      .find(query)
+      .sort({ timestamp: -1, _id: -1 })
+      .skip(offset)
+      .limit(limit)
+      .toArray();
+    return docs.map((d) => formatPaymentView(d, now));
+  }
+
+  async verifyAndClaimPayment({
+    trxId = '',
+    senderSuffix = '',
+    method = '',
+    orderId = '',
+    exactAmount = false,
+    requiredMinor,
+  }) {
     const now = Date.now();
     const cutoffMs = now - PAYMENT_WINDOW_MS;
     const cutoffSec = Math.floor(cutoffMs / 1000);
     const cleanTrx = trxId ? trxId.trim().toUpperCase() : '';
     const cleanSuffix = senderSuffix ? senderSuffix.trim() : '';
+    const cleanMethod = method ? method.trim().toLowerCase() : '';
+    const cleanOrderId = orderId ? orderId.trim().slice(0, 128) : '';
     const coll = this.db.collection('payments');
 
     if (cleanTrx) {
-      const byTrx = await coll
-        .find({ trx_id: { $regex: `^${escapeRegex(cleanTrx)}$`, $options: 'i' } })
-        .limit(5)
-        .toArray();
+      const trxQuery = { trx_id: cleanTrx };
+      if (cleanMethod) trxQuery.method = cleanMethod;
+      let byTrx = await coll.find(trxQuery).limit(5).toArray();
+      if (byTrx.length === 0) {
+        const rxQuery = { trx_id: { $regex: `^${escapeRegex(cleanTrx)}$`, $options: 'i' } };
+        if (cleanMethod) rxQuery.method = cleanMethod;
+        byTrx = await coll.find(rxQuery).limit(5).toArray();
+      }
       if (byTrx.length > 0) {
-        if (cleanSuffix && !byTrx.some((p) => String(p.sender || '').toLowerCase().endsWith(cleanSuffix.toLowerCase()))) {
+        const rows = cleanSuffix
+          ? byTrx.filter((p) => String(p.sender || '').toLowerCase().endsWith(cleanSuffix.toLowerCase()))
+          : byTrx;
+        if (rows.length === 0) {
           return { ok: false, status: 404, error: 'REJECT_NOT_FOUND', message: 'No matching payment found for TrxID and sender suffix.' };
         }
-        const unusedFresh = byTrx.filter(
-          (p) => String(p.status).toUpperCase() === 'UNUSED' && normalizeTimestampMs(p.timestamp) >= cutoffMs
+        if (cleanOrderId) {
+          const sameOrder = rows.find(
+            (p) =>
+              ['CLAIMED', 'SUCCESS'].includes(String(p.status).toUpperCase()) &&
+              p.claimed_reference === cleanOrderId
+          );
+          if (sameOrder) {
+            const actual = sameOrder.amount_minor || parseAmountToMinor(sameOrder.amount) || 0;
+            return { ok: true, replayed: true, overpaidMinor: Math.max(0, actual - requiredMinor), payment: formatPaymentView(sameOrder, now) };
+          }
+        }
+        if (rows.every((p) => String(p.category).toUpperCase() === 'DEBIT' || String(p.status).toUpperCase() === 'RECORDED')) {
+          return { ok: false, status: 400, error: 'REJECT_DEBIT', message: 'Transaction is an outgoing transfer (DEBIT), not an incoming deposit.' };
+        }
+        const unusedFresh = rows.filter(
+          (p) =>
+            String(p.status).toUpperCase() === 'UNUSED' &&
+            String(p.category).toUpperCase() !== 'DEBIT' &&
+            normalizeTimestampMs(p.timestamp) >= cutoffMs
         );
         if (unusedFresh.length === 0) {
-          if (byTrx.some((p) => ['CLAIMED', 'SUCCESS'].includes(String(p.status).toUpperCase()))) {
+          if (rows.some((p) => ['CLAIMED', 'SUCCESS'].includes(String(p.status).toUpperCase()))) {
             return { ok: false, status: 409, error: 'REJECT_ALREADY_CLAIMED', message: 'This payment was already claimed.' };
+          }
+          if (rows.some((p) => ['VOID', 'REFUNDED'].includes(String(p.status).toUpperCase()))) {
+            return { ok: false, status: 409, error: 'REJECT_VOIDED', message: 'This payment was voided or refunded.' };
           }
           return { ok: false, status: 410, error: 'REJECT_EXPIRED', message: 'This payment is older than the 48-hour claim window.' };
         }
@@ -1847,11 +2641,13 @@ class MongoStore {
 
     const query = {
       status: 'UNUSED',
+      category: { $ne: 'DEBIT' },
       $or: [
         { timestamp: { $gte: cutoffMs } },
         { timestamp: { $lt: 1_000_000_000_000, $gte: cutoffSec } },
       ],
     };
+    if (cleanMethod) query.method = cleanMethod;
     if (cleanTrx) query.trx_id = { $regex: `^${escapeRegex(cleanTrx)}$`, $options: 'i' };
     if (cleanSuffix) query.sender = { $regex: `${escapeRegex(cleanSuffix)}$`, $options: 'i' };
 
@@ -1860,7 +2656,7 @@ class MongoStore {
       return { ok: false, status: 404, error: 'REJECT_NOT_FOUND', message: 'No unused matching payment found within the last 48 hours.' };
     }
     if (candidates.length > 1) {
-      return { ok: false, status: 409, error: 'REJECT_AMBIGUOUS', message: 'Multiple unused payments match. Provide trx_id to uniquely verify.' };
+      return { ok: false, status: 409, error: 'REJECT_AMBIGUOUS', message: 'Multiple unused payments match. Provide trx_id or method to uniquely verify.' };
     }
 
     const target = candidates[0];
@@ -1876,28 +2672,45 @@ class MongoStore {
         message: `Received ${formatMinorAmount(actualMinor)} but required ${formatMinorAmount(requiredMinor)}.`,
       };
     }
+    if (exactAmount && actualMinor > requiredMinor) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'REJECT_OVERPAID',
+        message: `Received ${formatMinorAmount(actualMinor)} which differs from exact required ${formatMinorAmount(requiredMinor)}.`,
+      };
+    }
 
+    const updateSet = { status: 'CLAIMED', claimed_at: now };
+    if (cleanOrderId) updateSet.claimed_reference = cleanOrderId;
     const claimed = await coll.findOneAndUpdate(
-      { _id: target._id, status: 'UNUSED' },
-      { $set: { status: 'CLAIMED', claimed_at: now } },
+      { _id: target._id, status: 'UNUSED', category: { $ne: 'DEBIT' } },
+      { $set: updateSet },
       { returnDocument: 'after' }
     );
     if (!claimed) {
       return { ok: false, status: 409, error: 'REJECT_ALREADY_CLAIMED', message: 'Payment was already claimed by another request.' };
     }
-    return { ok: true, payment: formatPaymentView(claimed, now) };
+    return {
+      ok: true,
+      replayed: false,
+      overpaidMinor: Math.max(0, actualMinor - requiredMinor),
+      payment: formatPaymentView(claimed, now),
+    };
   }
 
   async logUssdResponse(entry) {
+    const ts = normalizeTimestampMs(entry.timestamp);
     const doc = {
       execution_id: entry.execution_id,
       device_id: entry.device_id,
       status: String(entry.status || '').toLowerCase(),
       response: String(entry.response || ''),
-      timestamp: normalizeTimestampMs(entry.timestamp),
+      timestamp: ts,
+      created_at_date: new Date(ts),
     };
     const ins = await this.db.collection('ussd_logs').insertOne(doc);
-    return { id: String(ins.insertedId), ...doc };
+    return { id: String(ins.insertedId), execution_id: doc.execution_id, device_id: doc.device_id, status: doc.status, response: doc.response, timestamp: ts };
   }
 
   async listUssdHistory(limit = 200) {
@@ -1914,11 +2727,15 @@ class MongoStore {
 
   async addDeviceLogs(deviceId, lines) {
     const docs = lines
-      .map((l) => ({
-        device_id: deviceId,
-        message: String(l.message || '').slice(0, 2000),
-        timestamp: normalizeTimestampMs(l.timestamp),
-      }))
+      .map((l) => {
+        const ts = normalizeTimestampMs(l.timestamp);
+        return {
+          device_id: deviceId,
+          message: String(l.message || '').slice(0, 2000),
+          timestamp: ts,
+          created_at_date: new Date(ts),
+        };
+      })
       .filter((d) => d.message);
     if (docs.length > 0) await this.db.collection('device_logs').insertMany(docs);
     return docs.length;
@@ -1934,16 +2751,43 @@ class MongoStore {
     }));
   }
 
+  async addAuditLog({ actor = 'system', role = 'system', action, target = '', detail = '', ip = '' }) {
+    const doc = {
+      id: `aud_${crypto.randomBytes(6).toString('hex')}`,
+      actor: String(actor).slice(0, 64),
+      role: String(role).slice(0, 24),
+      action: String(action).slice(0, 64),
+      target: String(target).slice(0, 96),
+      detail: String(detail).slice(0, 256),
+      ip: String(ip).slice(0, 64),
+      timestamp: Date.now(),
+    };
+    await this.db.collection('audit_logs').insertOne(doc);
+    return doc;
+  }
+
+  async listAuditLogs(limit = 100) {
+    const docs = await this.db.collection('audit_logs').find({}).sort({ timestamp: -1 }).limit(limit).toArray();
+    return docs.map(({ _id, ...rest }) => rest);
+  }
+
   async expireStaleCommands(deviceId = null) {
     const now = Date.now();
-    const filter = { status: 'queued', expires_at: { $lte: now } };
-    if (deviceId) filter.device_id = deviceId;
     const coll = this.db.collection('ussd_commands');
-    const stale = await coll.find(filter).limit(20).toArray();
+    const qFilter = { status: 'queued', expires_at: { $lte: now } };
+    if (deviceId) qFilter.device_id = deviceId;
+    const stale = await coll.find(qFilter).limit(20).toArray();
     for (const cmd of stale) {
       const hit = await coll.findOneAndUpdate(
         { _id: cmd._id, status: 'queued' },
-        { $set: { status: 'timeout', updated_at: now, final_response: 'Command expired in queue before device claimed it.' } }
+        {
+          $set: {
+            status: 'timeout',
+            updated_at: now,
+            payload: scrubPayloadSecrets(cmd.payload),
+            final_response: 'Command expired in queue before device claimed it.',
+          },
+        }
       );
       if (hit) {
         await this.logUssdResponse({
@@ -1955,6 +2799,36 @@ class MongoStore {
         });
       }
     }
+
+    const dFilter = {
+      status: { $in: ['dispatched', 'running'] },
+      updated_at: { $lte: now - DISPATCHED_TIMEOUT_MS },
+    };
+    if (deviceId) dFilter.device_id = deviceId;
+    const stuck = await coll.find(dFilter).limit(20).toArray();
+    const dispMsg = 'No response from phone after dispatch — check carrier SMS/balance before retrying.';
+    for (const cmd of stuck) {
+      const hit = await coll.findOneAndUpdate(
+        { _id: cmd._id, status: { $in: ['dispatched', 'running'] } },
+        {
+          $set: {
+            status: 'timeout',
+            updated_at: now,
+            payload: scrubPayloadSecrets(cmd.payload),
+            final_response: dispMsg,
+          },
+        }
+      );
+      if (hit) {
+        await this.logUssdResponse({
+          execution_id: cmd.execution_id,
+          device_id: cmd.device_id,
+          status: 'timeout',
+          response: dispMsg,
+          timestamp: now,
+        });
+      }
+    }
   }
 
   async countQueuedCommands(deviceId) {
@@ -1962,37 +2836,85 @@ class MongoStore {
     return this.db.collection('ussd_commands').countDocuments({ device_id: deviceId, status: 'queued' });
   }
 
-  async findIdempotentCommand(key) {
-    if (!key) return null;
-    const hit = await this.db.collection('idempotency').findOne({ key, expires_at: { $gt: Date.now() } });
-    return hit?.response || null;
+  async reserveIdempotencyKey(key, requestHash, ttlMs = IDEMPOTENCY_TTL_MS) {
+    if (!key) return { state: 'acquired' };
+    const now = Date.now();
+    const coll = this.db.collection('idempotency');
+    await coll.deleteMany({ key, expires_at: { $lte: now } });
+    try {
+      await coll.insertOne({
+        key,
+        request_hash: requestHash || '',
+        in_progress: true,
+        response: null,
+        expires_at: now + ttlMs,
+        expire_at_date: new Date(now + ttlMs),
+      });
+      return { state: 'acquired' };
+    } catch (err) {
+      if (err?.code !== 11000) throw err;
+    }
+    const existing = await coll.findOne({ key });
+    if (!existing) return { state: 'in_progress' };
+    if (existing.request_hash && requestHash && existing.request_hash !== requestHash) {
+      return { state: 'mismatch' };
+    }
+    if (existing.in_progress || !existing.response) return { state: 'in_progress' };
+    return { state: 'replay', response: existing.response };
   }
 
-  async saveIdempotencyKey(key, response, ttlMs = IDEMPOTENCY_TTL_MS) {
+  async completeIdempotencyKey(key, requestHash, response, ttlMs = IDEMPOTENCY_TTL_MS) {
     if (!key) return;
+    const now = Date.now();
     await this.db.collection('idempotency').updateOne(
       { key },
-      { $set: { key, response, expires_at: Date.now() + ttlMs } },
+      {
+        $set: {
+          key,
+          request_hash: requestHash || '',
+          in_progress: false,
+          response,
+          expires_at: now + ttlMs,
+          expire_at_date: new Date(now + ttlMs),
+        },
+      },
       { upsert: true }
     );
   }
 
-  async enqueueCommand({ executionId, deviceId, payload, delivery, status }) {
+  async releaseIdempotencyKey(key) {
+    if (!key) return;
+    await this.db.collection('idempotency').deleteOne({ key, in_progress: true });
+  }
+
+  async enqueueCommand({
+    executionId,
+    deviceId,
+    payload,
+    delivery,
+    status,
+    successPattern = '',
+    scrubImmediately = false,
+  }) {
     const now = Date.now();
-    const expiresAt = now + COMMAND_TTL_MS;
-    const enrichedPayload = { ...payload, expires_at: expiresAt };
-    await this.db.collection('ussd_commands').insertOne({
+    const expiresAt = payload.expires_at || now + COMMAND_TTL_MS;
+    const storedPayload = scrubImmediately
+      ? scrubPayloadSecrets({ ...payload, expires_at: expiresAt })
+      : { ...payload, expires_at: expiresAt };
+    const doc = {
       execution_id: executionId,
       device_id: deviceId,
-      payload: enrichedPayload,
+      payload: storedPayload,
+      success_pattern: String(successPattern || '').slice(0, 128),
       delivery,
       status,
       created_at: now,
       updated_at: now,
       expires_at: expiresAt,
       final_response: null,
-    });
-    return { execution_id: executionId, expires_at: expiresAt, payload: enrichedPayload };
+    };
+    await this.db.collection('ussd_commands').insertOne(doc);
+    return doc;
   }
 
   async claimPendingCommands(deviceId, limit = 5) {
@@ -2007,17 +2929,38 @@ class MongoStore {
         { sort: { created_at: 1 }, returnDocument: 'after' }
       );
       if (!doc) break;
-      claimed.push(doc.payload);
+      claimed.push(stripInternalPayloadFields(doc.payload));
+      if (Array.isArray(doc.payload?.sensitive_indices) && doc.payload.sensitive_indices.length > 0) {
+        await coll.updateOne({ _id: doc._id }, { $set: { payload: scrubPayloadSecrets(doc.payload) } });
+      }
     }
     return claimed;
   }
 
-  async updateCommandStatus(executionId, status, response) {
-    const update = { status, updated_at: Date.now() };
-    if (['success', 'success_forced', 'failed', 'error', 'timeout', 'cancelled'].includes(status)) {
-      update.final_response = response;
+  async requeueCommand(executionId, originalPayload = null) {
+    const set = { status: 'queued', delivery: 'http_poll', updated_at: Date.now() };
+    if (originalPayload) set.payload = originalPayload;
+    const res = await this.db
+      .collection('ussd_commands')
+      .updateOne({ execution_id: executionId, status: 'dispatched' }, { $set: set });
+    return res.modifiedCount > 0;
+  }
+
+  async updateCommandStatus(executionId, deviceId, status, response) {
+    const coll = this.db.collection('ussd_commands');
+    const existing = await coll.findOne({ execution_id: executionId });
+    if (!existing) return { ok: false, reason: 'NOT_FOUND' };
+    if (deviceId && existing.device_id !== deviceId) return { ok: false, reason: 'DEVICE_MISMATCH' };
+    if (TERMINAL_CMD_STATUSES.has(existing.status)) {
+      return { ok: false, reason: 'ALREADY_TERMINAL', currentStatus: existing.status };
     }
-    await this.db.collection('ussd_commands').updateOne({ execution_id: executionId }, { $set: update });
+    const update = { status, updated_at: Date.now() };
+    if (TERMINAL_CMD_STATUSES.has(status)) {
+      update.final_response = response;
+      update.payload = scrubPayloadSecrets(existing.payload);
+    }
+    await coll.updateOne({ _id: existing._id }, { $set: update });
+    return { ok: true, successPattern: existing.success_pattern || '' };
   }
 
   async cancelExecution(executionId) {
@@ -2029,13 +2972,13 @@ class MongoStore {
       { $set: { status: 'cancelled', updated_at: now, final_response: msg } }
     );
     if (hit) {
-      await this.logUssdResponse({
-        execution_id: executionId,
-        device_id: hit.device_id,
-        status: 'cancelled',
-        response: msg,
-        timestamp: now,
-      });
+      if (Array.isArray(hit.payload?.sensitive_indices) && hit.payload.sensitive_indices.length > 0) {
+        await this.db.collection('ussd_commands').updateOne(
+          { _id: hit._id },
+          { $set: { payload: scrubPayloadSecrets(hit.payload) } }
+        );
+      }
+      await this.logUssdResponse({ execution_id: executionId, device_id: hit.device_id, status: 'cancelled', response: msg, timestamp: now });
       return { ok: true, execution_id: executionId, status: 'cancelled' };
     }
     const existing = await this.db.collection('ussd_commands').findOne({ execution_id: executionId });
@@ -2059,13 +3002,14 @@ class MongoStore {
       timestamp: normalizeTimestampMs(d.timestamp),
     }));
     const latest = views[views.length - 1] || null;
+    const safePayload = cmd ? scrubPayloadSecrets(cmd.payload) : null;
     return {
       execution_id: executionId,
       device_id: cmd?.device_id || latest?.device_id || null,
       status: cmd?.status || latest?.status || 'unknown',
       delivery: cmd?.delivery || null,
-      ussd_code: cmd?.payload?.ussd_code || null,
-      steps: cmd?.payload?.steps || [],
+      ussd_code: safePayload?.ussd_code || null,
+      steps: safePayload?.steps || [],
       created_at: cmd?.created_at || views[0]?.timestamp || null,
       updated_at: cmd?.updated_at || latest?.timestamp || null,
       expires_at: cmd?.expires_at || null,
@@ -2087,7 +3031,8 @@ let sharedPromise = null;
 
 async function getSharedStore({ isServerless = false } = {}) {
   const choice = resolveDatabaseChoice();
-  if (isServerless && choice.driver === 'none') {
+  // Fail closed on serverless even if operator accidentally set STORAGE_DRIVER=file
+  if (isServerless && (choice.driver === 'none' || choice.driver === 'file')) {
     throw new StorageNotConfiguredError();
   }
   if (!sharedPromise) {
@@ -2113,10 +3058,15 @@ async function getSharedStore({ isServerless = false } = {}) {
 module.exports = {
   ONLINE_TTL_MS,
   COMMAND_TTL_MS,
+  DISPATCHED_TIMEOUT_MS,
   PAYMENT_WINDOW_MS,
   MAX_PENDING_PER_DEVICE,
+  TERMINAL_CMD_STATUSES,
+  ALLOWED_MANUAL_PAYMENT_STATUSES,
   POSTGRES_DDL,
   normalizeTimestampMs,
+  sanitizeSimSlot,
+  scrubPayloadSecrets,
   resolveDatabaseChoice,
   getConfiguredStorageKind,
   FileStore,

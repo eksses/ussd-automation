@@ -33,7 +33,7 @@ import (
 var embeddedPublic embed.FS
 
 const (
-	engineVersion   = "2.1.0"
+	engineVersion   = "2.2.0"
 	onlineTTLMs     = 45_000
 	commandTTLMs    = 120_000
 	paymentWindowMs = 48 * 60 * 60 * 1000
@@ -47,7 +47,7 @@ var (
 	ussdCodeRe   = regexp.MustCompile(`^[*#0-9+]{2,48}$`)
 	identifierRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
 	templateRe   = regexp.MustCompile(`\{\{([^}]+)\}\}`)
-	amountStrRe  = regexp.MustCompile(`^\d+(?:\.\d{1,4})?$`)
+	amountStrRe  = regexp.MustCompile(`^\d+(?:\.\d{1,2})?$`)
 	sanitizeIDRe = regexp.MustCompile(`[^a-zA-Z0-9._:@-]`)
 	trxReportRe  = regexp.MustCompile(`(?i)(?:TrxID|TxnID|TXN\s*ID)[:\s]+([A-Z0-9]{4,32})`)
 	feeReportRe  = regexp.MustCompile(`(?i)Fee[:\s]+(?:Tk|BDT|৳)?\s*([\d,]+(?:\.\d{1,2})?)`)
@@ -58,24 +58,49 @@ var (
 
 // ─── Config & Auth ───────────────────────────────────────────────────────────
 
+type deviceTokenEntry struct {
+	BoundDeviceID string
+	Token         string
+}
+
 type Config struct {
-	Port             string
-	Host             string
-	DataFile         string
-	AdminUsername    string
-	AdminPassword    string
-	JWTSecret        string
-	APIKey           string
-	DeviceTokens     []string
-	WebhookSecret    string
-	CORSOrigins      []string
-	UsingDevDefaults bool
-	AuthConfigured   bool
-	MissingEnv       []string
+	Port                 string
+	Host                 string
+	DataFile             string
+	AdminUsername        string
+	AdminPassword        string
+	JWTSecret            string
+	APIKey               string
+	DeviceTokens         []deviceTokenEntry
+	DeviceAuthConfigured bool
+	AllowOpenDevices     bool
+	IsProd               bool
+	WebhookSecret        string
+	CORSOrigins          []string
+	UsingDevDefaults     bool
+	AuthConfigured       bool
+	MissingEnv           []string
+}
+
+func parseDeviceTokens(raw string) []deviceTokenEntry {
+	out := make([]deviceTokenEntry, 0)
+	for _, entry := range splitCSV(raw) {
+		idx := strings.IndexByte(entry, ':')
+		if idx > 0 && idx < len(entry)-1 {
+			dev := sanitizeDeviceID(entry[:idx])
+			tok := strings.TrimSpace(entry[idx+1:])
+			if dev != "" && tok != "" {
+				out = append(out, deviceTokenEntry{BoundDeviceID: dev, Token: tok})
+				continue
+			}
+		}
+		out = append(out, deviceTokenEntry{Token: entry})
+	}
+	return out
 }
 
 func loadConfig() Config {
-	prod := strings.EqualFold(os.Getenv("NODE_ENV"), "production") || os.Getenv("EPA_ENV") == "production"
+	prod := strings.EqualFold(os.Getenv("NODE_ENV"), "production") || os.Getenv("EPA_ENV") == "production" || os.Getenv("VERCEL") == "1"
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {
 		port = "3000"
@@ -102,7 +127,7 @@ func loadConfig() Config {
 		if adminPass == "" {
 			missing = append(missing, "ADMIN_PASSWORD")
 		}
-		if jwtSecret == "" {
+		if len(jwtSecret) < 16 {
 			missing = append(missing, "JWT_SECRET")
 		}
 	} else {
@@ -120,27 +145,34 @@ func loadConfig() Config {
 	if devTokRaw == "" {
 		devTokRaw = os.Getenv("DEVICE_TOKEN")
 	}
-	devTokens := splitCSV(devTokRaw)
+	devTokens := parseDeviceTokens(devTokRaw)
+	allowOpenDevices := os.Getenv("ALLOW_OPEN_DEVICES") == "1"
 	corsOrigins := splitCSV(os.Getenv("CORS_ORIGINS"))
 
 	if usingDefaults {
 		log.Println("[WARN] Running with local dev defaults (ADMIN_PASSWORD/JWT_SECRET not set). Set explicit env vars in production.")
 	}
+	if prod && len(devTokens) == 0 && !allowOpenDevices {
+		log.Println("[WARN] DEVICE_TOKEN/DEVICE_TOKENS not set in production — device endpoints will fail closed with 503.")
+	}
 
 	return Config{
-		Port:             port,
-		Host:             host,
-		DataFile:         dataFile,
-		AdminUsername:    adminUser,
-		AdminPassword:    adminPass,
-		JWTSecret:        jwtSecret,
-		APIKey:           strings.TrimSpace(os.Getenv("API_KEY")),
-		DeviceTokens:     devTokens,
-		WebhookSecret:    strings.TrimSpace(os.Getenv("WEBHOOK_SECRET")),
-		CORSOrigins:      corsOrigins,
-		UsingDevDefaults: usingDefaults,
-		AuthConfigured:   len(missing) == 0,
-		MissingEnv:       missing,
+		Port:                 port,
+		Host:                 host,
+		DataFile:             dataFile,
+		AdminUsername:        adminUser,
+		AdminPassword:        adminPass,
+		JWTSecret:            jwtSecret,
+		APIKey:               strings.TrimSpace(os.Getenv("API_KEY")),
+		DeviceTokens:         devTokens,
+		DeviceAuthConfigured: len(devTokens) > 0,
+		AllowOpenDevices:     allowOpenDevices,
+		IsProd:               prod,
+		WebhookSecret:        strings.TrimSpace(os.Getenv("WEBHOOK_SECRET")),
+		CORSOrigins:          corsOrigins,
+		UsingDevDefaults:     usingDefaults,
+		AuthConfigured:       len(missing) == 0,
+		MissingEnv:           missing,
 	}
 }
 
@@ -176,6 +208,7 @@ func safeEqual(a, b string) bool {
 
 type jwtClaims struct {
 	Sub string `json:"sub"`
+	Jti string `json:"jti,omitempty"`
 	Iat int64  `json:"iat"`
 	Exp int64  `json:"exp"`
 }
@@ -183,7 +216,7 @@ type jwtClaims struct {
 func signJWT(sub, secret string, ttlSec int64) (string, error) {
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 	now := time.Now().Unix()
-	cb, err := json.Marshal(jwtClaims{Sub: sub, Iat: now, Exp: now + ttlSec})
+	cb, err := json.Marshal(jwtClaims{Sub: sub, Jti: randomHex(8), Iat: now, Exp: now + ttlSec})
 	if err != nil {
 		return "", err
 	}
@@ -299,13 +332,14 @@ type Extractor struct {
 }
 
 type PaymentMethod struct {
-	ID         string      `json:"id"`
-	Name       string      `json:"name"`
-	Identifier string      `json:"identifier"`
-	Extractors []Extractor `json:"extractors"`
-	WebhookURL string      `json:"webhook_url"`
-	Active     bool        `json:"active"`
-	UpdatedAt  int64       `json:"updated_at"`
+	ID             string      `json:"id"`
+	Name           string      `json:"name"`
+	Identifier     string      `json:"identifier"`
+	AllowedSenders []string    `json:"allowed_senders"`
+	Extractors     []Extractor `json:"extractors"`
+	WebhookURL     string      `json:"webhook_url"`
+	Active         bool        `json:"active"`
+	UpdatedAt      int64       `json:"updated_at"`
 }
 
 type UssdScript struct {
@@ -319,22 +353,27 @@ type UssdScript struct {
 }
 
 type Payment struct {
-	ID          string  `json:"id"`
-	InternalID  string  `json:"internal_id"`
-	DedupKey    string  `json:"dedup_key,omitempty"`
-	TrxID       *string `json:"trx_id"`
-	Amount      string  `json:"amount"`
-	AmountMinor int64   `json:"amount_minor"`
-	Sender      string  `json:"sender"`
-	Category    string  `json:"category"`
-	Method      string  `json:"method"`
-	Status      string  `json:"status"`
-	RawLog      string  `json:"raw_log"`
-	DeviceID    string  `json:"device_id"`
-	Timestamp   int64   `json:"timestamp"`
-	ClaimedAt   *int64  `json:"claimed_at"`
-	Fee         *string `json:"fee"`
-	Balance     *string `json:"balance"`
+	ID               string  `json:"id"`
+	InternalID       string  `json:"internal_id"`
+	DedupKey         string  `json:"dedup_key,omitempty"`
+	TrxID            *string `json:"trx_id"`
+	Amount           string  `json:"amount"`
+	AmountMinor      int64   `json:"amount_minor"`
+	Sender           string  `json:"sender"`
+	SmsSender        *string `json:"sms_sender,omitempty"`
+	SimSlot          *int    `json:"sim_slot,omitempty"`
+	Category         string  `json:"category"`
+	Method           string  `json:"method"`
+	Status           string  `json:"status"`
+	RawLog           string  `json:"raw_log"`
+	DeviceID         string  `json:"device_id"`
+	Timestamp        int64   `json:"timestamp"`
+	ClaimedAt        *int64  `json:"claimed_at"`
+	ClaimedReference *string `json:"claimed_reference,omitempty"`
+	Note             *string `json:"note,omitempty"`
+	WebhookStatus    *string `json:"webhook_status,omitempty"`
+	Fee              *string `json:"fee"`
+	Balance          *string `json:"balance"`
 }
 
 type SmsEntry struct {
@@ -343,6 +382,7 @@ type SmsEntry struct {
 	DeviceID  string  `json:"device_id"`
 	Sender    string  `json:"sender"`
 	Body      string  `json:"body"`
+	SimSlot   *int    `json:"sim_slot,omitempty"`
 	Timestamp int64   `json:"timestamp"`
 	IsPayment bool    `json:"is_payment"`
 	PaymentID *string `json:"payment_id"`
@@ -380,15 +420,17 @@ type DevicePayload struct {
 }
 
 type UssdCommand struct {
-	ExecutionID   string        `json:"execution_id"`
-	DeviceID      string        `json:"device_id"`
-	Payload       DevicePayload `json:"payload"`
-	Delivery      string        `json:"delivery"`
-	Status        string        `json:"status"`
-	CreatedAt     int64         `json:"created_at"`
-	UpdatedAt     int64         `json:"updated_at"`
-	ExpiresAt     int64         `json:"expires_at"`
-	FinalResponse *string       `json:"final_response"`
+	ExecutionID      string        `json:"execution_id"`
+	DeviceID         string        `json:"device_id"`
+	Payload          DevicePayload `json:"payload"`
+	SensitiveIndices []int         `json:"sensitive_indices,omitempty"`
+	SuccessPattern   string        `json:"success_pattern,omitempty"`
+	Delivery         string        `json:"delivery"`
+	Status           string        `json:"status"`
+	CreatedAt        int64         `json:"created_at"`
+	UpdatedAt        int64         `json:"updated_at"`
+	ExpiresAt        int64         `json:"expires_at"`
+	FinalResponse    *string       `json:"final_response"`
 }
 
 // ─── Amount & Extraction Helpers ─────────────────────────────────────────────
@@ -441,6 +483,9 @@ func isValidWebhookURL(raw string) bool {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return false
 	}
+	if u.User != nil {
+		return false
+	}
 	return !isBlockedWebhookHost(u.Hostname())
 }
 
@@ -461,8 +506,12 @@ func extractReport(rawText string) (*string, *string, *string) {
 	return trx, fee, bal
 }
 
-func extractPayment(rawText, deviceID string, method PaymentMethod) *Payment {
+func extractPayment(rawText, deviceID string, method PaymentMethod, source, smsSender string, simSlot *int) *Payment {
 	if !method.Active || len(method.Extractors) == 0 {
+		return nil
+	}
+	// Enforce SMS sender allowlist strictly on SMS ingest (bypass for USSD dialer responses)
+	if source == "sms" && !matchesAllowedSender(smsSender, method.AllowedSenders) {
 		return nil
 	}
 	fields := make(map[string]string)
@@ -521,6 +570,17 @@ func extractPayment(rawText, deviceID string, method PaymentMethod) *Payment {
 		}
 	}
 
+	initialStatus := "UNUSED"
+	if cat == "DEBIT" {
+		initialStatus = "RECORDED"
+	}
+
+	var smsSenderPtr *string
+	if source == "sms" && strings.TrimSpace(smsSender) != "" {
+		s := strings.TrimSpace(smsSender)
+		smsSenderPtr = &s
+	}
+
 	fee := repFee
 	if v := strings.TrimSpace(fields["fee"]); v != "" {
 		c := strings.ReplaceAll(v, ",", "")
@@ -545,9 +605,11 @@ func extractPayment(rawText, deviceID string, method PaymentMethod) *Payment {
 		Amount:      formatMinor(minor),
 		AmountMinor: minor,
 		Sender:      sender,
+		SmsSender:   smsSenderPtr,
+		SimSlot:     simSlot,
 		Category:    cat,
 		Method:      strings.ToLower(method.Identifier),
-		Status:      "UNUSED",
+		Status:      initialStatus,
 		RawLog:      rawText,
 		DeviceID:    deviceID,
 		Timestamp:   time.Now().UnixMilli(),
@@ -574,13 +636,16 @@ type storeSnapshot struct {
 }
 
 type FileStore struct {
-	mu          sync.Mutex
-	filePath    string
-	storageKind string
-	pgDB        *sql.DB
-	data        storeSnapshot
-	smsKeys     map[string]bool
-	paymentKeys map[string]bool
+	mu           sync.Mutex
+	filePath     string
+	storageKind  string
+	pgDB         *sql.DB
+	data         storeSnapshot
+	smsKeys      map[string]bool
+	paymentKeys  map[string]bool
+	pendingMu    sync.Mutex
+	pendingBytes []byte
+	persistCh    chan struct{}
 }
 
 func newFileStore(filePath string) (*FileStore, error) {
@@ -688,21 +753,23 @@ func newFileStore(filePath string) (*FileStore, error) {
 		if len(fs.data.Methods) == 0 {
 			fs.data.Methods = []PaymentMethod{
 				{
-					ID:         "bkash",
-					Name:       "bKash",
-					Identifier: "bkash",
+					ID:             "bkash",
+					Name:           "bKash",
+					Identifier:     "bkash",
+					AllowedSenders: []string{"bKash"},
 					Extractors: []Extractor{
-						{FieldName: "amount", Regex: `(?i)(?:received|cash in|payment|sent)\s+Tk\s+([\d,]+(?:\.\d{1,2})?)`, GroupIndex: 1},
+						{FieldName: "amount", Regex: `(?i)(?:received|cash in|payment received)\s+Tk\s+([\d,]+(?:\.\d{1,2})?)`, GroupIndex: 1},
 						{FieldName: "trx_id", Regex: `(?i)TrxID\s+([A-Z0-9]+)`, GroupIndex: 1},
-						{FieldName: "sender", Regex: `(?i)(?:from|to)\s+(0?1[0-9]{9}|\+?[0-9]{7,15})`, GroupIndex: 1},
+						{FieldName: "sender", Regex: `(?i)from\s+(0?1[0-9]{9}|\+?[0-9]{7,15})`, GroupIndex: 1},
 					},
 					Active:    true,
 					UpdatedAt: now,
 				},
 				{
-					ID:         "nagad",
-					Name:       "Nagad",
-					Identifier: "nagad",
+					ID:             "nagad",
+					Name:           "Nagad",
+					Identifier:     "nagad",
+					AllowedSenders: []string{"NAGAD", "Nagad"},
 					Extractors: []Extractor{
 						{FieldName: "amount", Regex: `(?i)Amount:\s*Tk\s*([\d,]+(?:\.\d{1,2})?)`, GroupIndex: 1},
 						{FieldName: "trx_id", Regex: `(?i)TxnID:\s*([A-Z0-9]+)`, GroupIndex: 1},
@@ -714,7 +781,10 @@ func newFileStore(filePath string) (*FileStore, error) {
 			}
 		}
 		fs.data.Seeded = true
+		fs.startPersistWorker()
 		fs.persistLocked()
+	} else {
+		fs.startPersistWorker()
 	}
 
 	for _, s := range fs.data.SmsLogs {
@@ -745,18 +815,18 @@ func (s *FileStore) persistLocked() {
 		log.Printf("[Store] Marshal error: %v\n", err)
 		return
 	}
-	if s.pgDB != nil {
-		savePostgresSnapshot(s.pgDB, b)
+	// Hand off snapshot to async debounced writer so global mutex never stalls on Postgres/disk I/O
+	s.pendingMu.Lock()
+	s.pendingBytes = b
+	s.pendingMu.Unlock()
+	if s.persistCh != nil {
+		select {
+		case s.persistCh <- struct{}{}:
+		default:
+		}
 		return
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", s.filePath, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		log.Printf("[Store] Write error: %v\n", err)
-		return
-	}
-	if err := os.Rename(tmp, s.filePath); err != nil {
-		log.Printf("[Store] Rename error: %v\n", err)
-	}
+	s.writeLatestSnapshot()
 }
 
 func viewPayment(p Payment, nowMs int64) Payment {
@@ -840,7 +910,12 @@ func newServer(cfg Config, store *FileStore) *Server {
 		store:      store,
 		devices:    make(map[string]*safeConn),
 		dashboards: make(map[*safeConn]bool),
-		httpClient: &http.Client{Timeout: 8 * time.Second},
+		httpClient: &http.Client{
+			Timeout: 8 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		limiter:    newRateLimiter(5000),
 		bursts:     make(map[string]burstEntry),
 	}
@@ -898,9 +973,29 @@ func (s *Server) broadcastUI(event map[string]interface{}) {
 	}
 }
 
-func (s *Server) fireWebhook(webhookURL string, p Payment) {
-	if !isValidWebhookURL(webhookURL) {
-		return
+func (s *Server) recordWebhookStatus(internalID, status string) {
+	s.store.mu.Lock()
+	for i := range s.store.data.Payments {
+		if s.store.data.Payments[i].InternalID == internalID {
+			st := status
+			s.store.data.Payments[i].WebhookStatus = &st
+			s.store.persistLocked()
+			break
+		}
+	}
+	s.store.mu.Unlock()
+}
+
+func (s *Server) deliverWebhookSync(webhookURL string, p Payment) bool {
+	trimmed := strings.TrimSpace(webhookURL)
+	if !isValidWebhookURL(trimmed) {
+		s.recordWebhookStatus(p.InternalID, "blocked")
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !isSafeResolvedWebhookHost(u.Hostname()) {
+		s.recordWebhookStatus(p.InternalID, "blocked_dns")
+		return false
 	}
 	payload := map[string]interface{}{
 		"event":       "payment.captured",
@@ -908,6 +1003,8 @@ func (s *Server) fireWebhook(webhookURL string, p Payment) {
 		"trx_id":      p.TrxID,
 		"amount":      p.Amount,
 		"sender":      p.Sender,
+		"sms_sender":  p.SmsSender,
+		"sim_slot":    p.SimSlot,
 		"category":    p.Category,
 		"method":      p.Method,
 		"status":      p.Status,
@@ -918,35 +1015,55 @@ func (s *Server) fireWebhook(webhookURL string, p Payment) {
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return false
 	}
-	go func() {
-		req, err := http.NewRequest(http.MethodPost, strings.TrimSpace(webhookURL), bytes.NewReader(body))
+	deliveryID := "wh_" + randomHex(8)
+	var lastStatus string
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(1500 * time.Millisecond)
+		}
+		req, err := http.NewRequest(http.MethodPost, trimmed, bytes.NewReader(body))
 		if err != nil {
-			return
+			lastStatus = "failed"
+			break
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Gateway-Event", "payment.captured")
+		req.Header.Set("X-Gateway-Delivery-Id", deliveryID)
 		if s.cfg.WebhookSecret != "" {
 			mac := hmac.New(sha256.New, []byte(s.cfg.WebhookSecret))
 			mac.Write(body)
 			req.Header.Set("X-Gateway-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 		}
 		resp, err := s.httpClient.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
+		if err != nil {
+			lastStatus = "failed"
+			continue
 		}
-	}()
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			s.recordWebhookStatus(p.InternalID, "delivered")
+			return true
+		}
+		lastStatus = fmt.Sprintf("http_%d", resp.StatusCode)
+		if resp.StatusCode < 500 {
+			break
+		}
+	}
+	s.recordWebhookStatus(p.InternalID, lastStatus)
+	return false
+}
+
+func (s *Server) fireWebhook(webhookURL string, p Payment) {
+	go s.deliverWebhookSync(webhookURL, p)
 }
 
 // ─── Auth Helpers ────────────────────────────────────────────────────────────
 
-func (s *Server) verifyAdminToken(token string) bool {
+func (s *Server) verifyAdminJWT(token string) bool {
 	if !s.cfg.AuthConfigured || token == "" {
 		return false
-	}
-	if s.cfg.APIKey != "" && safeEqual(token, s.cfg.APIKey) {
-		return true
 	}
 	_, ok := verifyJWT(token, s.cfg.JWTSecret)
 	return ok
@@ -956,13 +1073,17 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if !s.cfg.AuthConfigured {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
 			"error":   "AUTH_NOT_CONFIGURED",
-			"message": "Missing required environment variables: " + strings.Join(s.cfg.MissingEnv, ", "),
+			"message": "Server authentication environment variables are not configured.",
 		})
 		return false
 	}
 	if apiKey := strings.TrimSpace(r.Header.Get("X-API-Key")); apiKey != "" {
 		if s.cfg.APIKey != "" && safeEqual(apiKey, s.cfg.APIKey) {
-			return true
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":   "ADMIN_ONLY",
+				"message": "This endpoint requires an admin JWT session; scoped merchant API keys are not permitted.",
+			})
+			return false
 		}
 		writeJSON(w, http.StatusUnauthorized, map[string]string{
 			"error":   "INVALID_API_KEY",
@@ -972,19 +1093,65 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	}
 	authHdr := r.Header.Get("Authorization")
 	if len(authHdr) >= 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
-		if s.verifyAdminToken(strings.TrimSpace(authHdr[7:])) {
+		tok := strings.TrimSpace(authHdr[7:])
+		if s.verifyAdminJWT(tok) {
 			return true
+		}
+		if s.cfg.APIKey != "" && safeEqual(tok, s.cfg.APIKey) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":   "ADMIN_ONLY",
+				"message": "This endpoint requires an admin JWT session; scoped merchant API keys are not permitted.",
+			})
+			return false
+		}
+	}
+	writeJSON(w, http.StatusUnauthorized, map[string]string{
+		"error":   "UNAUTHORIZED",
+		"message": "Valid admin Bearer JWT is required.",
+	})
+	return false
+}
+
+func (s *Server) requireMerchantOrAdmin(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if !s.cfg.AuthConfigured {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+			"error":   "AUTH_NOT_CONFIGURED",
+			"message": "Server authentication environment variables are not configured.",
+		})
+		return "", false
+	}
+	if apiKey := strings.TrimSpace(r.Header.Get("X-API-Key")); apiKey != "" {
+		if s.cfg.APIKey != "" && safeEqual(apiKey, s.cfg.APIKey) {
+			return "api", true
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]string{
+			"error":   "INVALID_API_KEY",
+			"message": "Invalid X-API-Key header.",
+		})
+		return "", false
+	}
+	authHdr := r.Header.Get("Authorization")
+	if len(authHdr) >= 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
+		tok := strings.TrimSpace(authHdr[7:])
+		if s.verifyAdminJWT(tok) {
+			return "admin", true
+		}
+		if s.cfg.APIKey != "" && safeEqual(tok, s.cfg.APIKey) {
+			return "api", true
 		}
 	}
 	writeJSON(w, http.StatusUnauthorized, map[string]string{
 		"error":   "UNAUTHORIZED",
 		"message": "Valid Bearer JWT or X-API-Key is required.",
 	})
-	return false
+	return "", false
 }
 
-func (s *Server) resolveDeviceID(r *http.Request) (string, bool) {
-	token := extractBearer(r.Header.Get("Authorization"))
+func (s *Server) resolveDeviceID(r *http.Request) (string, int, string) {
+	token := strings.TrimSpace(r.Header.Get("X-Device-Token"))
+	if token == "" {
+		token = extractBearer(r.Header.Get("Authorization"))
+	}
 	if token == "" {
 		token = strings.TrimSpace(r.URL.Query().Get("token"))
 	}
@@ -994,29 +1161,43 @@ func (s *Server) resolveDeviceID(r *http.Request) (string, bool) {
 	}
 
 	if len(s.cfg.DeviceTokens) > 0 {
-		matched := false
-		for _, allowed := range s.cfg.DeviceTokens {
-			if token != "" && safeEqual(token, allowed) {
-				matched = true
+		if token == "" {
+			return "", http.StatusUnauthorized, "INVALID_DEVICE_TOKEN"
+		}
+		var matched *deviceTokenEntry
+		for i := range s.cfg.DeviceTokens {
+			if safeEqual(token, s.cfg.DeviceTokens[i].Token) {
+				matched = &s.cfg.DeviceTokens[i]
 				break
 			}
 		}
-		if !matched {
-			return "", false
+		if matched == nil {
+			return "", http.StatusUnauthorized, "INVALID_DEVICE_TOKEN"
+		}
+		if matched.BoundDeviceID != "" {
+			if explicitID != "" && explicitID != matched.BoundDeviceID {
+				return "", http.StatusForbidden, "DEVICE_ID_MISMATCH"
+			}
+			return matched.BoundDeviceID, 0, ""
 		}
 		if explicitID != "" {
-			return explicitID, true
+			return explicitID, 0, ""
 		}
-		return "device_" + sha256Hex(token)[:8], true
+		return "device_" + sha256Hex(token)[:8], 0, ""
+	}
+
+	// Fail closed in production when DEVICE_TOKEN(S) is unset unless ALLOW_OPEN_DEVICES=1
+	if s.cfg.IsProd && !s.cfg.AllowOpenDevices {
+		return "", http.StatusServiceUnavailable, "DEVICE_AUTH_NOT_CONFIGURED"
 	}
 
 	if explicitID != "" {
-		return explicitID, true
+		return explicitID, 0, ""
 	}
 	if cleanTok := sanitizeDeviceID(token); cleanTok != "" {
-		return cleanTok, true
+		return cleanTok, 0, ""
 	}
-	return "device_" + randomHex(3), true
+	return "device_" + randomHex(3), 0, ""
 }
 
 // ─── Shared Ingestion Helpers ────────────────────────────────────────────────
@@ -1118,7 +1299,16 @@ func (s *Server) upsertDevice(deviceID string, patch DevicePatch) DeviceRecord {
 type incomingSms struct {
 	Sender    string `json:"sender"`
 	Body      string `json:"body"`
+	SimSlot   *int   `json:"sim_slot"`
 	Timestamp int64  `json:"timestamp"`
+}
+
+func cleanSimSlot(slot *int) *int {
+	if slot == nil || *slot < 0 || *slot > 3 {
+		return nil
+	}
+	v := *slot
+	return &v
 }
 
 func (s *Server) ingestSMS(deviceID string, list []incomingSms) (int, int, int) {
@@ -1146,6 +1336,7 @@ func (s *Server) ingestSMS(deviceID string, list []incomingSms) (int, int, int) 
 		if sender == "" {
 			sender = "Unknown"
 		}
+		simSlot := cleanSimSlot(raw.SimSlot)
 		ts := normalizeTimestampMs(raw.Timestamp)
 		smsKey := sha256Hex(fmt.Sprintf("%s|%s|%s|%d", deviceID, sender, body, ts))
 		if s.store.smsKeys[smsKey] {
@@ -1156,7 +1347,7 @@ func (s *Server) ingestSMS(deviceID string, list []incomingSms) (int, int, int) 
 		var matchedPay *Payment
 		var matchedHook string
 		for _, m := range methods {
-			if p := extractPayment(body, deviceID, m); p != nil {
+			if p := extractPayment(body, deviceID, m, "sms", sender, simSlot); p != nil {
 				now := time.Now().UnixMilli()
 				if ts > 0 && ts < now {
 					p.Timestamp = ts
@@ -1179,6 +1370,7 @@ func (s *Server) ingestSMS(deviceID string, list []incomingSms) (int, int, int) 
 			DeviceID:  deviceID,
 			Sender:    sender,
 			Body:      body,
+			SimSlot:   simSlot,
 			Timestamp: ts,
 			IsPayment: matchedPay != nil,
 			PaymentID: payID,
@@ -1196,6 +1388,7 @@ func (s *Server) ingestSMS(deviceID string, list []incomingSms) (int, int, int) 
 			"device_id":  deviceID,
 			"sender":     sender,
 			"body":       body,
+			"sim_slot":   simSlot,
 			"timestamp":  ts,
 			"is_payment": matchedPay != nil,
 		})
@@ -1210,7 +1403,8 @@ func (s *Server) ingestSMS(deviceID string, list []incomingSms) (int, int, int) 
 				"payment":   cleanPay,
 				"timestamp": time.Now().UnixMilli(),
 			})
-			if matchedHook != "" {
+			// Never dispatch payment.captured webhook for outgoing DEBIT records
+			if matchedHook != "" && cleanPay.Status == "UNUSED" && cleanPay.Category != "DEBIT" {
 				webhooks = append(webhooks, webhookJob{url: matchedHook, pay: cleanPay})
 			}
 		}
@@ -1229,22 +1423,71 @@ func (s *Server) ingestSMS(deviceID string, list []incomingSms) (int, int, int) 
 	return inserted, dups, payCount
 }
 
-func (s *Server) ingestUssdResponse(deviceID, execID, status, response string, ts int64) (*Payment, bool) {
+func isTerminalUssdStatus(st string) bool {
+	switch st {
+	case "success", "success_forced", "failed", "error", "timeout", "cancelled":
+		return true
+	}
+	return false
+}
+
+func (s *Server) ingestUssdResponse(deviceID, execID, status, response string, ts int64) (*Payment, string) {
 	execID = strings.TrimSpace(execID)
 	status = strings.ToLower(strings.TrimSpace(status))
 	if execID == "" || status == "" {
-		return nil, false
+		return nil, "INVALID_PAYLOAD"
 	}
 	now := normalizeTimestampMs(ts)
 	if status == "heartbeat" {
 		s.upsertDevice(deviceID, DevicePatch{})
-		return nil, true
+		return nil, ""
 	}
 
 	var savedPay *Payment
 	var hookURL string
 
 	s.store.mu.Lock()
+	cmdIdx := -1
+	for i := range s.store.data.UssdCommands {
+		if s.store.data.UssdCommands[i].ExecutionID == execID {
+			cmdIdx = i
+			break
+		}
+	}
+	if cmdIdx < 0 {
+		s.store.mu.Unlock()
+		return nil, "NOT_FOUND"
+	}
+	cmd := &s.store.data.UssdCommands[cmdIdx]
+	if cmd.DeviceID != deviceID {
+		s.store.mu.Unlock()
+		return nil, "DEVICE_MISMATCH"
+	}
+	if isTerminalUssdStatus(cmd.Status) {
+		s.store.mu.Unlock()
+		return nil, "ALREADY_TERMINAL"
+	}
+
+	if (status == "success" || status == "success_forced") && cmd.SuccessPattern != "" && response != "" {
+		matched := false
+		if re, err := regexp.Compile("(?i)" + cmd.SuccessPattern); err == nil {
+			matched = re.MatchString(response)
+		} else {
+			matched = strings.Contains(strings.ToLower(response), strings.ToLower(cmd.SuccessPattern))
+		}
+		if !matched {
+			status = "failed"
+		}
+	}
+
+	cmd.Status = status
+	cmd.UpdatedAt = now
+	if isTerminalUssdStatus(status) {
+		cmd.Payload.Steps = redactSteps(cmd.Payload.Steps, cmd.SensitiveIndices)
+		rCopy := response
+		cmd.FinalResponse = &rCopy
+	}
+
 	logEntry := UssdLog{
 		ID:          randomHex(12),
 		ExecutionID: execID,
@@ -1258,27 +1501,17 @@ func (s *Server) ingestUssdResponse(deviceID, execID, status, response string, t
 		s.store.data.UssdLogs = s.store.data.UssdLogs[:maxUssdLogs]
 	}
 
-	for i := range s.store.data.UssdCommands {
-		if s.store.data.UssdCommands[i].ExecutionID == execID {
-			s.store.data.UssdCommands[i].Status = status
-			s.store.data.UssdCommands[i].UpdatedAt = now
-			if status == "success" || status == "success_forced" || status == "failed" || status == "error" || status == "timeout" {
-				rCopy := response
-				s.store.data.UssdCommands[i].FinalResponse = &rCopy
-			}
-			break
-		}
-	}
-
 	if status == "success" || status == "success_forced" {
 		for _, m := range s.store.data.Methods {
-			if p := extractPayment(response, deviceID, m); p != nil {
+			if p := extractPayment(response, deviceID, m, "ussd", "", nil); p != nil {
 				if !s.store.paymentKeys[p.DedupKey] {
 					s.store.paymentKeys[p.DedupKey] = true
 					s.store.data.Payments = append([]Payment{*p}, s.store.data.Payments...)
 					cp := viewPayment(*p, time.Now().UnixMilli())
 					savedPay = &cp
-					hookURL = m.WebhookURL
+					if cp.Status == "UNUSED" && cp.Category != "DEBIT" {
+						hookURL = m.WebhookURL
+					}
 				}
 				break
 			}
@@ -1305,7 +1538,28 @@ func (s *Server) ingestUssdResponse(deviceID, execID, status, response string, t
 			s.fireWebhook(hookURL, *savedPay)
 		}
 	}
-	return savedPay, true
+	return savedPay, ""
+}
+
+func (s *Server) requeuePending(execID string, origSteps []string) {
+	now := time.Now().UnixMilli()
+	s.store.mu.Lock()
+	for i := range s.store.data.UssdCommands {
+		c := &s.store.data.UssdCommands[i]
+		if c.ExecutionID == execID && c.Status == "dispatched" {
+			c.Status = "queued"
+			c.Delivery = "http_poll"
+			c.UpdatedAt = now
+			if origSteps != nil {
+				cp := make([]string, len(origSteps))
+				copy(cp, origSteps)
+				c.Payload.Steps = cp
+			}
+			s.store.persistLocked()
+			break
+		}
+	}
+	s.store.mu.Unlock()
 }
 
 func (s *Server) claimPending(deviceID string, limit int) []DevicePayload {
@@ -1313,6 +1567,7 @@ func (s *Server) claimPending(deviceID string, limit int) []DevicePayload {
 	claimed := make([]DevicePayload, 0)
 
 	s.store.mu.Lock()
+	s.store.expireStaleLocked(deviceID, now)
 	dirty := false
 	type idxTime struct {
 		idx int
@@ -1322,22 +1577,6 @@ func (s *Server) claimPending(deviceID string, limit int) []DevicePayload {
 
 	for i := range s.store.data.UssdCommands {
 		cmd := &s.store.data.UssdCommands[i]
-		if cmd.Status == "queued" && cmd.ExpiresAt <= now {
-			msg := "Command expired in queue before device polled."
-			cmd.Status = "timeout"
-			cmd.UpdatedAt = now
-			cmd.FinalResponse = &msg
-			s.store.data.UssdLogs = append([]UssdLog{{
-				ID:          randomHex(12),
-				ExecutionID: cmd.ExecutionID,
-				DeviceID:    cmd.DeviceID,
-				Status:      "timeout",
-				Response:    msg,
-				Timestamp:   now,
-			}}, s.store.data.UssdLogs...)
-			dirty = true
-			continue
-		}
 		if cmd.DeviceID == deviceID && cmd.Status == "queued" {
 			eligible = append(eligible, idxTime{idx: i, ts: cmd.CreatedAt})
 		}
@@ -1346,9 +1585,15 @@ func (s *Server) claimPending(deviceID string, limit int) []DevicePayload {
 	sort.Slice(eligible, func(i, j int) bool { return eligible[i].ts < eligible[j].ts })
 	for i := 0; i < len(eligible) && i < limit; i++ {
 		cmd := &s.store.data.UssdCommands[eligible[i].idx]
+		wire := cmd.Payload
+		wireSteps := make([]string, len(cmd.Payload.Steps))
+		copy(wireSteps, cmd.Payload.Steps)
+		wire.Steps = wireSteps
 		cmd.Status = "dispatched"
 		cmd.UpdatedAt = now
-		claimed = append(claimed, cmd.Payload)
+		// Scrub PIN/secret steps from stored snapshot immediately after device claims command
+		cmd.Payload.Steps = redactSteps(cmd.Payload.Steps, cmd.SensitiveIndices)
+		claimed = append(claimed, wire)
 		dirty = true
 	}
 
@@ -1382,9 +1627,9 @@ func (s *Server) listDevicesSnapshot() []DeviceRecord {
 // ─── WebSocket Handlers ──────────────────────────────────────────────────────
 
 func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
-	deviceID, ok := s.resolveDeviceID(r)
-	if !ok {
-		http.Error(w, "Unauthorized device token", http.StatusUnauthorized)
+	deviceID, errStatus, errCode := s.resolveDeviceID(r)
+	if errStatus != 0 {
+		http.Error(w, errCode, errStatus)
 		return
 	}
 	conn, err := s.upgrader.Upgrade(w, r, nil)
@@ -1422,8 +1667,16 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 		_ = sc.writeJSON(map[string]interface{}{"type": "DEVICE_ACTION", "action": act.Action, "timestamp": act.CreatedAt})
 	}
 	if !initCfg.Paused {
-		for _, pending := range s.claimPending(deviceID, 5) {
-			_ = sc.writeJSON(pending)
+		for i := 0; i < 5; i++ {
+			batch := s.claimPending(deviceID, 1)
+			if len(batch) == 0 {
+				break
+			}
+			cmd := batch[0]
+			if err := sc.writeJSON(cmd); err != nil {
+				s.requeuePending(cmd.ExecutionID, cmd.Steps)
+				break
+			}
 		}
 	}
 
@@ -1437,6 +1690,12 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close()
 		if isCurrent {
 			log.Printf("[-] Device disconnected: %s\n", deviceID)
+			s.store.mu.Lock()
+			_, stillExists := s.store.data.Devices[deviceID]
+			s.store.mu.Unlock()
+			if !stillExists {
+				return
+			}
 			d := s.upsertDevice(deviceID, DevicePatch{})
 			s.broadcastUI(map[string]interface{}{
 				"type":      "DEVICE_STATUS",
@@ -1453,9 +1712,6 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			break
 		}
-		if ok, _, _ := s.limiter.allow("ws:"+deviceID, 80, 10_000); !ok {
-			continue
-		}
 		var raw map[string]json.RawMessage
 		if err := json.Unmarshal(msg, &raw); err != nil {
 			continue
@@ -1465,6 +1721,18 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 			_ = json.Unmarshal(tRaw, &msgType)
 		}
 		msgType = strings.ToUpper(strings.TrimSpace(msgType))
+		_, hasExec := raw["execution_id"]
+		_, hasStat := raw["status"]
+		isResp := msgType == "USSD_RESPONSE" || (hasExec && hasStat)
+		if isResp {
+			if ok, _, _ := s.limiter.allow("ws_resp:"+deviceID, 120, 10_000); !ok {
+				continue
+			}
+		} else {
+			if ok, _, _ := s.limiter.allow("ws:"+deviceID, 80, 10_000); !ok {
+				continue
+			}
+		}
 
 		switch msgType {
 		case "DEVICE_INFO", "HEARTBEAT":
@@ -1530,8 +1798,15 @@ func (s *Server) handleDashboardWS(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		token = extractBearer(r.Header.Get("Authorization"))
 	}
-	if !s.verifyAdminToken(token) {
+	if !s.verifyAdminJWT(token) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	s.uiMu.RLock()
+	uiCount := len(s.dashboards)
+	s.uiMu.RUnlock()
+	if uiCount >= 100 {
+		http.Error(w, "Too many dashboard sockets", http.StatusServiceUnavailable)
 		return
 	}
 	conn, err := s.upgrader.Upgrade(w, r, nil)
@@ -1618,10 +1893,11 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 			}
 		}
 		w.Header().Set("Vary", "Origin")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Device-Id, Idempotency-Key")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Device-Token, X-Device-Id, Idempotency-Key")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 		}
@@ -1641,15 +1917,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"ok":                 s.cfg.AuthConfigured,
-		"engine":             "go",
-		"version":            engineVersion,
-		"realtime":           "websocket",
-		"storage":            s.store.storageKind,
-		"auth_configured":    s.cfg.AuthConfigured,
-		"missing_env":        s.cfg.MissingEnv,
-		"using_dev_defaults": s.cfg.UsingDevDefaults,
-		"timestamp":          time.Now().UnixMilli(),
+		"ok":                     s.cfg.AuthConfigured,
+		"engine":                 "go",
+		"version":                engineVersion,
+		"realtime":               "websocket",
+		"storage":                s.store.storageKind,
+		"auth_configured":        s.cfg.AuthConfigured,
+		"device_auth_configured": s.cfg.DeviceAuthConfigured,
+		"timestamp":              time.Now().UnixMilli(),
 	})
 }
 
@@ -1664,7 +1939,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.cfg.AuthConfigured {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error":   "AUTH_NOT_CONFIGURED",
-			"message": "Configure " + strings.Join(s.cfg.MissingEnv, ", ") + " in environment variables.",
+			"message": "Server authentication environment variables are not configured.",
 		})
 		return
 	}
@@ -1763,7 +2038,7 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "METHOD_NOT_ALLOWED"})
 		return
 	}
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireMerchantOrAdmin(w, r); !ok {
 		return
 	}
 	devs := s.listDevicesSnapshot()
@@ -1782,9 +2057,9 @@ func (s *Server) handleDeviceHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "METHOD_NOT_ALLOWED"})
 		return
 	}
-	devID, ok := s.resolveDeviceID(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "INVALID_DEVICE_TOKEN"})
+	devID, errStatus, errCode := s.resolveDeviceID(r)
+	if errStatus != 0 {
+		writeJSON(w, errStatus, map[string]string{"error": errCode})
 		return
 	}
 	var patch DevicePatch
@@ -1835,9 +2110,9 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "METHOD_NOT_ALLOWED"})
 		return
 	}
-	devID, ok := s.resolveDeviceID(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "INVALID_DEVICE_TOKEN"})
+	devID, errStatus, errCode := s.resolveDeviceID(r)
+	if errStatus != 0 {
+		writeJSON(w, errStatus, map[string]string{"error": errCode})
 		return
 	}
 	if !s.checkRateLimit(w, "dev:"+devID, 180, 60_000) {
@@ -1863,9 +2138,9 @@ func (s *Server) handleUssdResponse(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "METHOD_NOT_ALLOWED"})
 		return
 	}
-	devID, ok := s.resolveDeviceID(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "INVALID_DEVICE_TOKEN"})
+	devID, errStatus, errCode := s.resolveDeviceID(r)
+	if errStatus != 0 {
+		writeJSON(w, errStatus, map[string]string{"error": errCode})
 		return
 	}
 	var body struct {
@@ -1879,9 +2154,19 @@ func (s *Server) handleUssdResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.upsertDevice(devID, DevicePatch{})
-	pay, valid := s.ingestUssdResponse(devID, body.ExecutionID, body.Status, body.Response, body.Timestamp)
-	if !valid {
+	pay, reason := s.ingestUssdResponse(devID, body.ExecutionID, body.Status, body.Response, body.Timestamp)
+	switch reason {
+	case "INVALID_PAYLOAD":
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "INVALID_PAYLOAD", "message": "execution_id and status are required."})
+		return
+	case "DEVICE_MISMATCH":
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "FORBIDDEN", "message": "Execution belongs to a different device."})
+		return
+	case "NOT_FOUND":
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "NOT_FOUND", "message": "Unknown execution_id."})
+		return
+	case "ALREADY_TERMINAL":
+		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "ignored": true, "payment_extracted": false, "payment_id": nil})
 		return
 	}
 	var payID interface{}
@@ -1900,15 +2185,16 @@ func (s *Server) handleDeviceSms(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "METHOD_NOT_ALLOWED"})
 		return
 	}
-	devID, ok := s.resolveDeviceID(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "INVALID_DEVICE_TOKEN"})
+	devID, errStatus, errCode := s.resolveDeviceID(r)
+	if errStatus != 0 {
+		writeJSON(w, errStatus, map[string]string{"error": errCode})
 		return
 	}
 	var body struct {
 		Messages  []incomingSms `json:"messages"`
 		Sender    string        `json:"sender"`
 		Body      string        `json:"body"`
+		SimSlot   *int          `json:"sim_slot"`
 		Timestamp int64         `json:"timestamp"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -1917,7 +2203,7 @@ func (s *Server) handleDeviceSms(w http.ResponseWriter, r *http.Request) {
 	}
 	list := body.Messages
 	if list == nil {
-		list = []incomingSms{{Sender: body.Sender, Body: body.Body, Timestamp: body.Timestamp}}
+		list = []incomingSms{{Sender: body.Sender, Body: body.Body, SimSlot: body.SimSlot, Timestamp: body.Timestamp}}
 	}
 	if len(list) > 100 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "BATCH_TOO_LARGE", "message": "Max 100 SMS per request."})
@@ -1945,9 +2231,9 @@ func (s *Server) handleDeviceLogs(w http.ResponseWriter, r *http.Request) {
 		s.store.mu.Unlock()
 		writeJSON(w, http.StatusOK, out)
 	case http.MethodPost:
-		devID, ok := s.resolveDeviceID(r)
-		if !ok {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "INVALID_DEVICE_TOKEN"})
+		devID, errStatus, errCode := s.resolveDeviceID(r)
+		if errStatus != 0 {
+			writeJSON(w, errStatus, map[string]string{"error": errCode})
 			return
 		}
 		var body struct {
@@ -2008,7 +2294,7 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "METHOD_NOT_ALLOWED"})
 		return
 	}
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireMerchantOrAdmin(w, r); !ok {
 		return
 	}
 	if !s.checkRateLimit(w, "trigger:"+clientIP(r), 40, 60_000) {
@@ -2020,6 +2306,8 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		ScriptID         string            `json:"script_id"`
 		UssdCode         string            `json:"ussd_code"`
 		Steps            []string          `json:"steps"`
+		SensitiveIndices []int             `json:"sensitive_indices"`
+		SuccessPattern   string            `json:"success_pattern"`
 		Variables        map[string]string `json:"variables"`
 		Timeout          int               `json:"timeout"`
 		SimSlot          *int              `json:"sim_slot"`
@@ -2044,30 +2332,10 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	if len(idempKey) > 128 {
 		idempKey = idempKey[:128]
 	}
-	if idempKey != "" {
-		nowCheck := time.Now().UnixMilli()
-		s.store.mu.Lock()
-		rec, exists := s.store.data.Idempotency[idempKey]
-		s.store.mu.Unlock()
-		if exists && rec.ExpiresAt > nowCheck {
-			w.Header().Set("X-Idempotent-Replay", "true")
-			replay := make(map[string]interface{}, len(rec.Body)+1)
-			for k, v := range rec.Body {
-				replay[k] = v
-			}
-			replay["replayed"] = true
-			code := rec.HTTPCode
-			if code == 0 {
-				code = http.StatusOK
-			}
-			writeJSON(w, code, replay)
-			return
-		}
-	}
 
-	deviceID := strings.TrimSpace(body.DeviceID)
+	deviceID := sanitizeDeviceID(body.DeviceID)
 	if deviceID == "" {
-		deviceID = strings.TrimSpace(body.Device)
+		deviceID = sanitizeDeviceID(body.Device)
 	}
 	if deviceID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "MISSING_DEVICE_ID", "message": "device_id is required."})
@@ -2075,12 +2343,13 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	}
 
 	finalUssd := strings.TrimSpace(body.UssdCode)
-	finalSteps := make([]string, 0)
+	rawSteps := make([]string, 0)
 	for _, st := range body.Steps {
 		if t := strings.TrimSpace(st); t != "" {
-			finalSteps = append(finalSteps, t)
+			rawSteps = append(rawSteps, t)
 		}
 	}
+	successPattern := strings.TrimSpace(body.SuccessPattern)
 
 	if body.ScriptID != "" {
 		s.store.mu.Lock()
@@ -2098,21 +2367,59 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		finalUssd = strings.TrimSpace(found.UssdCode)
-		finalSteps = make([]string, 0, len(found.Steps))
+		rawSteps = make([]string, 0, len(found.Steps))
 		for _, st := range found.Steps {
 			if t := strings.TrimSpace(st); t != "" {
-				finalSteps = append(finalSteps, t)
+				rawSteps = append(rawSteps, t)
+			}
+		}
+		if successPattern == "" {
+			successPattern = strings.TrimSpace(found.SuccessPattern)
+		}
+	}
+
+	if len(rawSteps) > 15 {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false,
+			"error":   "TOO_MANY_STEPS",
+			"message": "Maximum 15 interactive steps allowed.",
+		})
+		return
+	}
+
+	// Track sensitive steps ({{PIN}}, {{PASS}}, {{OTP}}, {{SECRET}}, etc.) before interpolation
+	sensMap := make(map[int]bool)
+	for _, idx := range body.SensitiveIndices {
+		if idx >= 0 && idx < len(rawSteps) {
+			sensMap[idx] = true
+		}
+	}
+	for idx, st := range rawSteps {
+		for _, m := range templateRe.FindAllStringSubmatch(st, -1) {
+			if isSensitiveVarName(m[1]) {
+				sensMap[idx] = true
 			}
 		}
 	}
 
+	finalSteps := make([]string, len(rawSteps))
+	copy(finalSteps, rawSteps)
 	for k, v := range body.Variables {
 		ph := "{{" + k + "}}"
 		finalUssd = strings.ReplaceAll(finalUssd, ph, v)
 		for i := range finalSteps {
+			if strings.Contains(finalSteps[i], ph) && isSensitiveVarName(k) {
+				sensMap[i] = true
+			}
 			finalSteps[i] = strings.ReplaceAll(finalSteps[i], ph, v)
 		}
 	}
+	sensIndices := make([]int, 0, len(sensMap))
+	for idx := range sensMap {
+		sensIndices = append(sensIndices, idx)
+	}
+	sort.Ints(sensIndices)
+	maskedSteps := redactSteps(finalSteps, sensIndices)
 
 	combined := finalUssd + " " + strings.Join(finalSteps, " ")
 	if matches := templateRe.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
@@ -2143,35 +2450,80 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	slotKey := ""
+	if body.SimSlot != nil {
+		slotKey = strconv.Itoa(*body.SimSlot)
+	}
+	burstFP := sha256Hex(deviceID + "|" + finalUssd + "|" + strings.Join(finalSteps, "|") + "|" + slotKey)
+	now := time.Now().UnixMilli()
+
+	// Atomic Idempotency-Key reservation BEFORE dispatch prevents concurrent TOCTOU double-dial
+	reservedIdemp := false
+	releaseIdemp := func() {
+		if !reservedIdemp || idempKey == "" {
+			return
+		}
+		s.store.mu.Lock()
+		if cur, ok := s.store.data.Idempotency[idempKey]; ok && cur.InProgress {
+			delete(s.store.data.Idempotency, idempKey)
+		}
+		s.store.mu.Unlock()
+		reservedIdemp = false
+	}
+	if idempKey != "" {
+		s.store.mu.Lock()
+		rec, exists := s.store.data.Idempotency[idempKey]
+		if exists && rec.ExpiresAt > now {
+			s.store.mu.Unlock()
+			if rec.RequestHash != "" && rec.RequestHash != burstFP {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"success": false,
+					"error":   "IDEMPOTENCY_KEY_MISMATCH",
+					"message": "Idempotency-Key was already used with a different command payload.",
+				})
+				return
+			}
+			if rec.InProgress {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"success": false,
+					"error":   "IDEMPOTENCY_IN_PROGRESS",
+					"message": "A request with this Idempotency-Key is currently being processed.",
+				})
+				return
+			}
+			w.Header().Set("X-Idempotent-Replay", "true")
+			replay := make(map[string]interface{}, len(rec.Body)+1)
+			for k, v := range rec.Body {
+				replay[k] = v
+			}
+			replay["replayed"] = true
+			code := rec.HTTPCode
+			if code == 0 {
+				code = http.StatusOK
+			}
+			writeJSON(w, code, replay)
+			return
+		}
+		for k, v := range s.store.data.Idempotency {
+			if v.ExpiresAt <= now {
+				delete(s.store.data.Idempotency, k)
+			}
+		}
+		s.store.data.Idempotency[idempKey] = IdempotentEntry{
+			RequestHash: burstFP,
+			InProgress:  true,
+			ExpiresAt:   now + 60_000,
+		}
+		reservedIdemp = true
+		s.store.mu.Unlock()
+	}
+
 	wsOnline := s.isWsOnline(deviceID)
 	httpOnline := false
-	now := time.Now().UnixMilli()
 	s.store.mu.Lock()
 	if rec, ok := s.store.data.Devices[deviceID]; ok && rec.Transport == "http" && now-rec.LastSeen <= onlineTTLMs {
 		httpOnline = true
 	}
-	s.store.mu.Unlock()
-
-	if !wsOnline && !httpOnline {
-		writeJSON(w, http.StatusNotFound, map[string]interface{}{
-			"success": false,
-			"status":  "ERROR",
-			"error":   "DEVICE_OFFLINE",
-			"message": fmt.Sprintf("Device %q is not online.", deviceID),
-		})
-		return
-	}
-
-	if len(finalSteps) > 15 {
-		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
-			"success": false,
-			"error":   "TOO_MANY_STEPS",
-			"message": "Maximum 15 interactive steps allowed.",
-		})
-		return
-	}
-
-	s.store.mu.Lock()
 	devPaused := s.store.getDeviceConfigLocked(deviceID).Paused
 	s.store.expireStaleLocked(deviceID, now)
 	queuedCount := 0
@@ -2183,6 +2535,7 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	s.store.mu.Unlock()
 
 	if devPaused {
+		releaseIdemp()
 		writeJSON(w, http.StatusConflict, map[string]interface{}{
 			"success": false,
 			"error":   "DEVICE_PAUSED",
@@ -2190,7 +2543,18 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if !wsOnline && !httpOnline {
+		releaseIdemp()
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{
+			"success": false,
+			"status":  "ERROR",
+			"error":   "DEVICE_OFFLINE",
+			"message": fmt.Sprintf("Device %q is not online.", deviceID),
+		})
+		return
+	}
 	if !wsOnline && queuedCount >= maxPendingPerDevice {
+		releaseIdemp()
 		writeJSON(w, http.StatusTooManyRequests, map[string]interface{}{
 			"success": false,
 			"error":   "DEVICE_QUEUE_FULL",
@@ -2199,11 +2563,6 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slotKey := ""
-	if body.SimSlot != nil {
-		slotKey = strconv.Itoa(*body.SimSlot)
-	}
-	burstFP := sha256Hex(deviceID + "|" + finalUssd + "|" + strings.Join(finalSteps, "|") + "|" + slotKey)
 	if idempKey == "" && !body.AllowDuplicate {
 		s.burstMu.Lock()
 		prev, seen := s.bursts[burstFP]
@@ -2234,7 +2593,7 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 
 	execID := fmt.Sprintf("exec_%d_%s", now, randomHex(3))
 	expiresAt := now + commandTTLMs
-	payload := DevicePayload{
+	wirePayload := DevicePayload{
 		ExecutionID:      execID,
 		UssdCode:         finalUssd,
 		Steps:            finalSteps,
@@ -2249,34 +2608,54 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:        expiresAt,
 	}
 
+	storedPayload := wirePayload
+	initialDelivery := "http_poll"
+	initialStatus := "queued"
+	if wsOnline {
+		initialDelivery = "websocket"
+		initialStatus = "dispatched"
+		storedPayload.Steps = maskedSteps
+	}
+
+	// Persist BEFORE sending over WebSocket so fast device responses never race DB insert
+	s.store.mu.Lock()
+	s.store.data.UssdCommands = append([]UssdCommand{{
+		ExecutionID:      execID,
+		DeviceID:         deviceID,
+		Payload:          storedPayload,
+		SensitiveIndices: sensIndices,
+		SuccessPattern:   successPattern,
+		Delivery:         initialDelivery,
+		Status:           initialStatus,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+		ExpiresAt:        expiresAt,
+	}}, s.store.data.UssdCommands...)
+	if len(s.store.data.UssdCommands) > maxUssdLogs {
+		s.store.data.UssdCommands = s.store.data.UssdCommands[:maxUssdLogs]
+	}
+	s.store.persistLocked()
+	s.store.mu.Unlock()
+
 	delivery := "http_poll"
 	cmdStatus := "queued"
 	respStatus := "QUEUED"
 	httpCode := http.StatusAccepted
 	logMsg := fmt.Sprintf("Queued %s for device HTTP poll", finalUssd)
 
-	if wsOnline && s.dispatchWs(deviceID, payload) {
-		delivery = "websocket"
-		cmdStatus = "dispatched"
-		respStatus = "DISPATCHED"
-		httpCode = http.StatusOK
-		logMsg = fmt.Sprintf("Dispatched %s via WebSocket", finalUssd)
+	if wsOnline {
+		if s.dispatchWs(deviceID, wirePayload) {
+			delivery = "websocket"
+			cmdStatus = "dispatched"
+			respStatus = "DISPATCHED"
+			httpCode = http.StatusOK
+			logMsg = fmt.Sprintf("Dispatched %s via WebSocket", finalUssd)
+		} else {
+			s.requeuePending(execID, finalSteps)
+		}
 	}
 
 	s.store.mu.Lock()
-	s.store.data.UssdCommands = append([]UssdCommand{{
-		ExecutionID: execID,
-		DeviceID:    deviceID,
-		Payload:     payload,
-		Delivery:    delivery,
-		Status:      cmdStatus,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-		ExpiresAt:   now + commandTTLMs,
-	}}, s.store.data.UssdCommands...)
-	if len(s.store.data.UssdCommands) > maxUssdLogs {
-		s.store.data.UssdCommands = s.store.data.UssdCommands[:maxUssdLogs]
-	}
 	s.store.data.UssdLogs = append([]UssdLog{{
 		ID:          randomHex(12),
 		ExecutionID: execID,
@@ -2285,15 +2664,21 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		Response:    logMsg,
 		Timestamp:   now,
 	}}, s.store.data.UssdLogs...)
+	if len(s.store.data.UssdLogs) > maxUssdLogs {
+		s.store.data.UssdLogs = s.store.data.UssdLogs[:maxUssdLogs]
+	}
 	s.store.persistLocked()
 	s.store.mu.Unlock()
+
+	safePayload := wirePayload
+	safePayload.Steps = maskedSteps
 
 	s.broadcastUI(map[string]interface{}{
 		"type":         "COMMAND_DISPATCHED",
 		"device_id":    deviceID,
 		"execution_id": execID,
 		"ussd_code":    finalUssd,
-		"steps":        finalSteps,
+		"steps":        maskedSteps,
 		"delivery":     delivery,
 		"timestamp":    now,
 	})
@@ -2304,20 +2689,18 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		"delivery":     delivery,
 		"execution_id": execID,
 		"expires_at":   expiresAt,
-		"payload":      payload,
+		"payload":      safePayload,
 	}
 	if idempKey != "" {
 		s.store.mu.Lock()
-		for k, v := range s.store.data.Idempotency {
-			if v.ExpiresAt <= now {
-				delete(s.store.data.Idempotency, k)
-			}
-		}
 		s.store.data.Idempotency[idempKey] = IdempotentEntry{
-			HTTPCode:  httpCode,
-			Body:      respBody,
-			ExpiresAt: now + idempotencyTTLMs,
+			RequestHash: burstFP,
+			InProgress:  false,
+			HTTPCode:    httpCode,
+			Body:        respBody,
+			ExpiresAt:   now + idempotencyTTLMs,
 		}
+		reservedIdemp = false
 		s.store.persistLocked()
 		s.store.mu.Unlock()
 	} else if !body.AllowDuplicate {
@@ -2330,7 +2713,7 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleExecutionByID(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireMerchantOrAdmin(w, r); !ok {
 		return
 	}
 	rawPath := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/executions/"), "/")
@@ -2412,7 +2795,7 @@ func (s *Server) handleExecutionByID(w http.ResponseWriter, r *http.Request) {
 		res["status"] = cmd.Status
 		res["delivery"] = cmd.Delivery
 		res["ussd_code"] = cmd.Payload.UssdCode
-		res["steps"] = cmd.Payload.Steps
+		res["steps"] = redactSteps(cmd.Payload.Steps, cmd.SensitiveIndices)
 		res["created_at"] = cmd.CreatedAt
 		res["updated_at"] = cmd.UpdatedAt
 		res["final_response"] = cmd.FinalResponse
@@ -2431,25 +2814,77 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) handlePayments(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
-		return
-	}
-	filterStatus := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("status")))
+func (s *Server) filterPayments(statusQ, methodQ, searchQ string, limit, offset int) []Payment {
+	filterStatus := strings.ToUpper(strings.TrimSpace(statusQ))
+	filterMethod := strings.ToLower(strings.TrimSpace(methodQ))
+	q := strings.ToLower(strings.TrimSpace(searchQ))
 	now := time.Now().UnixMilli()
 	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
 	out := make([]Payment, 0)
+	skipped := 0
 	for _, p := range s.store.data.Payments {
 		vp := viewPayment(p, now)
 		if filterStatus != "" && filterStatus != "ALL" && vp.Status != filterStatus {
 			continue
 		}
+		if filterMethod != "" && filterMethod != "all" && strings.ToLower(vp.Method) != filterMethod {
+			continue
+		}
+		if q != "" {
+			trx := ""
+			if vp.TrxID != nil {
+				trx = *vp.TrxID
+			}
+			ref := ""
+			if vp.ClaimedReference != nil {
+				ref = *vp.ClaimedReference
+			}
+			hay := strings.ToLower(trx + " " + vp.Sender + " " + vp.Amount + " " + vp.Method + " " + vp.DeviceID + " " + ref)
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		if skipped < offset {
+			skipped++
+			continue
+		}
 		out = append(out, vp)
-		if len(out) >= 200 {
+		if len(out) >= limit {
 			break
 		}
 	}
-	s.store.mu.Unlock()
+	return out
+}
+
+func (s *Server) handlePayments(w http.ResponseWriter, r *http.Request) {
+	role, ok := s.requireMerchantOrAdmin(w, r)
+	if !ok {
+		return
+	}
+	limit := 200
+	if lv, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit"))); err == nil && lv > 0 {
+		if lv > 500 {
+			lv = 500
+		}
+		limit = lv
+	}
+	offset := 0
+	if ov, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("offset"))); err == nil && ov > 0 {
+		offset = ov
+	}
+	out := s.filterPayments(
+		r.URL.Query().Get("status"),
+		r.URL.Query().Get("method"),
+		r.URL.Query().Get("q"),
+		limit,
+		offset,
+	)
+	if role == "api" {
+		for i := range out {
+			out[i].RawLog = ""
+		}
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -2458,7 +2893,8 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "METHOD_NOT_ALLOWED"})
 		return
 	}
-	if !s.requireAdmin(w, r) {
+	role, ok := s.requireMerchantOrAdmin(w, r)
+	if !ok {
 		return
 	}
 	if !s.checkRateLimit(w, "verify:"+clientIP(r), 60, 60_000) {
@@ -2467,6 +2903,10 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		TrxID        string          `json:"trx_id"`
 		SenderSuffix string          `json:"sender_suffix"`
+		Method       string          `json:"method"`
+		OrderID      string          `json:"order_id"`
+		Reference    string          `json:"reference"`
+		ExactAmount  bool            `json:"exact_amount"`
 		Amount       json.RawMessage `json:"amount"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -2479,6 +2919,15 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	trx := strings.ToUpper(strings.TrimSpace(body.TrxID))
 	suffix := strings.TrimSpace(body.SenderSuffix)
+	method := strings.ToLower(strings.TrimSpace(body.Method))
+	orderID := strings.TrimSpace(body.OrderID)
+	if orderID == "" {
+		orderID = strings.TrimSpace(body.Reference)
+	}
+	if len(orderID) > 128 {
+		orderID = orderID[:128]
+	}
+
 	if trx == "" && suffix == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"status":  "FAILED",
@@ -2487,12 +2936,20 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if trx == "" && len(suffix) < 4 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status":  "FAILED",
+			"error":   "INVALID_SENDER_SUFFIX",
+			"message": "sender_suffix must be at least 4 characters when trx_id is omitted.",
+		})
+		return
+	}
 	reqMinor, ok := parseAmountToMinor(amountStr)
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"status":  "FAILED",
 			"error":   "INVALID_AMOUNT",
-			"message": "Amount must be a positive number (e.g. \"500.00\").",
+			"message": "Amount must be a positive number with up to 2 decimal places (e.g. \"500.00\").",
 		})
 		return
 	}
@@ -2505,20 +2962,61 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	cutoff := now - paymentWindowMs
 
 	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	if orderID != "" {
+		for _, p := range s.store.data.Payments {
+			if p.ClaimedReference != nil && *p.ClaimedReference == orderID && (strings.ToUpper(p.Status) == "CLAIMED" || strings.ToUpper(p.Status) == "SUCCESS") {
+				vp := viewPayment(p, now)
+				actual := vp.AmountMinor
+				if actual <= 0 {
+					if parsed, ok := parseAmountToMinor(vp.Amount); ok {
+						actual = parsed
+					}
+				}
+				s.store.mu.Unlock()
+				if role == "api" {
+					vp.RawLog = ""
+				}
+				w.Header().Set("X-Idempotent-Replay", "true")
+				over := actual - reqMinor
+				if over < 0 {
+					over = 0
+				}
+				writeJSON(w, http.StatusOK, map[string]interface{}{
+					"status":         "SUCCESS",
+					"replayed":       true,
+					"overpaid_minor": over,
+					"payment":        vp,
+				})
+				return
+			}
+		}
+	}
 
 	if trx != "" {
 		foundTrx := false
 		matchedSuffix := false
 		hasFreshUnused := false
 		hasClaimed := false
+		hasDebit := false
+		hasVoided := false
 		for _, p := range s.store.data.Payments {
+			if method != "" && strings.ToLower(p.Method) != method {
+				continue
+			}
 			if p.TrxID != nil && strings.ToUpper(*p.TrxID) == trx {
 				foundTrx = true
 				if suffixRe == nil || suffixRe.MatchString(p.Sender) {
 					matchedSuffix = true
 				}
 				st := strings.ToUpper(p.Status)
+				if strings.ToUpper(p.Category) == "DEBIT" || st == "RECORDED" {
+					hasDebit = true
+					continue
+				}
+				if st == "VOID" || st == "REFUNDED" {
+					hasVoided = true
+					continue
+				}
 				if st == "UNUSED" && normalizeTimestampMs(p.Timestamp) >= cutoff {
 					hasFreshUnused = true
 				}
@@ -2528,6 +3026,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if foundTrx && !matchedSuffix {
+			s.store.mu.Unlock()
 			writeJSON(w, http.StatusNotFound, map[string]string{
 				"status":  "FAILED",
 				"error":   "REJECT_NOT_FOUND",
@@ -2536,6 +3035,23 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if foundTrx && !hasFreshUnused {
+			s.store.mu.Unlock()
+			if hasDebit {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"status":  "FAILED",
+					"error":   "REJECT_DEBIT",
+					"message": "Outgoing/debit transactions cannot be claimed as incoming payments.",
+				})
+				return
+			}
+			if hasVoided {
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"status":  "FAILED",
+					"error":   "REJECT_VOIDED",
+					"message": "This payment was voided or refunded.",
+				})
+				return
+			}
 			if hasClaimed {
 				writeJSON(w, http.StatusConflict, map[string]string{
 					"status":  "FAILED",
@@ -2555,7 +3071,10 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 	matchIdx := make([]int, 0)
 	for i, p := range s.store.data.Payments {
-		if strings.ToUpper(p.Status) != "UNUSED" {
+		if strings.ToUpper(p.Status) != "UNUSED" || strings.ToUpper(p.Category) == "DEBIT" {
+			continue
+		}
+		if method != "" && strings.ToLower(p.Method) != method {
 			continue
 		}
 		if normalizeTimestampMs(p.Timestamp) < cutoff {
@@ -2571,6 +3090,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(matchIdx) == 0 {
+		s.store.mu.Unlock()
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"status":  "FAILED",
 			"error":   "REJECT_NOT_FOUND",
@@ -2579,6 +3099,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(matchIdx) > 1 {
+		s.store.mu.Unlock()
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"status":  "FAILED",
 			"error":   "REJECT_AMBIGUOUS",
@@ -2595,6 +3116,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if actualMinor < reqMinor {
+		s.store.mu.Unlock()
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"status":  "FAILED",
 			"error":   "REJECT_UNDERPAID",
@@ -2602,14 +3124,42 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if body.ExactAmount && actualMinor != reqMinor {
+		s.store.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status":  "FAILED",
+			"error":   "REJECT_OVERPAID",
+			"message": fmt.Sprintf("Received %s; exact amount %s required.", formatMinor(actualMinor), formatMinor(reqMinor)),
+		})
+		return
+	}
 
 	target.Status = "CLAIMED"
 	target.ClaimedAt = &now
+	if orderID != "" {
+		refCopy := orderID
+		target.ClaimedReference = &refCopy
+	}
+	claimedView := viewPayment(*target, now)
 	s.store.persistLocked()
+	s.store.mu.Unlock()
 
+	// Broadcast live CLAIMED transition to connected dashboard clients
+	s.broadcastUI(map[string]interface{}{
+		"type":      "PAYMENT_DETECTED",
+		"payment":   claimedView,
+		"timestamp": now,
+	})
+
+	respPay := claimedView
+	if role == "api" {
+		respPay.RawLog = ""
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":  "SUCCESS",
-		"payment": viewPayment(*target, now),
+		"status":         "SUCCESS",
+		"replayed":       false,
+		"overpaid_minor": actualMinor - reqMinor,
+		"payment":        respPay,
 	})
 }
 
@@ -2625,11 +3175,12 @@ func (s *Server) handleMethods(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, out)
 	case http.MethodPost:
 		var body struct {
-			Name       string      `json:"name"`
-			Identifier string      `json:"identifier"`
-			Extractors []Extractor `json:"extractors"`
-			WebhookURL string      `json:"webhook_url"`
-			Active     *bool       `json:"active"`
+			Name           string      `json:"name"`
+			Identifier     string      `json:"identifier"`
+			AllowedSenders []string    `json:"allowed_senders"`
+			Extractors     []Extractor `json:"extractors"`
+			WebhookURL     string      `json:"webhook_url"`
+			Active         *bool       `json:"active"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "INVALID_JSON"})
@@ -2673,13 +3224,14 @@ func (s *Server) handleMethods(w http.ResponseWriter, r *http.Request) {
 			active = *body.Active
 		}
 		doc := PaymentMethod{
-			ID:         ident,
-			Name:       name,
-			Identifier: ident,
-			Extractors: cleanExt,
-			WebhookURL: hook,
-			Active:     active,
-			UpdatedAt:  time.Now().UnixMilli(),
+			ID:             ident,
+			Name:           name,
+			Identifier:     ident,
+			AllowedSenders: normalizeSenderList(body.AllowedSenders),
+			Extractors:     cleanExt,
+			WebhookURL:     hook,
+			Active:         active,
+			UpdatedAt:      time.Now().UnixMilli(),
 		}
 		s.store.mu.Lock()
 		updated := false
@@ -2708,12 +3260,23 @@ func (s *Server) handleMethodSubpath(w http.ResponseWriter, r *http.Request) {
 	sub := strings.TrimPrefix(r.URL.Path, "/api/methods/")
 	if sub == "test" && r.Method == http.MethodPost {
 		var body struct {
-			RawText    string      `json:"raw_text"`
-			Extractors []Extractor `json:"extractors"`
+			RawText        string      `json:"raw_text"`
+			SmsSender      string      `json:"sms_sender"`
+			AllowedSenders []string    `json:"allowed_senders"`
+			Extractors     []Extractor `json:"extractors"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "INVALID_JSON"})
 			return
+		}
+		rawText := body.RawText
+		if len(rawText) > maxTestTextLen {
+			rawText = rawText[:maxTestTextLen]
+		}
+		allowed := normalizeSenderList(body.AllowedSenders)
+		senderAllowed := true
+		if strings.TrimSpace(body.SmsSender) != "" {
+			senderAllowed = matchesAllowedSender(body.SmsSender, allowed)
 		}
 		fields := make(map[string]interface{})
 		errorsMap := make(map[string]string)
@@ -2729,7 +3292,7 @@ func (s *Server) handleMethodSubpath(w http.ResponseWriter, r *http.Request) {
 				errorsMap[key] = err.Error()
 				continue
 			}
-			caps := re.FindStringSubmatch(body.RawText)
+			caps := re.FindStringSubmatch(rawText)
 			if ext.GroupIndex >= 0 && ext.GroupIndex < len(caps) && strings.TrimSpace(caps[ext.GroupIndex]) != "" {
 				fields[key] = strings.TrimSpace(caps[ext.GroupIndex])
 				matched++
@@ -2737,11 +3300,16 @@ func (s *Server) handleMethodSubpath(w http.ResponseWriter, r *http.Request) {
 				fields[key] = nil
 			}
 		}
-		preview := extractPayment(body.RawText, "sandbox", PaymentMethod{
-			Identifier: "sandbox",
-			Active:     true,
-			Extractors: body.Extractors,
-		})
+		src := "ussd"
+		if strings.TrimSpace(body.SmsSender) != "" {
+			src = "sms"
+		}
+		preview := extractPayment(rawText, "sandbox", PaymentMethod{
+			Identifier:     "sandbox",
+			AllowedSenders: allowed,
+			Active:         true,
+			Extractors:     body.Extractors,
+		}, src, body.SmsSender, nil)
 		var prevObj interface{}
 		if preview != nil {
 			prevObj = map[string]interface{}{
@@ -2749,6 +3317,7 @@ func (s *Server) handleMethodSubpath(w http.ResponseWriter, r *http.Request) {
 				"trx_id":   preview.TrxID,
 				"sender":   preview.Sender,
 				"category": preview.Category,
+				"status":   preview.Status,
 				"fee":      preview.Fee,
 				"balance":  preview.Balance,
 			}
@@ -2757,6 +3326,7 @@ func (s *Server) handleMethodSubpath(w http.ResponseWriter, r *http.Request) {
 			"fields":                fields,
 			"errors":                errorsMap,
 			"matched_count":         matched,
+			"sender_allowed":        senderAllowed,
 			"would_capture_payment": preview != nil,
 			"preview":               prevObj,
 		})
@@ -2792,16 +3362,19 @@ func (s *Server) handleMethodSubpath(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleScripts(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
-		return
-	}
 	switch r.Method {
 	case http.MethodGet:
+		if _, ok := s.requireMerchantOrAdmin(w, r); !ok {
+			return
+		}
 		s.store.mu.Lock()
 		out := append(make([]UssdScript, 0, len(s.store.data.Scripts)), s.store.data.Scripts...)
 		s.store.mu.Unlock()
 		writeJSON(w, http.StatusOK, out)
 	case http.MethodPost:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		var body struct {
 			ID             string   `json:"id"`
 			MongoID        string   `json:"_id"`
@@ -3005,6 +3578,8 @@ func main() {
 	mux.HandleFunc("/api/trigger", srv.handleTrigger)
 	mux.HandleFunc("/api/executions/", srv.handleExecutionByID)
 	mux.HandleFunc("/api/payments", srv.handlePayments)
+	mux.HandleFunc("/api/payments/export.csv", srv.handlePaymentsExportCSV)
+	mux.HandleFunc("/api/payments/", srv.handlePaymentSubpath)
 	mux.HandleFunc("/api/verify", srv.handleVerify)
 	mux.HandleFunc("/api/methods", srv.handleMethods)
 	mux.HandleFunc("/api/methods/", srv.handleMethodSubpath)

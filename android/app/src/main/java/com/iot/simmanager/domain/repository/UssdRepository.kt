@@ -93,20 +93,65 @@ class UssdRepository @Inject constructor(
 
     suspend fun deliverSms(messages: List<SmsItemDto>): Boolean {
         if (messages.isEmpty()) return true
-        if (messages.size == 1) {
-            val m = messages[0]
-            if (wsClient.sendSms(m.sender, m.body, m.timestamp)) return true
-        } else if (wsClient.sendSmsBatch(messages)) {
+        val cfg = settings.getConfig()
+        val allow = cfg.smsSenderAllowlist
+        val filtered = if (allow.isEmpty()) {
+            messages
+        } else {
+            val allowedLower = allow.map { it.trim().lowercase() }.toSet()
+            messages.filter { msg ->
+                val s = msg.sender.trim().lowercase()
+                s in allowedLower
+            }
+        }
+        if (filtered.isEmpty()) return true
+
+        if (filtered.size == 1) {
+            val m = filtered[0]
+            if (wsClient.sendSms(m.sender, m.body, m.timestamp, m.simSlot)) return true
+        } else if (wsClient.sendSmsBatch(filtered)) {
             return true
         }
-        val cfg = settings.getConfig()
         if (cfg.serverUrl.isBlank()) return false
         return httpClient.postSmsBatch(
             serverUrl = cfg.serverUrl,
             deviceId = cfg.deviceId,
             deviceToken = cfg.deviceToken,
-            messages = messages
+            messages = filtered
         )
+    }
+
+    suspend fun enqueueFailedSms(messages: List<SmsItemDto>) {
+        if (messages.isEmpty()) return
+        val cfg = settings.getConfig()
+        val allow = cfg.smsSenderAllowlist
+        val filtered = if (allow.isEmpty()) {
+            messages
+        } else {
+            val allowedLower = allow.map { it.trim().lowercase() }.toSet()
+            messages.filter { it.sender.trim().lowercase() in allowedLower }
+        }
+        if (filtered.isNotEmpty()) {
+            settings.enqueuePendingSms(filtered)
+        }
+    }
+
+    suspend fun flushPendingSms(): Int {
+        val pending = settings.getPendingSms()
+        if (pending.isEmpty()) return 0
+        val chunks = pending.chunked(25)
+        var sentCount = 0
+        for ((idx, chunk) in chunks.withIndex()) {
+            if (deliverSms(chunk)) {
+                sentCount += chunk.size
+            } else {
+                val leftover = chunks.drop(idx).flatten()
+                settings.setPendingSms(leftover)
+                return sentCount
+            }
+        }
+        settings.setPendingSms(emptyList())
+        return sentCount
     }
 
     suspend fun clearHistory() {

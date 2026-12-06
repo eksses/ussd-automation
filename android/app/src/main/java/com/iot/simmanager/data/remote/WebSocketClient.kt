@@ -109,6 +109,7 @@ class WebSocketClient @Inject constructor(
             .header("X-Device-Id", deviceId)
         if (deviceToken.isNotBlank()) {
             reqBuilder.header("Authorization", "Bearer $deviceToken")
+            reqBuilder.header("X-Device-Token", deviceToken)
         }
 
         AppLogger.i(tag, "Connecting $wsUrl ($deviceId)", localOnly = true)
@@ -225,8 +226,8 @@ class WebSocketClient @Inject constructor(
 
     fun sendUssdResponse(payload: UssdResponsePayload): Boolean = sendRaw(gson.toJson(payload))
     fun sendDeviceInfo(payload: DeviceInfoPayload): Boolean = sendRaw(gson.toJson(payload))
-    fun sendSms(sender: String, body: String, timestamp: Long): Boolean =
-        sendRaw(gson.toJson(SmsSingleWsPayload(sender = sender, body = body, timestamp = timestamp)))
+    fun sendSms(sender: String, body: String, timestamp: Long, simSlot: Int? = null): Boolean =
+        sendRaw(gson.toJson(SmsSingleWsPayload(sender = sender, body = body, timestamp = timestamp, simSlot = simSlot)))
 
     fun sendSmsBatch(messages: List<SmsItemDto>): Boolean {
         if (messages.isEmpty()) return true

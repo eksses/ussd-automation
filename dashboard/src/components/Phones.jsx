@@ -22,10 +22,12 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { api, getPublicServerUrl } from '../lib/api';
-import { buildSetupUri, timeAgo } from '../lib/format';
+import { buildSetupUri, parseCsvList, timeAgo } from '../lib/format';
 import { useStore } from '../store/useStore';
 import { StatusBadge } from './common/StatusBadge';
 import { Sheet } from './common/Sheet';
+import { ConfirmSheet } from './common/ConfirmSheet';
+import { QrSvg } from './common/QrSvg';
 
 const DEFAULT_CFG = {
   transport_mode: 'AUTO',
@@ -46,6 +48,7 @@ const DEFAULT_CFG = {
   step_input_delay_ms: 350,
   tier2_timeout_ms: 35000,
   settling_delay_ms: 600,
+  sms_sender_allowlist: [],
 };
 
 export function Phones() {
@@ -61,9 +64,11 @@ export function Phones() {
 
   const [cfgDevice, setCfgDevice] = useState(null);
   const [cfgForm, setCfgForm] = useState(DEFAULT_CFG);
+  const [allowlistDraft, setAllowlistDraft] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [savingCfg, setSavingCfg] = useState(false);
   const [busyAction, setBusyAction] = useState('');
+  const [confirmRemove, setConfirmRemove] = useState(null);
 
   useEffect(() => {
     if (params.get('pair') === '1') {
@@ -75,10 +80,16 @@ export function Phones() {
   const openConfig = async (device) => {
     setCfgDevice(device);
     setShowAdvanced(false);
-    setCfgForm({ ...DEFAULT_CFG, ...(device.config || {}) });
+    const merged = { ...DEFAULT_CFG, ...(device.config || {}) };
+    setCfgForm(merged);
+    setAllowlistDraft((merged.sms_sender_allowlist || []).join(', '));
     try {
       const res = await api.getDeviceConfig(device.device_id);
-      if (res?.config) setCfgForm({ ...DEFAULT_CFG, ...res.config });
+      if (res?.config) {
+        const fresh = { ...DEFAULT_CFG, ...res.config };
+        setCfgForm(fresh);
+        setAllowlistDraft((fresh.sms_sender_allowlist || []).join(', '));
+      }
     } catch {
       // keep snapshot
     }
@@ -89,7 +100,11 @@ export function Phones() {
     if (!cfgDevice || savingCfg) return;
     setSavingCfg(true);
     try {
-      const res = await api.saveDeviceConfig(cfgDevice.device_id, cfgForm);
+      const payload = {
+        ...cfgForm,
+        sms_sender_allowlist: parseCsvList(allowlistDraft),
+      };
+      const res = await api.saveDeviceConfig(cfgDevice.device_id, payload);
       toast(
         res.delivery === 'websocket' ? 'Config pushed live' : 'Saved (applies on next beat)',
         'success'
@@ -130,8 +145,12 @@ export function Phones() {
     }
   };
 
-  const removeDevice = async (device) => {
-    if (!window.confirm(`Remove "${device.device_id}"?`)) return;
+  const removeDevice = (device) => setConfirmRemove(device);
+
+  const confirmRemoveDevice = async () => {
+    const device = confirmRemove;
+    if (!device) return;
+    setConfirmRemove(null);
     try {
       await api.deleteDevice(device.device_id);
       toast('Removed', 'success');
@@ -353,6 +372,9 @@ export function Phones() {
               className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm outline-none focus:border-slate-900"
             />
           </div>
+          <div className="flex justify-center pt-1">
+            <QrSvg value={setupUri} size={172} />
+          </div>
           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 font-mono text-[11px] text-slate-700 break-all">
             {setupUri}
           </div>
@@ -365,7 +387,7 @@ export function Phones() {
             <span>{copied ? 'Copied' : 'Copy Setup Code'}</span>
           </button>
           <p className="text-[11px] text-slate-400 text-center">
-            Open Android app → Quick Pair / Paste Setup Code
+            Scan QR with phone camera or paste into Android app → Quick Pair
           </p>
         </div>
       </Sheet>
@@ -442,6 +464,19 @@ export function Phones() {
             />
           </div>
 
+          <div>
+            <label className="block text-[11px] font-medium text-slate-500 mb-1">
+              SMS Sender Allowlist (optional, comma-separated)
+            </label>
+            <input
+              type="text"
+              value={allowlistDraft}
+              onChange={(e) => setAllowlistDraft(e.target.value)}
+              placeholder="e.g. bKash, NAGAD (empty = forward all)"
+              className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono outline-none focus:border-slate-900"
+            />
+          </div>
+
           <button
             type="button"
             onClick={() => setShowAdvanced((v) => !v)}
@@ -462,6 +497,7 @@ export function Phones() {
                 ['tier2_timeout_ms', 'Timeout'],
                 ['poll_active_ms', 'Poll Active'],
                 ['poll_idle_ms', 'Poll Idle'],
+                ['poll_deep_ms', 'Poll Deep'],
               ].map(([key, label]) => (
                 <label key={key} className="block">
                   <span className="text-[11px] text-slate-500">{label}</span>
@@ -487,6 +523,19 @@ export function Phones() {
           </button>
         </form>
       </Sheet>
+
+      <ConfirmSheet
+        open={Boolean(confirmRemove)}
+        onClose={() => setConfirmRemove(null)}
+        onConfirm={confirmRemoveDevice}
+        title="Remove Phone"
+        message={
+          confirmRemove
+            ? `Remove "${confirmRemove.device_id}" and disconnect any active WebSocket session?`
+            : ''
+        }
+        confirmLabel="Remove"
+      />
     </div>
   );
 }
