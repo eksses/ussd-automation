@@ -1347,6 +1347,7 @@ class PostgresStore {
       this.pool.query('DELETE FROM epa_device_actions WHERE expires_at <= $1', [nowMs]),
       this.pool.query('DELETE FROM epa_device_logs WHERE timestamp < $1', [nowMs - LOG_RETENTION_MS]),
       this.pool.query('DELETE FROM epa_ussd_logs WHERE timestamp < $1', [nowMs - USSD_LOG_RETENTION_MS]),
+      this.pool.query('DELETE FROM epa_audit_logs WHERE timestamp < $1', [nowMs - LOG_RETENTION_MS]),
     ]);
   }
 

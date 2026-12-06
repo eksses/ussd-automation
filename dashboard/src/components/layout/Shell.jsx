@@ -114,8 +114,8 @@ export function Shell({ children }) {
       {/* Main content column */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Safe-area mobile top bar */}
-        <header className="lg:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 safe-top safe-x">
-          <div className="h-13 px-3.5 flex items-center justify-between">
+        <header className="lg:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 safe-header">
+          <div className="h-[52px] px-3.5 flex items-center justify-between">
             <button
               type="button"
               onClick={() => navigate('/')}
@@ -162,7 +162,7 @@ export function Shell({ children }) {
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-5xl mx-auto px-3.5 sm:px-6 pt-4 lg:pt-6 app-main-pad safe-x">
+        <main className="flex-1 w-full max-w-5xl mx-auto safe-main">
           {children}
         </main>
       </div>
@@ -170,7 +170,7 @@ export function Shell({ children }) {
       {/* Native-app safe-area mobile bottom dock (only 4 clean tabs!) */}
       <nav
         aria-label="Primary"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 safe-bottom safe-x"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 safe-dock"
       >
         <div className="grid grid-cols-4 h-[60px] max-w-lg mx-auto px-1">
           {PRIMARY_NAV.map((item) => {

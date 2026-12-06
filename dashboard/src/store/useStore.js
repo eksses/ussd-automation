@@ -42,6 +42,8 @@ export const useStore = create((set, get) => ({
   loading: false,
   syncing: false,
   linkState: 'idle', // 'ws' | 'poll' | 'offline' | 'idle'
+  lastSyncAt: null,
+  lastSyncError: null,
   meta: { engine: '', version: '', node_version: '', realtime: '', storage: '' },
   credentials: {
     apiKey: null,
@@ -56,6 +58,7 @@ export const useStore = create((set, get) => ({
   ussdLogs: [],
   smsLogs: [],
   deviceLogs: [],
+  auditLogs: [],
   toasts: [],
 
   toast: (message, tone = 'info') => {
@@ -90,6 +93,9 @@ export const useStore = create((set, get) => ({
       ussdLogs: [],
       smsLogs: [],
       deviceLogs: [],
+      auditLogs: [],
+      lastSyncAt: null,
+      lastSyncError: null,
     });
   },
 
@@ -98,9 +104,12 @@ export const useStore = create((set, get) => ({
     if (!silent) set({ syncing: true });
     try {
       const data = await api.sync();
-      set({
+      set((s) => ({
         syncing: false,
         loading: false,
+        lastSyncAt: Date.now(),
+        lastSyncError: null,
+        linkState: s.linkState === 'offline' ? (data.realtime === 'polling' ? 'poll' : 'ws') : s.linkState,
         meta: {
           engine: data.engine || '',
           version: data.version || '',
@@ -108,7 +117,7 @@ export const useStore = create((set, get) => ({
           realtime: data.realtime || 'polling',
           storage: data.storage || '',
         },
-        credentials: data.credentials || get().credentials,
+        credentials: data.credentials || s.credentials,
         devices: Array.isArray(data.devices) ? data.devices : [],
         payments: Array.isArray(data.payments) ? data.payments : [],
         scripts: Array.isArray(data.scripts) ? data.scripts : [],
@@ -116,10 +125,16 @@ export const useStore = create((set, get) => ({
         ussdLogs: Array.isArray(data.ussd_logs) ? data.ussd_logs : [],
         smsLogs: Array.isArray(data.sms_logs) ? data.sms_logs : [],
         deviceLogs: Array.isArray(data.device_logs) ? data.device_logs : [],
-      });
+        auditLogs: Array.isArray(data.audit_logs) ? data.audit_logs : s.auditLogs,
+      }));
       return data;
     } catch (err) {
-      set({ syncing: false, loading: false, linkState: 'offline' });
+      set({
+        syncing: false,
+        loading: false,
+        linkState: 'offline',
+        lastSyncError: err.message || 'Sync failed',
+      });
       if (!silent && err.status !== 401) {
         get().toast(err.message || 'Sync failed', 'error');
       }
@@ -322,6 +337,13 @@ export const useStore = create((set, get) => ({
           timestamp: msg.timestamp || Date.now(),
         };
         set((s) => ({ deviceLogs: [entry, ...s.deviceLogs].slice(0, 200) }));
+        break;
+      }
+      case 'API_HIT': {
+        if (!msg.hit || !msg.hit.id) return;
+        set((s) => ({
+          auditLogs: [msg.hit, ...s.auditLogs.filter((a) => a.id !== msg.hit.id)].slice(0, 200),
+        }));
         break;
       }
       default:

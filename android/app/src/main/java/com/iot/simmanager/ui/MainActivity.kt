@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,8 +33,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BatteryStd
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
@@ -42,6 +46,7 @@ import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SimCard
 import androidx.compose.material.icons.rounded.Sms
@@ -55,6 +60,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -76,6 +82,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,8 +95,10 @@ import androidx.lifecycle.lifecycleScope
 import com.iot.simmanager.data.local.SettingsManager
 import com.iot.simmanager.data.local.UssdResultDao
 import com.iot.simmanager.data.local.UssdResultEntity
+import com.iot.simmanager.data.remote.GatewayUrlResolver
 import com.iot.simmanager.data.remote.HttpGatewayClient
 import com.iot.simmanager.service.BackgroundUssdService
+import com.iot.simmanager.utils.AppLogger
 import com.iot.simmanager.utils.DeviceTelemetry
 import com.iot.simmanager.utils.SetupLinkData
 import dagger.hilt.android.AndroidEntryPoint
@@ -225,12 +234,16 @@ private fun HomeScreen(
     val isOnline by BackgroundUssdService.isOnline.collectAsState()
     val isPaused by BackgroundUssdService.isPaused.collectAsState()
     val activeTransport by BackgroundUssdService.activeTransport.collectAsState()
+    val statusText by BackgroundUssdService.statusText.collectAsState()
+    val diagnostics by BackgroundUssdService.diagnostics.collectAsState()
+    val appLogs by AppLogger.logs.collectAsState()
     val recentResults by ussdResultDao.getRecentResults().collectAsState(initial = emptyList())
 
     var perms by remember { mutableStateOf(PermissionsHelper.snapshot(context)) }
     var sims by remember { mutableStateOf(DeviceTelemetry.collectSims(context)) }
     var battery by remember { mutableStateOf(DeviceTelemetry.readBatterySnapshot(context)) }
     var showChecklist by remember { mutableStateOf(false) }
+    var showLogs by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
 
     val refreshHw = {
@@ -256,15 +269,28 @@ private fun HomeScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
+    val hasDiagError = isRunning && !isOnline && diagnostics.lastError != null
+    LaunchedEffect(hasDiagError) {
+        if (hasDiagError) showLogs = true
+    }
+    val isAuthError = diagnostics.state == "auth_error"
     val statusColor = when {
         isOnline && !isPaused -> Emerald
+        isRunning && (isAuthError || diagnostics.state == "error") -> Rose
         isRunning -> Amber
         else -> SubtleInk
     }
     val statusLabel = when {
         isPaused && isRunning -> "Paused"
         isOnline -> if (activeTransport == "http") "Online · Poll" else "Online · WS"
-        isRunning -> "Connecting"
+        isRunning && isAuthError ->
+            diagnostics.lastHttpCode?.let { "Auth Rejected ($it)" } ?: "Auth Rejected"
+        isRunning && diagnostics.state == "error" ->
+            diagnostics.lastHttpCode?.let { "Server Error (HTTP $it)" } ?: "Connection Failed"
+        isRunning && diagnostics.state == "reconnecting" ->
+            "Reconnecting (#${diagnostics.consecutiveErrors.coerceAtLeast(1)})"
+        isRunning && statusText.isNotBlank() && statusText != "Stopped" -> statusText
+        isRunning -> "Connecting…"
         else -> "Stopped"
     }
 
@@ -344,6 +370,106 @@ private fun HomeScreen(
                         }
                         Spacer(Modifier.height(10.dp))
                         Text(statusLabel, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = PrimaryInk)
+
+                        val displayUrl = diagnostics.targetUrl.ifBlank {
+                            config?.serverUrl?.let { GatewayUrlResolver.toHttpBase(it) ?: it }.orEmpty()
+                        }
+                        if (displayUrl.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                displayUrl,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = SubtleInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        if (isRunning && (diagnostics.lastEndpoint.isNotBlank() || diagnostics.attemptCount > 0)) {
+                            val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+                            val codePart = diagnostics.lastHttpCode?.let { "HTTP $it" } ?: "—"
+                            val latPart = diagnostics.lastLatencyMs?.let { "${it}ms" }
+                            val okPart = diagnostics.lastSuccessAtMs?.let { "OK ${timeFmt.format(Date(it))}" }
+                            val metaLine = listOfNotNull(
+                                diagnostics.lastEndpoint.takeIf { it.isNotBlank() },
+                                codePart,
+                                latPart,
+                                if (diagnostics.attemptCount > 0) "#${diagnostics.attemptCount}" else null,
+                                okPart
+                            ).joinToString(" · ")
+                            Spacer(Modifier.height(6.dp))
+                            Surface(
+                                color = PageBg,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    metaLine,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = SubtleInk,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+
+                        if (hasDiagError) {
+                            Spacer(Modifier.height(8.dp))
+                            Surface(
+                                color = Color(0xFFFEF2F2),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(
+                                        diagnostics.lastError.orEmpty(),
+                                        fontSize = 12.sp,
+                                        color = Rose,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    if (!diagnostics.tokenConfigured && isAuthError) {
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            "Device Token is empty — open Setup and paste your server DEVICE_TOKEN.",
+                                            fontSize = 11.sp,
+                                            color = Color(0xFF991B1B)
+                                        )
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = { BackgroundUssdService.retryNow(context) },
+                                            shape = RoundedCornerShape(8.dp),
+                                            border = BorderStroke(1.dp, Color(0xFFFCA5A5)),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                            modifier = Modifier.weight(1f).height(38.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Refresh, null, tint = Rose, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Retry", fontSize = 12.sp, color = Rose)
+                                        }
+                                        OutlinedButton(
+                                            onClick = onOpenSettings,
+                                            shape = RoundedCornerShape(8.dp),
+                                            border = BorderStroke(1.dp, Color(0xFFFCA5A5)),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                            modifier = Modifier.weight(1f).height(38.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Settings, null, tint = Rose, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Setup", fontSize = 12.sp, color = Rose)
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         if (config?.serverUrl.isNullOrBlank()) {
                             Spacer(Modifier.height(12.dp))
@@ -519,6 +645,107 @@ private fun HomeScreen(
                                 }
                                 CheckRow(Icons.Rounded.LockOpen, "No lock PIN", perms.lockScreenOpen) {
                                     PermissionsHelper.openSecuritySettings(context)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Expandable Live Connection Logs (auto-expands when an error occurs)
+            item {
+                Surface(
+                    color = CardBg,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showLogs = !showLogs },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Rounded.BugReport,
+                                contentDescription = null,
+                                tint = if (hasDiagError) Rose else SubtleInk,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Connection Logs (${appLogs.size})",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PrimaryInk,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (appLogs.isNotEmpty() && showLogs) {
+                                Text(
+                                    "Copy",
+                                    fontSize = 11.sp,
+                                    color = SubtleInk,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clickable {
+                                            val dump = appLogs.takeLast(80)
+                                                .joinToString("\n") { it.formatted() }
+                                            clipboard.setText(AnnotatedString(dump))
+                                            feedback = "Logs copied"
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                                Text(
+                                    "Clear",
+                                    fontSize = 11.sp,
+                                    color = SubtleInk,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clickable { AppLogger.clear() }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                            Icon(
+                                if (showLogs) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = SubtleInk,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        if (showLogs) {
+                            Spacer(Modifier.height(8.dp))
+                            if (appLogs.isEmpty()) {
+                                Text(
+                                    "No log events yet. Tap Start to inspect requests.",
+                                    fontSize = 11.sp,
+                                    color = SubtleInk
+                                )
+                            } else {
+                                Surface(
+                                    color = Color(0xFF0F172A),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        appLogs.takeLast(30).asReversed().forEach { line ->
+                                            val lineColor = when (line.level) {
+                                                "E" -> Color(0xFFFCA5A5)
+                                                "W" -> Color(0xFFFDE68A)
+                                                else -> Color(0xFFE2E8F0)
+                                            }
+                                            Text(
+                                                line.formatted(),
+                                                fontSize = 10.sp,
+                                                lineHeight = 14.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = lineColor
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

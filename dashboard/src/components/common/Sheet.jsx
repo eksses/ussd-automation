@@ -20,13 +20,13 @@ export function Sheet({ open, onClose, title, icon: Icon, children, maxWidth = '
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/40 backdrop-blur-[2px] animate-fade sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/40 backdrop-blur-[2px] animate-fade safe-sheet-backdrop sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose?.();
       }}
     >
       <div
-        className={`w-full ${maxWidth} bg-white rounded-t-3xl sm:rounded-2xl border-t sm:border border-slate-200 shadow-2xl max-h-[90dvh] flex flex-col animate-sheet overflow-hidden`}
+        className={`w-full ${maxWidth} bg-white rounded-t-3xl sm:rounded-2xl border-t sm:border border-slate-200 shadow-2xl max-h-full sm:max-h-[90dvh] flex flex-col animate-sheet overflow-hidden`}
       >
         {/* Mobile grab handle */}
         <div className="sm:hidden flex justify-center pt-2.5 pb-0.5">
@@ -52,7 +52,7 @@ export function Sheet({ open, onClose, title, icon: Icon, children, maxWidth = '
           </button>
         </div>
 
-        <div className="px-5 py-4 overflow-y-auto safe-bottom">{children}</div>
+        <div className="overflow-y-auto overscroll-contain safe-sheet-body">{children}</div>
       </div>
     </div>
   );

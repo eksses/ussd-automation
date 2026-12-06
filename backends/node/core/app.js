@@ -343,6 +343,124 @@ function createApp({
 
   app.use(express.json({ limit: '256kb' }));
 
+  const lastThrottledHit = new Map();
+  const SKIP_OK_PATHS = new Set([
+    '/api/sync',
+    '/api/audit',
+    '/api/hits',
+    '/api/logs',
+    '/api/devices',
+    '/api/payments',
+    '/api/scripts',
+    '/api/methods',
+    '/api/credentials',
+    '/api/ussd/history',
+  ]);
+
+  function shouldRecordHttpHit(fullPath, req, status, body) {
+    if (req.method === 'OPTIONS') return false;
+    if (fullPath !== '/api' && !fullPath.startsWith('/api/')) return false;
+    if (status >= 400) return true;
+    if (req.method === 'GET' && SKIP_OK_PATHS.has(fullPath)) return false;
+    const now = Date.now();
+    if (lastThrottledHit.size > 1000) lastThrottledHit.clear();
+    if (req.method === 'GET' && fullPath === '/api/ussd/pending') {
+      if (Array.isArray(body) && body.length > 0) return true;
+      const key = `poll:${req.deviceId || getClientIp(req)}`;
+      if (now - (lastThrottledHit.get(key) || 0) < 60_000) return false;
+      lastThrottledHit.set(key, now);
+      return true;
+    }
+    if (req.method === 'GET' && fullPath === '/api/health') {
+      const key = `health:${getClientIp(req)}`;
+      if (now - (lastThrottledHit.get(key) || 0) < 60_000) return false;
+      lastThrottledHit.set(key, now);
+      return true;
+    }
+    return true;
+  }
+
+  // Persistent API & device request hit logger (works across serverless cold starts)
+  app.use((req, res, next) => {
+    const fullPath = req.path || '';
+    if (fullPath !== '/api' && !fullPath.startsWith('/api/')) return next();
+    const startedAt = Date.now();
+    const origJson = res.json.bind(res);
+    let logged = false;
+
+    const persistHit = async (status, body) => {
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const isDevicePath =
+        fullPath.startsWith('/api/device/') ||
+        fullPath === '/api/ussd/pending' ||
+        fullPath === '/api/ussd/response';
+      const headerDevId = sanitizeDeviceId(req.headers['x-device-id'] || '');
+      const actor = req.deviceId || req.user?.sub || headerDevId || 'anon';
+      const role = req.user?.role || (req.deviceId || isDevicePath ? 'device' : 'public');
+      const errCode =
+        status >= 400 && body && typeof body === 'object' && typeof body.error === 'string'
+          ? body.error
+          : '';
+      const extra =
+        fullPath === '/api/ussd/pending' && Array.isArray(body) && body.length > 0
+          ? `${body.length} cmd${body.length === 1 ? '' : 's'}`
+          : fullPath === '/api/device/sms' && body && typeof body.inserted === 'number'
+          ? `+${body.inserted} sms`
+          : '';
+      const detail = [`${status}`, `${durationMs}ms`, errCode, extra].filter(Boolean).join(' · ');
+      const target = `${req.method} ${fullPath}`;
+      const ip = getClientIp(req);
+
+      if (process.env.NODE_ENV !== 'test') {
+        const line = `[EPA HTTP] ${target} ${detail} actor=${actor}`;
+        if (status >= 500) console.error(line);
+        else if (status >= 400) console.warn(line);
+        else if (process.env.VERCEL_ENV || process.env.EPA_LOG_HTTP === '1') console.info(line);
+      }
+
+      if (getConfiguredStorageKind({ isServerless }) === 'unconfigured') return;
+      try {
+        const store = await getStore();
+        if (!store || typeof store.addAuditLog !== 'function') return;
+        const entry = await store.addAuditLog({
+          actor,
+          role,
+          action: status >= 400 ? 'http.error' : 'http.hit',
+          target,
+          detail,
+          ip,
+        });
+        broadcastToUi({ type: 'API_HIT', hit: entry, timestamp: entry.timestamp });
+      } catch {
+        // Never fail API response due to hit logging
+      }
+    };
+
+    res.json = (body) => {
+      if (logged) return origJson(body);
+      logged = true;
+      const status = res.statusCode || 200;
+      if (!shouldRecordHttpHit(fullPath, req, status, body)) {
+        return origJson(body);
+      }
+      if (isServerless && getConfiguredStorageKind({ isServerless }) !== 'unconfigured') {
+        let timer;
+        const guard = new Promise((resolve) => {
+          timer = setTimeout(resolve, 400);
+          if (typeof timer.unref === 'function') timer.unref();
+        });
+        Promise.race([persistHit(status, body), guard]).finally(() => {
+          clearTimeout(timer);
+          if (!res.headersSent) origJson(body);
+        });
+        return res;
+      }
+      persistHit(status, body).catch(() => {});
+      return origJson(body);
+    };
+    next();
+  });
+
   const loginLimit = createRateLimitMiddleware(limiter, { scope: 'login', limit: 15, windowMs: 60_000 });
   const verifyLimit = createRateLimitMiddleware(limiter, { scope: 'verify', limit: 60, windowMs: 60_000 });
   const triggerLimit = createRateLimitMiddleware(limiter, { scope: 'trigger', limit: 40, windowMs: 60_000 });
@@ -448,6 +566,23 @@ function createApp({
   });
 
   // ---- Device HTTP Protocol (Vercel serverless + fallback) ----
+  app.get(
+    '/api/device/ping',
+    authenticateDevice,
+    deviceLimit,
+    withStore(async (req, res, store) => {
+      res.json({
+        ok: true,
+        device_id: req.deviceId,
+        engine,
+        version: ENGINE_VERSION,
+        realtime,
+        storage: store.kind,
+        server_time: Date.now(),
+      });
+    })
+  );
+
   app.post(
     '/api/device/heartbeat',
     authenticateDevice,
@@ -614,7 +749,7 @@ function createApp({
     authenticateAdmin,
     withStore(async (req, res, store) => {
       await store.expireStaleCommands();
-      const [devices, payments, scripts, methods, ussdLogs, smsLogs, deviceLogs] =
+      const [devices, payments, scripts, methods, ussdLogs, smsLogs, deviceLogs, auditLogs] =
         await Promise.all([
           store.listDevices(isWsDeviceConnected),
           store.listPayments({ limit: 200 }),
@@ -623,6 +758,7 @@ function createApp({
           store.listUssdHistory(200),
           store.listSms(100),
           store.listDeviceLogs(200),
+          typeof store.listAuditLogs === 'function' ? store.listAuditLogs(120) : Promise.resolve([]),
         ]);
       res.json({
         server_time: Date.now(),
@@ -638,6 +774,7 @@ function createApp({
         ussd_logs: ussdLogs,
         sms_logs: smsLogs,
         device_logs: deviceLogs,
+        audit_logs: auditLogs,
         credentials: credentialsSnapshot(),
       });
     })
@@ -770,6 +907,30 @@ function createApp({
     withStore(async (req, res, store) => {
       const limit = clampInt(req.query.limit, 100, 1, 500);
       res.json(await store.listAuditLogs(limit));
+    })
+  );
+
+  app.get(
+    '/api/hits',
+    authenticateAdmin,
+    withStore(async (req, res, store) => {
+      const limit = clampInt(req.query.limit, 120, 1, 500);
+      const scope = String(req.query.scope || 'all').toLowerCase();
+      const rows = await store.listAuditLogs(Math.min(500, limit * 2));
+      const filtered = rows.filter((r) => {
+        if (r.action !== 'http.hit' && r.action !== 'http.error') return false;
+        if (scope === 'errors') return r.action === 'http.error';
+        if (scope === 'device') {
+          return (
+            r.role === 'device' ||
+            String(r.target || '').includes('/api/device/') ||
+            String(r.target || '').includes('/api/ussd/pending') ||
+            String(r.target || '').includes('/api/ussd/response')
+          );
+        }
+        return true;
+      });
+      res.json(filtered.slice(0, limit));
     })
   );
 

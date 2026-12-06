@@ -31,6 +31,7 @@ import com.iot.simmanager.accessibility.AccessibilityStateManager
 import com.iot.simmanager.accessibility.ActiveUssdSession
 import com.iot.simmanager.data.local.GatewayConfig
 import com.iot.simmanager.data.local.SettingsManager
+import com.iot.simmanager.data.remote.GatewayHttpException
 import com.iot.simmanager.data.remote.GatewayUrlResolver
 import com.iot.simmanager.data.remote.HttpGatewayClient
 import com.iot.simmanager.data.remote.WebSocketClient
@@ -77,6 +78,22 @@ import javax.inject.Inject
  * - Remote configuration & remote actions via WebSocket AND HTTP heartbeat piggyback.
  * - Instant reconnect via `ConnectivityManager.NetworkCallback`.
  */
+data class ConnectionDiagnostics(
+    val state: String = "stopped", // stopped | connecting | online | paused | auth_error | error | reconnecting
+    val targetUrl: String = "",
+    val transport: String = "offline",
+    val lastEndpoint: String = "",
+    val lastHttpCode: Int? = null,
+    val lastLatencyMs: Long? = null,
+    val lastSuccessAtMs: Long? = null,
+    val lastAttemptAtMs: Long? = null,
+    val lastError: String? = null,
+    val attemptCount: Int = 0,
+    val consecutiveErrors: Int = 0,
+    val tokenConfigured: Boolean = false,
+    val nextRetryAtMs: Long? = null
+)
+
 @AndroidEntryPoint
 class BackgroundUssdService : Service() {
 
@@ -149,6 +166,13 @@ class BackgroundUssdService : Service() {
                 serviceScope.launch { performWakeAndHome() }
                 return START_STICKY
             }
+            ACTION_RETRY_NOW -> {
+                serviceScope.launch {
+                    AppLogger.i(tag, "Manual retry requested", localOnly = true)
+                    configureAndStartTransport()
+                }
+                return START_STICKY
+            }
             else -> {
                 serviceScope.launch {
                     settingsManager.setServiceEnabled(true)
@@ -179,6 +203,7 @@ class BackgroundUssdService : Service() {
         _isOnline.value = false
         _isPaused.value = false
         _statusText.value = "Stopped"
+        _diagnostics.value = ConnectionDiagnostics(state = "stopped")
         super.onDestroy()
     }
 
@@ -242,16 +267,48 @@ class BackgroundUssdService : Service() {
         updateRemoteLogger(cfg)
         syncChargeWakeLock(cfg)
 
-        if (cfg.serverUrl.isBlank() || GatewayUrlResolver.toHttpBase(cfg.serverUrl) == null) {
+        val resolvedBase = GatewayUrlResolver.toHttpBase(cfg.serverUrl)
+        if (cfg.serverUrl.isBlank() || resolvedBase == null) {
             _isOnline.value = false
             _activeTransport.value = "offline"
-            _statusText.value = "No server URL"
+            _statusText.value = "Invalid server URL"
+            _diagnostics.value = ConnectionDiagnostics(
+                state = "error",
+                targetUrl = cfg.serverUrl.trim(),
+                lastError = "Server URL is missing or invalid",
+                tokenConfigured = cfg.deviceToken.isNotBlank()
+            )
+            AppLogger.e(tag, "Cannot start: invalid server URL '${cfg.serverUrl.trim()}'", localOnly = true)
             updateNotification("EPA · Setup needed")
+            return
+        }
+
+        if (GatewayUrlResolver.isVercelConsoleUrl(cfg.serverUrl)) {
+            _isOnline.value = false
+            _activeTransport.value = "offline"
+            _statusText.value = "Wrong URL (vercel.com)"
+            _diagnostics.value = ConnectionDiagnostics(
+                state = "error",
+                targetUrl = resolvedBase,
+                lastError = "Use your https://<app>.vercel.app URL, not vercel.com console",
+                tokenConfigured = cfg.deviceToken.isNotBlank()
+            )
+            AppLogger.e(tag, "Blocked vercel.com console URL — enter *.vercel.app URL", localOnly = true)
+            updateNotification("EPA · Check URL")
             return
         }
 
         val resolvedMode = resolveTransportMode(cfg)
         _activeTransport.value = resolvedMode
+        _diagnostics.value = ConnectionDiagnostics(
+            state = "connecting",
+            targetUrl = resolvedBase,
+            transport = resolvedMode,
+            lastAttemptAtMs = System.currentTimeMillis(),
+            tokenConfigured = cfg.deviceToken.isNotBlank()
+        )
+        val tokHint = if (cfg.deviceToken.isNotBlank()) "token=set" else "token=EMPTY"
+        AppLogger.i(tag, "Starting mode=$resolvedMode url=$resolvedBase id=${cfg.deviceId} $tokHint", localOnly = true)
 
         if (resolvedMode == "http") {
             startHttpPollingMode(cfg)
@@ -368,10 +425,24 @@ class BackgroundUssdService : Service() {
         wsClient.setOnOpenCallback {
             serviceScope.launch {
                 val latest = settingsManager.getConfig()
+                val now = System.currentTimeMillis()
                 _isOnline.value = true
                 _isPaused.value = latest.paused
                 _activeTransport.value = "websocket"
                 _statusText.value = if (latest.paused) "Paused" else "Online"
+                _diagnostics.value = _diagnostics.value.copy(
+                    state = if (latest.paused) "paused" else "online",
+                    transport = "websocket",
+                    lastEndpoint = "WS /ws",
+                    lastHttpCode = 101,
+                    lastSuccessAtMs = now,
+                    lastAttemptAtMs = now,
+                    lastError = null,
+                    consecutiveErrors = 0,
+                    nextRetryAtMs = null,
+                    tokenConfigured = latest.deviceToken.isNotBlank()
+                )
+                AppLogger.i(tag, "WS /ws connected (id=${latest.deviceId})", localOnly = true)
                 updateNotification(if (latest.paused) "EPA · Paused" else "EPA · Online")
                 val info = DeviceTelemetry.buildDeviceInfo(
                     applicationContext,
@@ -417,13 +488,25 @@ class BackgroundUssdService : Service() {
 
         transportJob = serviceScope.launch {
             wsClient.failureCount.collect { fails ->
-                if (!wsClient.isConnected.value) {
+                if (fails > 0 && !wsClient.isConnected.value) {
+                    val wsErr = wsClient.lastError.value ?: "WebSocket disconnected"
+                    val isAuthErr = wsErr.contains("401") || wsErr.contains("403")
                     _isOnline.value = false
-                    _statusText.value = "Reconnecting"
-                    updateNotification("EPA · Offline")
+                    _statusText.value = if (isAuthErr) "Auth rejected" else "WS retry #$fails"
+                    _diagnostics.value = _diagnostics.value.copy(
+                        state = if (isAuthErr) "auth_error" else "reconnecting",
+                        transport = "websocket",
+                        lastEndpoint = "WS /ws",
+                        lastAttemptAtMs = System.currentTimeMillis(),
+                        lastError = wsErr,
+                        attemptCount = _diagnostics.value.attemptCount + 1,
+                        consecutiveErrors = fails
+                    )
+                    AppLogger.w(tag, "WS err #$fails: $wsErr", localOnly = true)
+                    updateNotification(if (isAuthErr) "EPA · Auth error" else "EPA · Offline")
                 }
                 if (cfg.transportMode.equals("AUTO", ignoreCase = true) && fails >= 3) {
-                    AppLogger.w(tag, "Switching to HTTP poll", localOnly = true)
+                    AppLogger.w(tag, "Switching to HTTP poll after $fails WS failures", localOnly = true)
                     wsClient.disconnect()
                     _activeTransport.value = "http"
                     startHttpPollingMode(settingsManager.getConfig())
@@ -437,7 +520,14 @@ class BackgroundUssdService : Service() {
         heartbeatJob?.cancel()
         transportJob?.cancel()
 
+        val initialBase = GatewayUrlResolver.toHttpBase(initialCfg.serverUrl) ?: initialCfg.serverUrl
         _statusText.value = "Connecting"
+        _diagnostics.value = _diagnostics.value.copy(
+            state = "connecting",
+            targetUrl = initialBase,
+            transport = "http",
+            tokenConfigured = initialCfg.deviceToken.isNotBlank()
+        )
         updateNotification("EPA · Connecting")
 
         transportJob = serviceScope.launch {
@@ -445,9 +535,11 @@ class BackgroundUssdService : Service() {
             var lastSmsSyncMs = 0L
             var lastWsReprobeMs = System.currentTimeMillis()
             var consecutiveErrors = 0
+            var announcedOnline = false
 
             while (isActive) {
                 val cfg = settingsManager.getConfig()
+                val baseUrl = GatewayUrlResolver.toHttpBase(cfg.serverUrl) ?: cfg.serverUrl.trim()
                 syncChargeWakeLock(cfg)
                 val now = System.currentTimeMillis()
 
@@ -474,9 +566,27 @@ class BackgroundUssdService : Service() {
                         configVersion = cfg.configVersion,
                         includeSims = lastHeartbeatMs == 0L
                     )
+                    val hbStart = System.currentTimeMillis()
                     val hb = httpClient.sendHeartbeat(cfg.serverUrl, cfg.deviceId, cfg.deviceToken, info)
+                    val hbMs = (System.currentTimeMillis() - hbStart).coerceAtLeast(0L)
                     hb.onSuccess { resp ->
-                        lastHeartbeatMs = now
+                        val wasFirst = lastHeartbeatMs == 0L
+                        lastHeartbeatMs = System.currentTimeMillis()
+                        _diagnostics.value = _diagnostics.value.copy(
+                            targetUrl = baseUrl,
+                            transport = "http",
+                            lastEndpoint = "POST /api/device/heartbeat",
+                            lastHttpCode = 200,
+                            lastLatencyMs = hbMs,
+                            lastSuccessAtMs = lastHeartbeatMs,
+                            lastAttemptAtMs = lastHeartbeatMs,
+                            lastError = null,
+                            attemptCount = _diagnostics.value.attemptCount + 1,
+                            tokenConfigured = cfg.deviceToken.isNotBlank()
+                        )
+                        if (wasFirst) {
+                            AppLogger.i(tag, "POST /api/device/heartbeat → 200 (${hbMs}ms)", localOnly = true)
+                        }
                         resp.config?.let { handleRemoteConfig(it) }
                         resp.actions.orEmpty().forEach { act ->
                             if (act.action.isNotBlank()) handleRemoteAction(act.action)
@@ -487,27 +597,93 @@ class BackgroundUssdService : Service() {
                             syncRecentSms(forceLookbackMinutes = null)
                             lastSmsSyncMs = now
                         }
+                    }.onFailure { err ->
+                        val ge = err as? GatewayHttpException
+                        val code = ge?.httpCode
+                        val msg = err.message ?: "Heartbeat failed"
+                        val isAuth = code == 401 || code == 403
+                        _diagnostics.value = _diagnostics.value.copy(
+                            state = if (isAuth) "auth_error" else "error",
+                            targetUrl = baseUrl,
+                            transport = "http",
+                            lastEndpoint = "POST /api/device/heartbeat",
+                            lastHttpCode = code,
+                            lastLatencyMs = hbMs,
+                            lastAttemptAtMs = System.currentTimeMillis(),
+                            lastError = msg,
+                            attemptCount = _diagnostics.value.attemptCount + 1,
+                            tokenConfigured = cfg.deviceToken.isNotBlank()
+                        )
+                        AppLogger.e(tag, "POST /api/device/heartbeat failed (${hbMs}ms): $msg", localOnly = true)
                     }
                 }
 
                 val latest = settingsManager.getConfig()
                 _isPaused.value = latest.paused
+                val pollStart = System.currentTimeMillis()
                 val poll = httpClient.pollPendingCommands(latest.serverUrl, latest.deviceId, latest.deviceToken)
+                val pollMs = (System.currentTimeMillis() - pollStart).coerceAtLeast(0L)
                 poll.onSuccess { tasks ->
+                    val finishedAt = System.currentTimeMillis()
                     consecutiveErrors = 0
                     _isOnline.value = true
                     _statusText.value = if (latest.paused) "Paused" else "Online"
+                    _diagnostics.value = _diagnostics.value.copy(
+                        state = if (latest.paused) "paused" else "online",
+                        targetUrl = baseUrl,
+                        transport = "http",
+                        lastEndpoint = "GET /api/ussd/pending",
+                        lastHttpCode = 200,
+                        lastLatencyMs = pollMs,
+                        lastSuccessAtMs = finishedAt,
+                        lastAttemptAtMs = finishedAt,
+                        lastError = null,
+                        attemptCount = _diagnostics.value.attemptCount + 1,
+                        consecutiveErrors = 0,
+                        nextRetryAtMs = null,
+                        tokenConfigured = latest.deviceToken.isNotBlank()
+                    )
+                    if (!announcedOnline) {
+                        announcedOnline = true
+                        AppLogger.i(tag, "Online via HTTP poll (${pollMs}ms) → $baseUrl", localOnly = true)
+                    }
                     updateNotification(if (latest.paused) "EPA · Paused" else "EPA · Online")
                     if (tasks.isNotEmpty()) {
-                        lastActivityAtMs = System.currentTimeMillis()
+                        AppLogger.i(tag, "Claimed ${tasks.size} USSD task(s) (${pollMs}ms)", localOnly = true)
+                        lastActivityAtMs = finishedAt
                         for (t in tasks) enqueueCommandSafely(t)
                     }
                 }.onFailure { err ->
+                    announcedOnline = false
                     consecutiveErrors++
+                    val ge = err as? GatewayHttpException
+                    val code = ge?.httpCode
+                    val msg = err.message ?: "Poll failed"
+                    val isAuth = code == 401 || code == 403
+                    val retryDelay = (4_000L * consecutiveErrors.coerceAtMost(6))
+                    val failedAt = System.currentTimeMillis()
                     _isOnline.value = false
-                    _statusText.value = "Offline"
-                    updateNotification("EPA · Offline")
-                    AppLogger.w(tag, "Poll err #$consecutiveErrors: ${err.message}", localOnly = true)
+                    _statusText.value = when {
+                        isAuth -> "Auth rejected ($code)"
+                        code != null -> "HTTP $code"
+                        else -> "Unreachable"
+                    }
+                    _diagnostics.value = _diagnostics.value.copy(
+                        state = if (isAuth) "auth_error" else "error",
+                        targetUrl = baseUrl,
+                        transport = "http",
+                        lastEndpoint = "GET /api/ussd/pending",
+                        lastHttpCode = code,
+                        lastLatencyMs = pollMs,
+                        lastAttemptAtMs = failedAt,
+                        lastError = msg,
+                        attemptCount = _diagnostics.value.attemptCount + 1,
+                        consecutiveErrors = consecutiveErrors,
+                        nextRetryAtMs = failedAt + retryDelay,
+                        tokenConfigured = latest.deviceToken.isNotBlank()
+                    )
+                    updateNotification(if (isAuth) "EPA · Auth error ($code)" else "EPA · Offline")
+                    AppLogger.w(tag, "GET /api/ussd/pending err #$consecutiveErrors (${pollMs}ms): $msg", localOnly = true)
                 }
 
                 val delayMs = if (consecutiveErrors > 0) {
@@ -922,6 +1098,7 @@ class BackgroundUssdService : Service() {
         const val ACTION_STOP = "com.iot.simmanager.ACTION_STOP"
         const val ACTION_SYNC_SMS = "com.iot.simmanager.ACTION_SYNC_SMS"
         const val ACTION_WAKE_HOME = "com.iot.simmanager.ACTION_WAKE_HOME"
+        const val ACTION_RETRY_NOW = "com.iot.simmanager.ACTION_RETRY_NOW"
         private const val WATCHDOG_WORK_NAME = "epa_gateway_watchdog"
 
         private val _isServiceRunning = MutableStateFlow(false)
@@ -939,6 +1116,9 @@ class BackgroundUssdService : Service() {
         private val _statusText = MutableStateFlow("Stopped")
         val statusText: StateFlow<String> = _statusText.asStateFlow()
 
+        private val _diagnostics = MutableStateFlow(ConnectionDiagnostics())
+        val diagnostics: StateFlow<ConnectionDiagnostics> = _diagnostics.asStateFlow()
+
         fun start(context: Context) {
             ContextCompat.startForegroundService(
                 context,
@@ -950,6 +1130,16 @@ class BackgroundUssdService : Service() {
             context.startService(
                 Intent(context, BackgroundUssdService::class.java).apply { action = ACTION_STOP }
             )
+        }
+
+        fun retryNow(context: Context) {
+            if (_isServiceRunning.value) {
+                context.startService(
+                    Intent(context, BackgroundUssdService::class.java).apply { action = ACTION_RETRY_NOW }
+                )
+            } else {
+                start(context)
+            }
         }
 
         fun triggerSmsSync(context: Context) {

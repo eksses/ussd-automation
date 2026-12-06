@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Smartphone,
   SlidersHorizontal,
@@ -19,10 +19,11 @@ import {
   LockOpen,
   ChevronDown,
   ChevronUp,
+  ChevronRight,
   RefreshCw,
 } from 'lucide-react';
 import { api, getPublicServerUrl } from '../lib/api';
-import { buildSetupUri, parseCsvList, timeAgo } from '../lib/format';
+import { buildSetupUri, formatShortTime, parseCsvList, timeAgo } from '../lib/format';
 import { useStore } from '../store/useStore';
 import { StatusBadge } from './common/StatusBadge';
 import { Sheet } from './common/Sheet';
@@ -52,10 +53,27 @@ const DEFAULT_CFG = {
 };
 
 export function Phones() {
+  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const devices = useStore((s) => s.devices);
+  const credentials = useStore((s) => s.credentials);
+  const auditLogs = useStore((s) => s.auditLogs);
   const syncAll = useStore((s) => s.syncAll);
   const toast = useStore((s) => s.toast);
+
+  const recentDeviceHits = auditLogs
+    .filter((r) => {
+      if (r.action !== 'http.hit' && r.action !== 'http.error') return false;
+      const t = String(r.target || '');
+      return (
+        r.role === 'device' ||
+        t.includes('/api/device/') ||
+        t.includes('/api/ussd/pending') ||
+        t.includes('/api/ussd/response') ||
+        t === 'GET /api/health'
+      );
+    })
+    .slice(0, 8);
 
   const [pairOpen, setPairOpen] = useState(params.get('pair') === '1');
   const [pairId, setPairId] = useState('phone-1');
@@ -347,9 +365,71 @@ export function Phones() {
         </div>
       )}
 
+      {/* Recent Phone / Server Hits Card */}
+      <section className="card overflow-hidden">
+        <button
+          type="button"
+          onClick={() => navigate('/run?tab=feed&feed=hits')}
+          className="w-full px-4 py-3 flex items-center justify-between border-b border-slate-100"
+        >
+          <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+            Recent Phone Hits ({recentDeviceHits.length})
+          </span>
+          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400">
+            All logs
+            <ChevronRight className="w-4 h-4" />
+          </span>
+        </button>
+        {recentDeviceHits.length === 0 ? (
+          <div className="p-4 text-center space-y-1">
+            <div className="text-xs text-slate-500">No phone requests received yet</div>
+            <p className="text-[11px] text-slate-400 font-mono break-all">
+              Server URL: {getPublicServerUrl()}
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {recentDeviceHits.map((h) => {
+              const code = parseInt(String(h.detail || ''), 10) || 0;
+              const isErr = h.action === 'http.error' || code >= 400;
+              return (
+                <div key={h.id} className="px-4 py-2 flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0 flex-1">
+                    <div className="font-mono font-medium text-slate-800 truncate">{h.target}</div>
+                    <div className="font-mono text-[11px] text-slate-500 truncate">
+                      {h.actor || 'anon'} · {h.detail}
+                    </div>
+                  </div>
+                  <div className="flex flex-col items-end gap-0.5 shrink-0">
+                    <span
+                      className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border ${
+                        isErr
+                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      }`}
+                    >
+                      {code || (isErr ? 'ERR' : 'OK')}
+                    </span>
+                    <span className="text-[10px] text-slate-400">{formatShortTime(h.timestamp)}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* 1-Tap Pair Phone Sheet */}
       <Sheet open={pairOpen} onClose={() => setPairOpen(false)} title="Pair Phone" icon={Smartphone}>
         <div className="space-y-3.5">
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-0.5">
+            <div className="text-[11px] font-semibold text-slate-600">
+              Server URL (same for Dashboard &amp; API)
+            </div>
+            <div className="font-mono text-xs text-slate-900 break-all">
+              {getPublicServerUrl()}
+            </div>
+          </div>
           <div>
             <label className="block text-xs font-medium text-slate-500 mb-1">Phone ID</label>
             <input
@@ -361,14 +441,25 @@ export function Phones() {
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-500 mb-1">
-              Device Token (if set in .env)
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-medium text-slate-500">
+                Device Token
+              </label>
+              {credentials.deviceAuthConfigured && (
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                  Required (DEVICE_TOKEN)
+                </span>
+              )}
+            </div>
             <input
               type="text"
               value={pairToken}
               onChange={(e) => setPairToken(e.target.value)}
-              placeholder="Optional"
+              placeholder={
+                credentials.deviceAuthConfigured
+                  ? 'Must match DEVICE_TOKEN env var'
+                  : 'Optional (open local dev)'
+              }
               className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm outline-none focus:border-slate-900"
             />
           </div>
