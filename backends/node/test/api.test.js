@@ -811,13 +811,15 @@ test('Sliding-window rate limiter enforces 429 RATE_LIMITED with Retry-After', (
   }
 });
 
-test('Vercel serverless adapter fails closed with 503 when env vars or MONGODB_URI are missing', () => {
+test('Vercel Services backend entrypoint fails closed with 503 when env vars or DB URI are missing', () => {
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
   const probeScript = `
     const http = require('node:http');
-    const app = require('./api/index.js');
+    const app = require('./backends/node/app.js');
     const srv = http.createServer(app);
     srv.listen(0, '127.0.0.1', async () => {
       const base = 'http://127.0.0.1:' + srv.address().port;
+      const rootApi = await fetch(base + '/api').then(async r => ({ s: r.status, b: await r.json() }));
       const h = await fetch(base + '/api/health').then(async r => ({ s: r.status, b: await r.json() }));
       const l = await fetch(base + '/api/login', {
         method: 'POST',
@@ -828,29 +830,31 @@ test('Vercel serverless adapter fails closed with 503 when env vars or MONGODB_U
         headers: l.b && l.b.token ? { Authorization: 'Bearer ' + l.b.token } : {}
       }).then(async r => ({ s: r.status, b: await r.json() }));
       srv.close(() => {
-        console.log(JSON.stringify({ h, l, sync }));
+        console.log(JSON.stringify({ rootApi, h, l, sync }));
       });
     });
   `;
 
-  // Case A: VERCEL=1 with NO auth env vars -> 503 AUTH_NOT_CONFIGURED
+  // Case A: VERCEL=1 with NO auth env vars -> 503 AUTH_NOT_CONFIGURED (and bare /api -> JSON 404)
   const outNoAuth = JSON.parse(
     execFileSync(process.execPath, ['-e', probeScript], {
-      cwd: path.resolve(__dirname, '..', '..', '..'),
+      cwd: repoRoot,
       env: { PATH: process.env.PATH, VERCEL: '1' },
       encoding: 'utf8',
     })
   );
+  assert.equal(outNoAuth.rootApi.s, 404);
+  assert.equal(outNoAuth.rootApi.b.error, 'NOT_FOUND');
   assert.equal(outNoAuth.h.b.engine, 'vercel');
   assert.equal(outNoAuth.h.b.realtime, 'polling');
   assert.equal(outNoAuth.h.b.auth_configured, false);
   assert.equal(outNoAuth.l.s, 503);
   assert.equal(outNoAuth.l.b.error, 'AUTH_NOT_CONFIGURED');
 
-  // Case B: VERCEL=1 with auth env vars but NO MONGODB_URI -> login OK, /api/sync -> 503 STORAGE_NOT_CONFIGURED
+  // Case B: VERCEL=1 with auth env vars but NO POSTGRES_URL / MONGODB_URI -> login OK, /api/sync -> 503 STORAGE_NOT_CONFIGURED
   const outNoDb = JSON.parse(
     execFileSync(process.execPath, ['-e', probeScript], {
-      cwd: path.resolve(__dirname, '..', '..', '..'),
+      cwd: repoRoot,
       env: {
         PATH: process.env.PATH,
         VERCEL: '1',
@@ -864,6 +868,98 @@ test('Vercel serverless adapter fails closed with 503 when env vars or MONGODB_U
   assert.equal(outNoDb.l.s, 200);
   assert.equal(outNoDb.sync.s, 503);
   assert.equal(outNoDb.sync.b.error, 'STORAGE_NOT_CONFIGURED');
+});
+
+test('vercel.json conforms to single-project Vercel Services schema and routing rules', () => {
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+  const cfg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'vercel.json'), 'utf8'));
+
+  // Disallowed legacy / ambiguous top-level keys when `services` is configured
+  const forbiddenTopLevel = [
+    'version',
+    'builds',
+    'experimentalServices',
+    'experimentalServicesV2',
+    'functions',
+    'installCommand',
+    'buildCommand',
+    'devCommand',
+    'ignoreCommand',
+    'outputDirectory',
+    'framework',
+  ];
+  for (const key of forbiddenTopLevel) {
+    assert.equal(key in cfg, false, `vercel.json must not set top-level "${key}" with services`);
+  }
+
+  assert.ok(cfg.services && typeof cfg.services === 'object', 'vercel.json must define services');
+  const serviceNameRe = /^[a-z]([a-z_-]*[a-z])?$/;
+  const allowedServiceKeys = new Set([
+    'root',
+    'framework',
+    'runtime',
+    'entrypoint',
+    'command',
+    'installCommand',
+    'buildCommand',
+    'devCommand',
+    'ignoreCommand',
+    'outputDirectory',
+    'bindings',
+    'functions',
+    'headers',
+    'redirects',
+    'rewrites',
+    'routes',
+    'cleanUrls',
+    'trailingSlash',
+  ]);
+
+  for (const [name, svc] of Object.entries(cfg.services)) {
+    assert.ok(name.length <= 64 && serviceNameRe.test(name), `Invalid service name "${name}"`);
+    assert.equal(typeof svc.root, 'string');
+    assert.ok(svc.root.length > 0 && !svc.root.startsWith('/') && !svc.root.includes('..'));
+    assert.ok(fs.existsSync(path.join(repoRoot, svc.root)), `Service root missing: ${svc.root}`);
+    for (const k of Object.keys(svc)) {
+      assert.ok(allowedServiceKeys.has(k), `Disallowed key "${k}" on service "${name}"`);
+    }
+    if (svc.functions) {
+      for (const fnCfg of Object.values(svc.functions)) {
+        if ('includeFiles' in fnCfg) assert.equal(typeof fnCfg.includeFiles, 'string');
+        if ('excludeFiles' in fnCfg) assert.equal(typeof fnCfg.excludeFiles, 'string');
+      }
+    }
+  }
+
+  // Backend Express service entrypoint exists and imports express directly for @vercel/express & @vercel/backends
+  const backend = cfg.services.backend;
+  assert.equal(backend.root, 'backends/node');
+  assert.equal(backend.framework, 'express');
+  assert.equal(backend.entrypoint, 'app.js');
+  const entrySource = fs.readFileSync(path.join(repoRoot, backend.root, backend.entrypoint), 'utf8');
+  assert.match(entrySource, /(?:from|require|import)\s*(?:\(\s*)?["']express["']\s*(?:\))?/);
+
+  // Dashboard Vite service includes SPA fallback rewrite
+  const dashboard = cfg.services.dashboard;
+  assert.equal(dashboard.root, 'dashboard');
+  assert.equal(dashboard.framework, 'vite');
+  assert.equal(dashboard.outputDirectory, 'dist');
+  assert.ok(
+    Array.isArray(dashboard.rewrites) && dashboard.rewrites.some((r) => r.destination === '/index.html'),
+    'dashboard service must define an SPA fallback rewrite to /index.html'
+  );
+
+  // Public top-level rewrites must target declared services and route /api before /(.*)
+  assert.ok(Array.isArray(cfg.rewrites) && cfg.rewrites.length >= 3);
+  for (const r of cfg.rewrites) {
+    assert.equal(typeof r.destination, 'object');
+    assert.ok(r.destination.service in cfg.services, `Unknown target service: ${r.destination.service}`);
+  }
+  const idxApiExact = cfg.rewrites.findIndex((r) => r.source === '/api' && r.destination.service === 'backend');
+  const idxApiWild = cfg.rewrites.findIndex((r) => r.source === '/api/(.*)' && r.destination.service === 'backend');
+  const idxCatchAll = cfg.rewrites.findIndex((r) => r.source === '/(.*)' && r.destination.service === 'dashboard');
+  assert.ok(idxApiExact >= 0 && idxApiWild >= 0 && idxCatchAll >= 0);
+  assert.ok(idxApiExact < idxCatchAll && idxApiWild < idxCatchAll, '/api rewrites must precede /(.*) catch-all');
 });
 
 test('EPA v2.2.0 security & audit hardening suite (C1-C3, H1-H7, M2-M4, M8, M10-M12, L3-L5, audit)', async (t) => {

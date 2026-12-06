@@ -1,6 +1,6 @@
 # EPA Gateway Protocol Specification (`v2.2`)
 
-Unified wire contract implemented across **Node.js 26** (`backends/node/` + `api/index.js`), **Go 1.22** (`backends/go/`), **Rust** (`backends/rust/`), the **Android Agent** (`android/`), and the **Web PWA** (`dashboard/`).
+Unified wire contract implemented across **Node.js 26** (`backends/node/` — Vercel Services `app.js` + standalone `server.js`), **Go 1.22** (`backends/go/`), **Rust** (`backends/rust/`), the **Android Agent** (`android/`), and the **Web PWA** (`dashboard/`).
 
 ---
 

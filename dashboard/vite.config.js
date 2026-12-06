@@ -37,7 +37,7 @@ export default defineConfig({
       },
       workbox: {
         navigateFallback: '/index.html',
-        navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/ui/, /^\/console/],
+        navigateFallbackDenylist: [/^\/api(?:\/|$)/, /^\/ws/, /^\/ui/, /^\/console/],
         globPatterns: ['**/*.{js,css,html,svg,png,webmanifest}'],
       },
     }),

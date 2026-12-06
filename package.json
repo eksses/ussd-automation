@@ -10,8 +10,9 @@
     "start": "node backends/node/server.js",
     "dev:api": "node backends/node/server.js",
     "dev:web": "npm --prefix dashboard run dev",
+    "dev:vercel": "vercel dev --local",
     "build": "npm --prefix dashboard run build",
-    "install:all": "npm install && npm --prefix dashboard install",
+    "install:all": "npm install && npm --prefix backends/node install && npm --prefix dashboard install",
     "test": "node backends/node/test/api.test.js"
   },
   "dependencies": {
