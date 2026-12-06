@@ -11,15 +11,14 @@ Built for zero-human operation after setup: the phone wakes itself, bypasses a n
 ```text
 ussd-automation/
 ├── android/            # Android agent app (Kotlin + Jetpack Compose, Android 8+, specialUse FGS)
-├── dashboard/          # Mobile-first Web PWA (React 19, Vite 6, Tailwind v4, inline QR)
-├── api/                # Vercel serverless entry (wraps backends/node)
+├── dashboard/          # Mobile-first Web PWA — Vercel `dashboard` service (React 19, Vite 6, Tailwind v4)
 ├── backends/
-│   ├── node/           # Node.js 26 backend (Neon Postgres + MongoDB + JSON)
+│   ├── node/           # Node.js 26 backend — Vercel `backend` service (`app.js`) + standalone WS (`server.js`)
 │   ├── go/             # Go 1.22 static binary backend (Neon Postgres + JSON)
 │   └── rust/           # Rust Axum backend (MongoDB + ultra-low RAM)
 ├── docs/
 │   └── PROTOCOL.md     # Complete EPA v2.2 API, WebSocket & webhook contract
-├── vercel.json         # Zero-config Vercel deploy config
+├── vercel.json         # Single-project Vercel Services config (`services.backend` + `services.dashboard`)
 └── .env.example        # Shared environment variable template
 ```
 
@@ -50,7 +49,7 @@ All three backends speak the **exact same `EPA v2.2` protocol** — the Android 
 
 ### Why Pick Each One?
 
-- **#1 — Node.js 26 (`backends/node` + `api/`) — The All-Rounder (Recommended)**
+- **#1 — Node.js 26 (`backends/node`) — The All-Rounder (Recommended)**
   - **Specialties:** Only backend supporting **all three storage drivers** out of the box — normalized **Neon Postgres** (`FOR UPDATE SKIP LOCKED` atomic queue claiming), **MongoDB**, and zero-config local **JSON** for quick local tests.
   - **Best feature:** Deploys directly to **Vercel** (dashboard + API in one project) with awaited HMAC webhooks so serverless never drops callbacks. Also includes a built-in ReDoS regex guard for user-edited SMS rules.
   - **Pick this if:** You want the easiest setup, free/cheap Vercel + Neon Postgres hosting, or full flexibility to switch databases with one env var.
@@ -69,9 +68,11 @@ All three backends speak the **exact same `EPA v2.2` protocol** — the Android 
 
 ## Quick Start (5 Minutes)
 
-### Option A — Deploy Free on Vercel + Neon Postgres (Recommended)
+### Option A — Deploy Free on Vercel Services + Neon Postgres (Recommended)
 
-1. Push this repo to GitHub and import it in **Vercel**.
+> Uses **Vercel Services** (in **Beta** on all Vercel plans) via `services` in `vercel.json` to build and deploy both the Express API (`backend` at `backends/node`, entrypoint `app.js`) and the Vite React PWA (`dashboard` at `dashboard`) inside a **single Vercel project** on one domain.
+
+1. Push this repo to GitHub and import it in **Vercel** (keep **Root Directory** as the repo root `.` and Framework Preset set to **Services** — auto-detected by `vercel link`).
 2. Attach a **Neon Postgres** database (from Vercel Marketplace — sets `POSTGRES_URL` automatically) **or** paste a `MONGODB_URI`.
 3. Add these environment variables in Vercel Project Settings:
    - `ADMIN_USERNAME` — Dashboard username (e.g. `admin`)
@@ -80,7 +81,13 @@ All three backends speak the **exact same `EPA v2.2` protocol** — the Android 
    - `API_KEY` — Key for your store/website calling `/api/verify` or `/api/trigger`
    - `DEVICE_TOKEN` — Shared secret for your Android phone(s)
    - `WEBHOOK_SECRET` — *(optional)* Enables `X-Gateway-Signature: sha256=...`
-4. Deploy! Vercel builds `dashboard/` and serves `/api/*` using **Node.js 26**.
+4. Deploy! Vercel builds each service independently using **Node.js 26** and routes `/api` & `/api/*` → `backend` and `/*` → `dashboard` (with services private by default outside declared `rewrites`).
+
+To preview the multi-service setup locally with the Vercel CLI (requires `.env` credentials + database URI):
+
+```bash
+npm run dev:vercel   # runs `vercel dev --local`
+```
 
 > On Vercel serverless, persistent WebSockets aren't available — the Android app and dashboard automatically switch to smart adaptive HTTP polling (`4s` active → `12s` idle → `25s` deep idle).
 

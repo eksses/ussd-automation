@@ -1,39 +1,60 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "version": 2,
-  "installCommand": "npm install && npm --prefix dashboard install",
-  "buildCommand": "npm --prefix dashboard run build",
-  "outputDirectory": "dashboard/dist",
-  "functions": {
-    "api/index.js": {
-      "maxDuration": 30,
-      "includeFiles": "backends/node/core/**"
+  "services": {
+    "backend": {
+      "root": "backends/node",
+      "framework": "express",
+      "entrypoint": "app.js",
+      "functions": {
+        "app.js": {
+          "maxDuration": 30
+        }
+      },
+      "headers": [
+        {
+          "source": "/(.*)",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate" }
+          ]
+        }
+      ]
+    },
+    "dashboard": {
+      "root": "dashboard",
+      "framework": "vite",
+      "buildCommand": "npm run build",
+      "outputDirectory": "dist",
+      "rewrites": [
+        {
+          "source": "/((?!assets/|sw\\.js|workbox-.*|manifest\\.webmanifest|registerSW\\.js|icon\\.svg|favicon\\.svg|favicon\\.ico|pwa-.*\\.png).*)",
+          "destination": "/index.html"
+        }
+      ],
+      "headers": [
+        {
+          "source": "/(sw\\.js|registerSW\\.js|manifest\\.webmanifest)",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
+          ]
+        }
+      ]
     }
   },
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api/index.js"
+      "source": "/api",
+      "destination": { "service": "backend" }
     },
     {
-      "source": "/((?!api/|assets/|sw\\.js|workbox-.*|manifest\\.webmanifest|registerSW\\.js|icon\\.svg|favicon\\.svg|favicon\\.ico|pwa-.*\\.png).*)",
-      "destination": "/index.html"
+      "source": "/api/(.*)",
+      "destination": { "service": "backend" }
+    },
+    {
+      "source": "/(.*)",
+      "destination": { "service": "dashboard" }
     }
   ],
   "headers": [
-    {
-      "source": "/api/(.*)",
-      "headers": [
-        { "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate" },
-        { "key": "X-Content-Type-Options", "value": "nosniff" }
-      ]
-    },
-    {
-      "source": "/(sw\\.js|registerSW\\.js|manifest\\.webmanifest)",
-      "headers": [
-        { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
-      ]
-    },
     {
       "source": "/(.*)",
       "headers": [
