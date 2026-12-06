@@ -14,17 +14,50 @@ use std::sync::OnceLock;
 use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone)]
+pub struct DeviceTokenEntry {
+    pub bound_device_id: Option<String>,
+    pub token: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct AuthConfig {
     pub configured: bool,
-    pub missing: Vec<String>,
-    pub using_dev_defaults: bool,
     pub admin_username: String,
     pub admin_password: String,
     pub jwt_secret: String,
     pub api_key: String,
     pub webhook_secret: String,
-    pub device_tokens: Vec<String>,
+    pub device_tokens: Vec<DeviceTokenEntry>,
+    pub allow_open_devices: bool,
     pub is_production: bool,
+}
+
+fn parse_device_tokens(raw: &str) -> Vec<DeviceTokenEntry> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some(idx) = entry.find(':') {
+            if idx > 0 && idx + 1 < entry.len() {
+                let dev = sanitize_device_id(&entry[..idx]);
+                let tok = entry[idx + 1..].trim().to_string();
+                if !dev.is_empty() && !tok.is_empty() {
+                    out.push(DeviceTokenEntry {
+                        bound_device_id: Some(dev),
+                        token: tok,
+                    });
+                    continue;
+                }
+            }
+        }
+        out.push(DeviceTokenEntry {
+            bound_device_id: None,
+            token: entry.to_string(),
+        });
+    }
+    out
 }
 
 fn load_auth_config() -> AuthConfig {
@@ -33,7 +66,8 @@ fn load_auth_config() -> AuthConfig {
         .unwrap_or(false)
         || std::env::var("NODE_ENV")
             .map(|v| v.eq_ignore_ascii_case("production"))
-            .unwrap_or(false);
+            .unwrap_or(false)
+        || std::env::var("VERCEL").ok().as_deref() == Some("1");
 
     let admin_username = std::env::var("ADMIN_USERNAME")
         .ok()
@@ -61,23 +95,17 @@ fn load_auth_config() -> AuthConfig {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("DEVICE_TOKEN").ok())
         .unwrap_or_default();
-    let device_tokens: Vec<String> = dev_raw
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let device_tokens = parse_device_tokens(&dev_raw);
+    let allow_open_devices = std::env::var("ALLOW_OPEN_DEVICES").ok().as_deref() == Some("1");
 
-    let mut missing = Vec::new();
+    let mut configured = true;
     let mut using_dev_defaults = false;
     let admin_password;
     let jwt_secret;
 
     if is_prod {
-        if raw_pass.is_empty() {
-            missing.push("ADMIN_PASSWORD".to_string());
-        }
-        if raw_jwt.is_empty() {
-            missing.push("JWT_SECRET".to_string());
+        if raw_pass.is_empty() || raw_jwt.len() < 16 {
+            configured = false;
         }
         admin_password = raw_pass;
         jwt_secret = raw_jwt;
@@ -99,17 +127,19 @@ fn load_auth_config() -> AuthConfig {
     if using_dev_defaults {
         eprintln!("[WARN] Running with local dev defaults (ADMIN_PASSWORD/JWT_SECRET not set). Set explicit env vars in production.");
     }
+    if is_prod && device_tokens.is_empty() && !allow_open_devices {
+        eprintln!("[WARN] DEVICE_TOKEN/DEVICE_TOKENS not set in production — device endpoints will fail closed with 503.");
+    }
 
     AuthConfig {
-        configured: missing.is_empty(),
-        missing,
-        using_dev_defaults,
+        configured,
         admin_username,
         admin_password,
         jwt_secret,
         api_key,
         webhook_secret,
         device_tokens,
+        allow_open_devices,
         is_production: is_prod,
     }
 }
@@ -142,6 +172,8 @@ pub fn sign_webhook_body(body: &str) -> Option<String> {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String,
+    #[serde(default)]
+    pub jti: String,
     pub iat: usize,
     pub exp: usize,
 }
@@ -151,6 +183,7 @@ pub fn create_jwt(uid: &str, ttl_secs: i64) -> Result<String, jsonwebtoken::erro
     let now = chrono::Utc::now().timestamp();
     let claims = Claims {
         sub: uid.to_owned(),
+        jti: uuid::Uuid::new_v4().simple().to_string(),
         iat: now as usize,
         exp: (now + ttl_secs) as usize,
     };
@@ -161,13 +194,11 @@ pub fn create_jwt(uid: &str, ttl_secs: i64) -> Result<String, jsonwebtoken::erro
     )
 }
 
-pub fn verify_admin_token(token: &str) -> Option<String> {
+/// Verifies a full admin HS256 JWT only (never accepts a scoped merchant API key).
+pub fn verify_admin_jwt(token: &str) -> Option<String> {
     let cfg = get_auth_config();
     if !cfg.configured || token.is_empty() {
         return None;
-    }
-    if !cfg.api_key.is_empty() && safe_equal(token, &cfg.api_key) {
-        return Some("api_key".to_string());
     }
     let validation = Validation::new(Algorithm::HS256);
     decode::<Claims>(
@@ -209,10 +240,17 @@ pub fn resolve_device_id(
 ) -> Result<String, (StatusCode, &'static str)> {
     let cfg = get_auth_config();
     let token = headers
-        .get("Authorization")
+        .get("X-Device-Token")
         .and_then(|h| h.to_str().ok())
-        .map(extract_bearer)
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("Authorization")
+                .and_then(|h| h.to_str().ok())
+                .map(extract_bearer)
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             query_token
                 .map(|s| s.trim().to_string())
@@ -232,17 +270,33 @@ pub fn resolve_device_id(
         });
 
     if !cfg.device_tokens.is_empty() {
-        let matched = !token.is_empty()
-            && cfg
-                .device_tokens
-                .iter()
-                .any(|allowed| safe_equal(&token, allowed));
-        if !matched {
+        if token.is_empty() {
             return Err((StatusCode::UNAUTHORIZED, "INVALID_DEVICE_TOKEN"));
+        }
+        let matched = cfg
+            .device_tokens
+            .iter()
+            .find(|entry| safe_equal(&token, &entry.token));
+        let entry = match matched {
+            Some(e) => e,
+            None => return Err((StatusCode::UNAUTHORIZED, "INVALID_DEVICE_TOKEN")),
+        };
+        if let Some(ref bound) = entry.bound_device_id {
+            if let Some(ref req_id) = explicit_id {
+                if req_id != bound {
+                    return Err((StatusCode::FORBIDDEN, "DEVICE_ID_MISMATCH"));
+                }
+            }
+            return Ok(bound.clone());
         }
         let id = explicit_id
             .unwrap_or_else(|| format!("device_{}", &sha256_hex(&token)[..8]));
         return Ok(id);
+    }
+
+    // Fail closed in production when DEVICE_TOKEN(S) is unset unless ALLOW_OPEN_DEVICES=1
+    if cfg.is_production && !cfg.allow_open_devices {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "DEVICE_AUTH_NOT_CONFIGURED"));
     }
 
     if let Some(id) = explicit_id {
@@ -252,14 +306,14 @@ pub fn resolve_device_id(
     if !clean_tok.is_empty() {
         return Ok(clean_tok);
     }
-    if cfg.is_production {
-        return Err((StatusCode::UNAUTHORIZED, "MISSING_DEVICE_ID"));
-    }
     let short = &uuid::Uuid::new_v4().simple().to_string()[..6];
     Ok(format!("device_{}", short))
 }
 
-pub struct AuthUser(pub String);
+/// Allows either a full admin JWT OR a scoped merchant `X-API-Key`.
+pub struct AuthUser {
+    pub is_api_key: bool,
+}
 
 #[async_trait]
 impl<S> FromRequestParts<S> for AuthUser
@@ -275,7 +329,7 @@ where
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
                     "error": "AUTH_NOT_CONFIGURED",
-                    "message": format!("Missing required env vars: {}", cfg.missing.join(", "))
+                    "message": "Server authentication environment variables are not configured."
                 })),
             )
                 .into_response());
@@ -285,7 +339,7 @@ where
             let key = key_hdr.trim();
             if !key.is_empty() {
                 if !cfg.api_key.is_empty() && safe_equal(key, &cfg.api_key) {
-                    return Ok(AuthUser("api_key".to_string()));
+                    return Ok(AuthUser { is_api_key: true });
                 }
                 return Err((
                     StatusCode::UNAUTHORIZED,
@@ -302,8 +356,11 @@ where
         {
             if auth_hdr.len() >= 7 && auth_hdr[..7].eq_ignore_ascii_case("Bearer ") {
                 let token = auth_hdr[7..].trim();
-                if let Some(sub) = verify_admin_token(token) {
-                    return Ok(AuthUser(sub));
+                if verify_admin_jwt(token).is_some() {
+                    return Ok(AuthUser { is_api_key: false });
+                }
+                if !cfg.api_key.is_empty() && safe_equal(token, &cfg.api_key) {
+                    return Ok(AuthUser { is_api_key: true });
                 }
             }
         }
@@ -311,6 +368,81 @@ where
         Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "UNAUTHORIZED", "message": "Valid Bearer JWT or X-API-Key is required." })),
+        )
+            .into_response())
+    }
+}
+
+/// Requires a full admin JWT session (explicitly rejects scoped merchant `X-API-Key` with 403).
+pub struct AdminOnly;
+
+#[async_trait]
+impl<S> FromRequestParts<S> for AdminOnly
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let cfg = get_auth_config();
+        if !cfg.configured {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": "AUTH_NOT_CONFIGURED",
+                    "message": "Server authentication environment variables are not configured."
+                })),
+            )
+                .into_response());
+        }
+
+        if let Some(key_hdr) = parts.headers.get("X-API-Key").and_then(|h| h.to_str().ok()) {
+            let key = key_hdr.trim();
+            if !key.is_empty() {
+                if !cfg.api_key.is_empty() && safe_equal(key, &cfg.api_key) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "ADMIN_ONLY",
+                            "message": "This endpoint requires an admin JWT session; scoped merchant API keys are not permitted."
+                        })),
+                    )
+                        .into_response());
+                }
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "INVALID_API_KEY", "message": "Invalid X-API-Key header." })),
+                )
+                    .into_response());
+            }
+        }
+
+        if let Some(auth_hdr) = parts
+            .headers
+            .get("Authorization")
+            .and_then(|h| h.to_str().ok())
+        {
+            if auth_hdr.len() >= 7 && auth_hdr[..7].eq_ignore_ascii_case("Bearer ") {
+                let token = auth_hdr[7..].trim();
+                if verify_admin_jwt(token).is_some() {
+                    return Ok(AdminOnly);
+                }
+                if !cfg.api_key.is_empty() && safe_equal(token, &cfg.api_key) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "ADMIN_ONLY",
+                            "message": "This endpoint requires an admin JWT session; scoped merchant API keys are not permitted."
+                        })),
+                    )
+                        .into_response());
+                }
+            }
+        }
+
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "UNAUTHORIZED", "message": "Valid admin Bearer JWT is required." })),
         )
             .into_response())
     }

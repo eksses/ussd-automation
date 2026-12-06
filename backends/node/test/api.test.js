@@ -404,11 +404,19 @@ test('Full Unified EPA v2 end-to-end flow (REST + WS + HTTP Poll + Verify + HMAC
   assert.equal(vZero.status, 400);
   assert.equal(vZero.json.error, 'INVALID_AMOUNT');
 
-  // Regex injection attempt in sender_suffix must NOT match
-  const vRegex = await jsonReq(baseUrl, '/api/verify', {
+  // Short sender_suffix (<4 chars) rejected (M3), and >=4-char regex injection must NOT match
+  const vShort = await jsonReq(baseUrl, '/api/verify', {
     method: 'POST',
     headers: authHeaders,
     body: { sender_suffix: '.*', amount: '100.00' },
+  });
+  assert.equal(vShort.status, 400);
+  assert.equal(vShort.json.error, 'INVALID_SENDER_SUFFIX');
+
+  const vRegex = await jsonReq(baseUrl, '/api/verify', {
+    method: 'POST',
+    headers: authHeaders,
+    body: { sender_suffix: '.*.*', amount: '100.00' },
   });
   assert.equal(vRegex.status, 404);
 
@@ -856,4 +864,455 @@ test('Vercel serverless adapter fails closed with 503 when env vars or MONGODB_U
   assert.equal(outNoDb.l.s, 200);
   assert.equal(outNoDb.sync.s, 503);
   assert.equal(outNoDb.sync.b.error, 'STORAGE_NOT_CONFIGURED');
+});
+
+test('EPA v2.2.0 security & audit hardening suite (C1-C3, H1-H7, M2-M4, M8, M10-M12, L3-L5, audit)', async (t) => {
+  const { isValidWebhookUrl, csvEscapeCell, assertSafeRegexPattern } = require('../core/extractor');
+  const { getClientIp } = require('../core/ratelimit');
+
+  // M4: Strict <= 2 decimal places
+  assert.equal(parseAmountToMinor('100.123'), null);
+  assert.equal(parseAmountToMinor('100.12'), 10012);
+  assert.equal(parseAmountToMinor('100.1'), 10010);
+
+  // M10: CSV formula injection escaping
+  assert.equal(csvEscapeCell('=SUM(A1:A2)'), '"\'=SUM(A1:A2)"');
+  assert.equal(csvEscapeCell('+1234'), '"\'+1234"');
+  assert.equal(csvEscapeCell('-cmd'), '"\'-cmd"');
+  assert.equal(csvEscapeCell('@evil'), '"\'@evil"');
+  assert.equal(csvEscapeCell('normal'), '"normal"');
+
+  // M11: ReDoS guard
+  assert.throws(() => assertSafeRegexPattern('(a+)+$'));
+  assert.doesNotThrow(() => assertSafeRegexPattern('(?i)TrxID\\s+([A-Z0-9]+)'));
+
+  // H2: SSRF validator blocks metadata, userinfo, CGNAT, loopback, IPv4-mapped IPv6 in production
+  const prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  assert.equal(isValidWebhookUrl('http://169.254.169.254/latest/meta-data/'), false);
+  assert.equal(isValidWebhookUrl('https://user:pass@example.com/hook'), false);
+  assert.equal(isValidWebhookUrl('http://100.64.0.1/hook'), false);
+  assert.equal(isValidWebhookUrl('http://127.0.0.1/hook'), false);
+  assert.equal(isValidWebhookUrl('http://[::ffff:169.254.169.254]/hook'), false);
+  assert.equal(isValidWebhookUrl('http://[::ffff:127.0.0.1]/hook'), false);
+  assert.equal(isValidWebhookUrl('https://hooks.example.com/epa'), true);
+  process.env.NODE_ENV = prevNodeEnv;
+
+  // H5: Proxy headers ignored unless TRUST_PROXY=1
+  const origTrust = process.env.TRUST_PROXY;
+  delete process.env.TRUST_PROXY;
+  const fakeReq = {
+    headers: { 'x-forwarded-for': '203.0.113.99' },
+    socket: { remoteAddress: '198.51.100.7' },
+  };
+  assert.equal(getClientIp(fakeReq), '198.51.100.7');
+  process.env.TRUST_PROXY = '1';
+  assert.equal(getClientIp(fakeReq), '203.0.113.99');
+  if (origTrust === undefined) delete process.env.TRUST_PROXY;
+  else process.env.TRUST_PROXY = origTrust;
+
+  // C3: Prod fail-closed device auth + per-device token binding check in subprocess
+  const prodProbe = `
+    const http = require('node:http');
+    const { createApp } = require('./backends/node/core/app');
+    const { FileStore } = require('./backends/node/core/store');
+    (async () => {
+      const store = new FileStore(process.env.DATA_FILE);
+      await store.init();
+      const app = createApp({ getStore: async () => store, isServerless: false });
+      const srv = http.createServer(app);
+      srv.listen(0, '127.0.0.1', async () => {
+        const base = 'http://127.0.0.1:' + srv.address().port;
+        const r = await fetch(base + '/api/device/heartbeat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Device-Id': 'dev-1' },
+          body: '{}'
+        });
+        console.log(JSON.stringify({ status: r.status, body: await r.json() }));
+        srv.close();
+      });
+    })();
+  `;
+  const tmpSec = fs.mkdtempSync(path.join(os.tmpdir(), 'epa-sec-'));
+  const secDataFile = path.join(tmpSec, 'store.json');
+  const prodOut = JSON.parse(
+    execFileSync(process.execPath, ['-e', prodProbe], {
+      cwd: path.resolve(__dirname, '..', '..', '..'),
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'production',
+        ADMIN_PASSWORD: 'pw',
+        JWT_SECRET: 'long-prod-jwt-secret-minimum-32-chars',
+        DATA_FILE: path.join(tmpSec, 'prod.json'),
+      },
+      encoding: 'utf8',
+    })
+  );
+  assert.equal(prodOut.status, 503);
+  assert.equal(prodOut.body.error, 'DEVICE_AUTH_NOT_CONFIGURED');
+
+  // Spin up dedicated v2.2 test server with per-device token bindings (DEVICE_TOKENS)
+  const prevDevTokens = process.env.DEVICE_TOKENS;
+  process.env.DEVICE_TOKENS = 'phone-a:tok_alpha,phone-b:tok_beta';
+
+  const whHits = [];
+  const whSrv = http.createServer((req, res) => {
+    const buf = [];
+    req.on('data', (c) => buf.push(c));
+    req.on('end', () => {
+      whHits.push({
+        id: req.headers['x-gateway-delivery-id'],
+        body: JSON.parse(Buffer.concat(buf).toString('utf8')),
+      });
+      res.writeHead(200);
+      res.end('ok');
+    });
+  });
+  await new Promise((r) => whSrv.listen(0, '127.0.0.1', r));
+  const whUrl = `http://127.0.0.1:${whSrv.address().port}/hook`;
+
+  const store = new FileStore(secDataFile);
+  await store.init();
+  const inst = createStandaloneServer({ getStore: async () => store });
+  await new Promise((r) => inst.server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${inst.server.address().port}`;
+  const wsBase = `ws://127.0.0.1:${inst.server.address().port}`;
+
+  t.after(async () => {
+    if (prevDevTokens === undefined) delete process.env.DEVICE_TOKENS;
+    else process.env.DEVICE_TOKENS = prevDevTokens;
+    await inst.close();
+    await new Promise((r) => whSrv.close(r));
+    fs.rmSync(tmpSec, { recursive: true, force: true });
+  });
+
+  // L3: /api/health is redacted & reports v2.2.0 + device_auth_configured
+  const health = await jsonReq(base, '/api/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.json.version, '2.2.0');
+  assert.equal(health.json.device_auth_configured, true);
+  assert.equal(health.json.missing_env, undefined);
+  assert.equal(health.json.using_dev_defaults, undefined);
+
+  const login = await jsonReq(base, '/api/login', {
+    method: 'POST',
+    body: { username: 'admin', password: process.env.ADMIN_PASSWORD },
+  });
+  const adminHdr = { Authorization: `Bearer ${login.json.token}` };
+  const apiKeyHdr = { 'X-API-Key': process.env.API_KEY };
+
+  // H3: Scoped API key blocked from admin-only endpoints (403 ADMIN_ONLY) and /ui WS
+  for (const [m, p] of [
+    ['GET', '/api/sync'],
+    ['GET', '/api/methods'],
+    ['GET', '/api/credentials'],
+    ['GET', '/api/audit'],
+    ['GET', '/api/sms'],
+    ['GET', '/api/payments/export.csv'],
+    ['DELETE', '/api/devices/phone-a'],
+  ]) {
+    const r = await jsonReq(base, p, { method: m, headers: apiKeyHdr });
+    assert.equal(r.status, 403, `Expected 403 on ${m} ${p}, got ${r.status}`);
+    assert.equal(r.json.error, 'ADMIN_ONLY');
+  }
+  const uiApiWs = new WebSocket(`${wsBase}/ui?token=${encodeURIComponent(process.env.API_KEY)}`);
+  await assert.rejects(() => waitForWsOpen(uiApiWs), /WS_HTTP_40[13]/);
+
+  // Open admin UI WS to assert L5 PAYMENT_DETECTED broadcast on /api/verify
+  const uiEvents = [];
+  const uiWs = new WebSocket(`${wsBase}/ui?token=${encodeURIComponent(login.json.token)}`);
+  uiWs.on('message', (d) => uiEvents.push(JSON.parse(d.toString())));
+  await waitForWsOpen(uiWs);
+  t.after(() => uiWs.close());
+
+  // C3: Per-device token binding rejects mismatched X-Device-Id, accepts X-Device-Token
+  const wrongBind = await jsonReq(base, '/api/device/heartbeat', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_alpha', 'X-Device-Id': 'phone-b' },
+    body: {},
+  });
+  assert.equal(wrongBind.status, 403);
+
+  const okBindA = await jsonReq(base, '/api/device/heartbeat', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_alpha', 'X-Device-Id': 'phone-a' },
+    body: {},
+  });
+  assert.equal(okBindA.status, 200);
+  await jsonReq(base, '/api/device/heartbeat', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_beta', 'X-Device-Id': 'phone-b' },
+    body: {},
+  });
+
+  // Wire webhook URL on default bkash rule
+  const methods = (await jsonReq(base, '/api/methods', { headers: adminHdr })).json;
+  const bkash = methods.find((m) => m.identifier === 'bkash');
+  assert.deepEqual(bkash.allowed_senders, ['bKash']);
+  await jsonReq(base, '/api/methods', {
+    method: 'POST',
+    headers: adminHdr,
+    body: { ...bkash, webhook_url: whUrl },
+  });
+
+  // C1: Spoofed SMS from random mobile number pretending to be bKash MUST be rejected
+  const spoofSms = await jsonReq(base, '/api/device/sms', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_alpha', 'X-Device-Id': 'phone-a' },
+    body: {
+      sender: '+8801999999999',
+      body: 'You have received Tk 9,999.00 from 01700000001. TrxID SPOOF001.',
+      timestamp: Date.now(),
+    },
+  });
+  assert.equal(spoofSms.status, 200);
+  assert.equal(spoofSms.json.payments_extracted, 0);
+
+  // C2: Outgoing bKash debit ("You have sent Tk ...") ignored by credit-only default rule
+  const debitDefault = await jsonReq(base, '/api/device/sms', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_alpha', 'X-Device-Id': 'phone-a' },
+    body: {
+      sender: 'bKash',
+      body: 'You have sent Tk 500.00 to 01711111111. TrxID DEBITDEF1.',
+      timestamp: Date.now(),
+    },
+  });
+  assert.equal(debitDefault.json.payments_extracted, 0);
+
+  // C2: Even when a custom rule matches a DEBIT text, status=RECORDED, no webhook, 400 REJECT_DEBIT
+  await jsonReq(base, '/api/methods', {
+    method: 'POST',
+    headers: adminHdr,
+    body: {
+      name: 'Custom',
+      identifier: 'custom_pay',
+      allowed_senders: ['CUSTOM'],
+      webhook_url: whUrl,
+      extractors: [
+        { field_name: 'amount', regex: '(?i)(?:sent|received)\\s+Tk\\s+([\\d.]+)', group_index: 1 },
+        { field_name: 'trx_id', regex: '(?i)Ref\\s+([A-Z0-9]+)', group_index: 1 },
+      ],
+    },
+  });
+  await jsonReq(base, '/api/device/sms', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_alpha', 'X-Device-Id': 'phone-a' },
+    body: {
+      sender: 'CUSTOM',
+      body: 'You have sent Tk 250.00 to 01722222222. Ref DEB999.',
+      timestamp: Date.now(),
+    },
+  });
+  const verifyDebit = await jsonReq(base, '/api/verify', {
+    method: 'POST',
+    headers: apiKeyHdr,
+    body: { trx_id: 'DEB999', amount: '250.00' },
+  });
+  assert.equal(verifyDebit.status, 400);
+  assert.equal(verifyDebit.json.error, 'REJECT_DEBIT');
+  assert.equal(whHits.length, 0, 'DEBIT payment must not fire webhook');
+
+  // Genuine credit SMS with sim_slot=1
+  const legSms = await jsonReq(base, '/api/device/sms', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_alpha', 'X-Device-Id': 'phone-a' },
+    body: {
+      sender: 'bKash',
+      body: 'You have received Tk 550.00 from 01712349876. TrxID REAL550.',
+      timestamp: Date.now(),
+      sim_slot: 1,
+    },
+  });
+  assert.equal(legSms.json.payments_extracted, 1);
+
+  // H3: Scoped API key strips raw_log from GET /api/payments; admin sees raw_log
+  const merchPays = (await jsonReq(base, '/api/payments?method=bkash&status=UNUSED&q=REAL550', { headers: apiKeyHdr })).json;
+  assert.equal(merchPays.length, 1);
+  assert.equal(merchPays[0].sim_slot, 1);
+  assert.equal(merchPays[0].raw_log, undefined);
+  const adminPays = (await jsonReq(base, '/api/payments?method=bkash&status=UNUSED&q=REAL550', { headers: adminHdr })).json;
+  assert.ok(adminPays[0].raw_log.includes('REAL550'));
+
+  // M3: exact_amount rejects overpayment with 400 REJECT_OVERPAID
+  const overpaidRej = await jsonReq(base, '/api/verify', {
+    method: 'POST',
+    headers: apiKeyHdr,
+    body: { trx_id: 'REAL550', method: 'bkash', amount: '500.00', exact_amount: true },
+  });
+  assert.equal(overpaidRej.status, 400);
+  assert.equal(overpaidRej.json.error, 'REJECT_OVERPAID');
+
+  // M3 + L5: Verify with order_id succeeds, returns overpaid_minor=5000, broadcasts PAYMENT_DETECTED
+  const claimed = await jsonReq(base, '/api/verify', {
+    method: 'POST',
+    headers: apiKeyHdr,
+    body: { trx_id: 'REAL550', method: 'bkash', order_id: 'ORD-777', amount: '500.00' },
+  });
+  assert.equal(claimed.status, 200);
+  assert.equal(claimed.json.replayed, false);
+  assert.equal(claimed.json.overpaid_minor, 5000);
+  assert.equal(claimed.json.payment.claimed_reference, 'ORD-777');
+  assert.equal(claimed.json.payment.raw_log, undefined);
+
+  await waitForEvent(
+    uiEvents,
+    (e) => e.type === 'PAYMENT_DETECTED' && e.payment?.trx_id === 'REAL550' && e.payment?.status === 'CLAIMED'
+  );
+
+  // M3: Idempotent replay by same order_id
+  const replayed = await jsonReq(base, '/api/verify', {
+    method: 'POST',
+    headers: apiKeyHdr,
+    body: { trx_id: 'REAL550', method: 'bkash', order_id: 'ORD-777', amount: '500.00' },
+  });
+  assert.equal(replayed.status, 200);
+  assert.equal(replayed.json.replayed, true);
+  assert.equal(replayed.headers.get('x-idempotent-replay'), 'true');
+
+  // PATCH /api/payments/:id -> VOID blocks verify with 409 REJECT_VOIDED
+  const payId = claimed.json.payment.internal_id;
+  const voided = await jsonReq(base, `/api/payments/${payId}`, {
+    method: 'PATCH',
+    headers: adminHdr,
+    body: { status: 'VOID', note: 'Disputed' },
+  });
+  assert.equal(voided.status, 200);
+  assert.equal(voided.json.payment.status, 'VOID');
+  const checkVoid = await jsonReq(base, '/api/verify', {
+    method: 'POST',
+    headers: apiKeyHdr,
+    body: { trx_id: 'REAL550', amount: '500.00' },
+  });
+  assert.equal(checkVoid.status, 409);
+  assert.equal(checkVoid.json.error, 'REJECT_VOIDED');
+
+  // Manual webhook retry endpoint
+  const retryWh = await jsonReq(base, `/api/payments/${payId}/retry-webhook`, {
+    method: 'POST',
+    headers: adminHdr,
+  });
+  assert.equal(retryWh.status, 200);
+  assert.equal(retryWh.json.delivered, true);
+
+  // Server CSV export endpoint (M10)
+  const csvRes = await jsonReq(base, '/api/payments/export.csv?method=bkash', { headers: adminHdr });
+  assert.equal(csvRes.status, 200);
+  assert.ok(csvRes.text.includes('REAL550'));
+
+  // H1 + M8 + H4 + H6: PIN redaction, success_pattern check, idempotency hash mismatch, ownership
+  const scRes = await jsonReq(base, '/api/scripts', {
+    method: 'POST',
+    headers: adminHdr,
+    body: {
+      name: 'SendMoney',
+      ussd_code: '*247#',
+      steps: ['1', '{{PHONE}}', '{{AMOUNT}}', '{{PIN}}'],
+      success_pattern: 'Send Money Tk .* successful',
+    },
+  });
+  assert.equal(scRes.status, 201);
+
+  const trig = await jsonReq(base, '/api/trigger', {
+    method: 'POST',
+    headers: { ...apiKeyHdr, 'Idempotency-Key': 'key-send-1' },
+    body: {
+      device_id: 'phone-a',
+      script_id: scRes.json.id,
+      variables: { PHONE: '01711112222', AMOUNT: '100', PIN: '98765' },
+    },
+  });
+  assert.equal(trig.status, 202);
+  assert.equal(trig.json.payload.steps[3], '••••', 'PIN must be masked in trigger response');
+  const execId = trig.json.execution_id;
+
+  // H4: Same Idempotency-Key with different payload -> 409 IDEMPOTENCY_KEY_MISMATCH
+  const mismatch = await jsonReq(base, '/api/trigger', {
+    method: 'POST',
+    headers: { ...apiKeyHdr, 'Idempotency-Key': 'key-send-1' },
+    body: {
+      device_id: 'phone-a',
+      script_id: scRes.json.id,
+      variables: { PHONE: '01711112222', AMOUNT: '999', PIN: '98765' },
+    },
+  });
+  assert.equal(mismatch.status, 409);
+  assert.equal(mismatch.json.error, 'IDEMPOTENCY_KEY_MISMATCH');
+
+  // Phone polls and receives unredacted PIN, while DB is scrubbed right after claim
+  const pending = await jsonReq(base, '/api/ussd/pending', {
+    headers: { 'X-Device-Token': 'tok_alpha', 'X-Device-Id': 'phone-a' },
+  });
+  assert.equal(pending.json.length, 1);
+  assert.equal(pending.json[0].steps[3], '98765');
+
+  const execView = await jsonReq(base, `/api/executions/${execId}`, { headers: apiKeyHdr });
+  assert.equal(execView.json.steps[3], '••••');
+
+  // H6: Unknown execution -> 404; wrong device -> 403
+  const unkResp = await jsonReq(base, '/api/ussd/response', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_alpha', 'X-Device-Id': 'phone-a' },
+    body: { execution_id: 'exec_does_not_exist', status: 'success', response: 'ok' },
+  });
+  assert.equal(unkResp.status, 404);
+
+  const wrongDevResp = await jsonReq(base, '/api/ussd/response', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_beta', 'X-Device-Id': 'phone-b' },
+    body: { execution_id: execId, status: 'success', response: 'spoof' },
+  });
+  assert.equal(wrongDevResp.status, 403);
+
+  // M8: success_pattern mismatch converts device "success" to "failed"
+  const failPattern = await jsonReq(base, '/api/ussd/response', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_alpha', 'X-Device-Id': 'phone-a' },
+    body: { execution_id: execId, status: 'success', response: 'Wrong PIN entered.' },
+  });
+  assert.equal(failPattern.status, 200);
+  const afterFail = await jsonReq(base, `/api/executions/${execId}`, { headers: adminHdr });
+  assert.equal(afterFail.json.status, 'failed');
+
+  // H6: Terminal idempotency ignores duplicate report
+  const dupTerm = await jsonReq(base, '/api/ussd/response', {
+    method: 'POST',
+    headers: { 'X-Device-Token': 'tok_alpha', 'X-Device-Id': 'phone-a' },
+    body: { execution_id: execId, status: 'success', response: 'Send Money Tk 100 successful' },
+  });
+  assert.equal(dupTerm.status, 200);
+  assert.equal(dupTerm.json.ignored, true);
+
+  // H7: Deleting a WS-connected device immediately closes its socket
+  const devWs = new WebSocket(`${wsBase}/ws?device_id=phone-b&token=tok_beta`);
+  await waitForWsOpen(devWs);
+  const closedPromise = new Promise((resolve) => devWs.once('close', resolve));
+  const delRes = await jsonReq(base, '/api/devices/phone-b', { method: 'DELETE', headers: adminHdr });
+  assert.equal(delRes.status, 200);
+  await closedPromise;
+
+  // Audit log recorded admin mutations
+  const auditRows = (await jsonReq(base, '/api/audit?limit=50', { headers: adminHdr })).json;
+  assert.ok(auditRows.some((a) => a.action === 'payment.status'));
+  assert.ok(auditRows.some((a) => a.action === 'payment.retry_webhook'));
+  assert.ok(auditRows.some((a) => a.action === 'device.delete'));
+
+  // M2: Dispatched/running command older than 180s auto-expires to timeout
+  await store.enqueueCommand({
+    executionId: 'exec_stale_disp_1',
+    deviceId: 'phone-a',
+    payload: {
+      execution_id: 'exec_stale_disp_1',
+      ussd_code: '*247#',
+      steps: ['1', '9999'],
+      sensitive_indices: [1],
+    },
+    delivery: 'websocket',
+    status: 'dispatched',
+  });
+  const staleCmd = store.state.ussd_commands.find((c) => c.execution_id === 'exec_stale_disp_1');
+  staleCmd.updated_at = Date.now() - 200_000;
+  await store.expireStaleCommands('phone-a');
+  assert.equal(staleCmd.status, 'timeout');
+  assert.equal(staleCmd.payload.steps[1], '••••');
 });

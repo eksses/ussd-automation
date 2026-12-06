@@ -14,10 +14,11 @@ import {
   Activity,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { extractTemplateVars, formatTime, makeIdempKey } from '../lib/format';
+import { extractTemplateVars, formatTime, isSensitiveVarName, makeIdempKey } from '../lib/format';
 import { useStore } from '../store/useStore';
 import { StatusBadge } from './common/StatusBadge';
 import { Sheet } from './common/Sheet';
+import { ConfirmSheet } from './common/ConfirmSheet';
 
 export function Run() {
   const [params, setParams] = useSearchParams();
@@ -57,7 +58,9 @@ export function Run() {
   const [sCode, setSCode] = useState('');
   const [sSteps, setSSteps] = useState([]);
   const [sStepDraft, setSStepDraft] = useState('');
+  const [sSuccessPattern, setSSuccessPattern] = useState('');
   const [savingScript, setSavingScript] = useState(false);
+  const [confirmDeleteScript, setConfirmDeleteScript] = useState(null);
 
   useEffect(() => {
     if (!deviceId && onlineDevices.length > 0) {
@@ -148,6 +151,7 @@ export function Run() {
     setSCode(sc?.ussd_code || '*');
     setSSteps(Array.isArray(sc?.steps) ? sc.steps.slice() : []);
     setSStepDraft('');
+    setSSuccessPattern(sc?.success_pattern || '');
   };
 
   const saveScript = async (e) => {
@@ -160,6 +164,7 @@ export function Run() {
         name: sName.trim(),
         ussd_code: sCode.trim(),
         steps: sSteps,
+        success_pattern: sSuccessPattern.trim(),
       });
       toast('Saved', 'success');
       setEditScript(null);
@@ -171,8 +176,12 @@ export function Run() {
     }
   };
 
-  const removeScript = async (sc) => {
-    if (!window.confirm(`Delete "${sc.name}"?`)) return;
+  const removeScript = (sc) => setConfirmDeleteScript(sc);
+
+  const confirmRemoveScript = async () => {
+    const sc = confirmDeleteScript;
+    if (!sc) return;
+    setConfirmDeleteScript(null);
     try {
       await api.deleteScript(sc.id);
       toast('Deleted', 'success');
@@ -568,7 +577,8 @@ export function Run() {
               <div key={v}>
                 <label className="block text-xs font-medium text-slate-500 mb-1">{v}</label>
                 <input
-                  type={v.toLowerCase().includes('pin') ? 'password' : 'text'}
+                  type={isSensitiveVarName(v) ? 'password' : 'text'}
+                  autoComplete="off"
                   required
                   value={varVals[v] || ''}
                   onChange={(e) => setVarVals((m) => ({ ...m, [v]: e.target.value }))}
@@ -664,6 +674,13 @@ export function Run() {
               </div>
             )}
           </div>
+          <input
+            type="text"
+            value={sSuccessPattern}
+            onChange={(e) => setSSuccessPattern(e.target.value)}
+            placeholder="Success regex (optional, e.g. successful|TrxID)"
+            className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs outline-none focus:border-slate-900"
+          />
           <button
             type="submit"
             disabled={savingScript}
@@ -673,6 +690,19 @@ export function Run() {
           </button>
         </form>
       </Sheet>
+
+      <ConfirmSheet
+        open={Boolean(confirmDeleteScript)}
+        onClose={() => setConfirmDeleteScript(null)}
+        onConfirm={confirmRemoveScript}
+        title="Delete Script"
+        message={
+          confirmDeleteScript
+            ? `Delete "${confirmDeleteScript.name}"? This cannot be undone.`
+            : ''
+        }
+        confirmLabel="Delete"
+      />
     </div>
   );
 }

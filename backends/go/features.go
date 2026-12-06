@@ -3,10 +3,12 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,56 +18,74 @@ import (
 )
 
 const (
-	actionTTLMs          = 120_000
-	idempotencyTTLMs     = 10 * 60_000
-	burstWindowMs        = 3_000
-	maxPendingPerDevice  = 10
+	actionTTLMs         = 120_000
+	dispatchedTimeoutMs = 180_000
+	idempotencyTTLMs    = 10 * 60_000
+	burstWindowMs       = 3_000
+	maxPendingPerDevice = 10
+	maxTestTextLen      = 4000
 )
+
+var (
+	sensitiveVarRe = regexp.MustCompile(`(?i)(?:^|_|-)(pin|mpin|tpin|epin|pass|password|passwd|passcode|secret|otp|cvv|cvc|token)(?:$|_|-)`)
+	cgnatNet       = mustParseCIDR("100.64.0.0/10")
+	ipv6UlaNet     = mustParseCIDR("fc00::/7")
+)
+
+func mustParseCIDR(cidr string) *net.IPNet {
+	_, n, err := net.ParseCIDR(cidr)
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
 
 // ─── Remote Device Config & Actions ──────────────────────────────────────────
 
 type DeviceConfig struct {
-	Version             int    `json:"version"`
-	UpdatedAt           int64  `json:"updated_at"`
-	TransportMode       string `json:"transport_mode"`
-	ExecutionMethod     string `json:"execution_method"`
-	DefaultSimSlot      int    `json:"default_sim_slot"`
-	SmsForwardEnabled   bool   `json:"sms_forward_enabled"`
-	RemoteDebugLogs     bool   `json:"remote_debug_logs"`
-	AutoWakeAndHome     bool   `json:"auto_wake_and_home"`
-	DismissAfterUssd    bool   `json:"dismiss_after_ussd"`
-	KeepAwakeOnCharge   bool   `json:"keep_awake_on_charge"`
-	Paused              bool   `json:"paused"`
-	InterCommandDelayMs int64  `json:"inter_command_delay_ms"`
-	PollActiveMs        int64  `json:"poll_active_ms"`
-	PollIdleMs          int64  `json:"poll_idle_ms"`
-	PollDeepMs          int64  `json:"poll_deep_ms"`
-	GracePeriodMs       int64  `json:"grace_period_ms"`
-	StepCooldownMs      int64  `json:"step_cooldown_ms"`
-	StepInputDelayMs    int64  `json:"step_input_delay_ms"`
-	Tier2TimeoutMs      int64  `json:"tier2_timeout_ms"`
-	SettlingDelayMs     int64  `json:"settling_delay_ms"`
+	Version             int      `json:"version"`
+	UpdatedAt           int64    `json:"updated_at"`
+	TransportMode       string   `json:"transport_mode"`
+	ExecutionMethod     string   `json:"execution_method"`
+	DefaultSimSlot      int      `json:"default_sim_slot"`
+	SmsForwardEnabled   bool     `json:"sms_forward_enabled"`
+	SmsSenderAllowlist  []string `json:"sms_sender_allowlist"`
+	RemoteDebugLogs     bool     `json:"remote_debug_logs"`
+	AutoWakeAndHome     bool     `json:"auto_wake_and_home"`
+	DismissAfterUssd    bool     `json:"dismiss_after_ussd"`
+	KeepAwakeOnCharge   bool     `json:"keep_awake_on_charge"`
+	Paused              bool     `json:"paused"`
+	InterCommandDelayMs int64    `json:"inter_command_delay_ms"`
+	PollActiveMs        int64    `json:"poll_active_ms"`
+	PollIdleMs          int64    `json:"poll_idle_ms"`
+	PollDeepMs          int64    `json:"poll_deep_ms"`
+	GracePeriodMs       int64    `json:"grace_period_ms"`
+	StepCooldownMs      int64    `json:"step_cooldown_ms"`
+	StepInputDelayMs    int64    `json:"step_input_delay_ms"`
+	Tier2TimeoutMs      int64    `json:"tier2_timeout_ms"`
+	SettlingDelayMs     int64    `json:"settling_delay_ms"`
 }
 
 type DeviceConfigPatch struct {
-	TransportMode       *string `json:"transport_mode"`
-	ExecutionMethod     *string `json:"execution_method"`
-	DefaultSimSlot      *int    `json:"default_sim_slot"`
-	SmsForwardEnabled   *bool   `json:"sms_forward_enabled"`
-	RemoteDebugLogs     *bool   `json:"remote_debug_logs"`
-	AutoWakeAndHome     *bool   `json:"auto_wake_and_home"`
-	DismissAfterUssd    *bool   `json:"dismiss_after_ussd"`
-	KeepAwakeOnCharge   *bool   `json:"keep_awake_on_charge"`
-	Paused              *bool   `json:"paused"`
-	InterCommandDelayMs *int64  `json:"inter_command_delay_ms"`
-	PollActiveMs        *int64  `json:"poll_active_ms"`
-	PollIdleMs          *int64  `json:"poll_idle_ms"`
-	PollDeepMs          *int64  `json:"poll_deep_ms"`
-	GracePeriodMs       *int64  `json:"grace_period_ms"`
-	StepCooldownMs      *int64  `json:"step_cooldown_ms"`
-	StepInputDelayMs    *int64  `json:"step_input_delay_ms"`
-	Tier2TimeoutMs      *int64  `json:"tier2_timeout_ms"`
-	SettlingDelayMs     *int64  `json:"settling_delay_ms"`
+	TransportMode       *string   `json:"transport_mode"`
+	ExecutionMethod     *string   `json:"execution_method"`
+	DefaultSimSlot      *int      `json:"default_sim_slot"`
+	SmsForwardEnabled   *bool     `json:"sms_forward_enabled"`
+	SmsSenderAllowlist  *[]string `json:"sms_sender_allowlist"`
+	RemoteDebugLogs     *bool     `json:"remote_debug_logs"`
+	AutoWakeAndHome     *bool     `json:"auto_wake_and_home"`
+	DismissAfterUssd    *bool     `json:"dismiss_after_ussd"`
+	KeepAwakeOnCharge   *bool     `json:"keep_awake_on_charge"`
+	Paused              *bool     `json:"paused"`
+	InterCommandDelayMs *int64    `json:"inter_command_delay_ms"`
+	PollActiveMs        *int64    `json:"poll_active_ms"`
+	PollIdleMs          *int64    `json:"poll_idle_ms"`
+	PollDeepMs          *int64    `json:"poll_deep_ms"`
+	GracePeriodMs       *int64    `json:"grace_period_ms"`
+	StepCooldownMs      *int64    `json:"step_cooldown_ms"`
+	StepInputDelayMs    *int64    `json:"step_input_delay_ms"`
+	Tier2TimeoutMs      *int64    `json:"tier2_timeout_ms"`
+	SettlingDelayMs     *int64    `json:"settling_delay_ms"`
 }
 
 type DeviceAction struct {
@@ -77,14 +97,87 @@ type DeviceAction struct {
 }
 
 type IdempotentEntry struct {
-	HTTPCode  int                    `json:"http_code"`
-	Body      map[string]interface{} `json:"body"`
-	ExpiresAt int64                  `json:"expires_at"`
+	RequestHash string                 `json:"request_hash,omitempty"`
+	InProgress  bool                   `json:"in_progress,omitempty"`
+	HTTPCode    int                    `json:"http_code"`
+	Body        map[string]interface{} `json:"body"`
+	ExpiresAt   int64                  `json:"expires_at"`
 }
 
 type burstEntry struct {
 	At     int64
 	ExecID string
+}
+
+func normalizeSenderList(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool)
+	for _, s := range raw {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			continue
+		}
+		if len(t) > 48 {
+			t = t[:48]
+		}
+		key := strings.ToLower(t)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, t)
+		if len(out) >= 32 {
+			break
+		}
+	}
+	return out
+}
+
+func matchesAllowedSender(smsSender string, allowed []string) bool {
+	clean := normalizeSenderList(allowed)
+	if len(clean) == 0 {
+		return true
+	}
+	actual := strings.ToLower(strings.TrimSpace(smsSender))
+	if actual == "" {
+		return false
+	}
+	for _, entry := range clean {
+		target := strings.ToLower(entry)
+		if target == "*" || actual == target {
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitiveVarName(name string) bool {
+	return sensitiveVarRe.MatchString(strings.TrimSpace(name))
+}
+
+func redactSteps(steps []string, indices []int) []string {
+	out := make([]string, len(steps))
+	copy(out, steps)
+	for _, idx := range indices {
+		if idx >= 0 && idx < len(out) {
+			out[idx] = "••••"
+		}
+	}
+	return out
+}
+
+func csvEscapeCell(val string) string {
+	s := val
+	if s != "" {
+		switch s[0] {
+		case '=', '+', '-', '@', '\t', '\r':
+			s = "'" + s
+		}
+	}
+	if strings.ContainsAny(s, "\",\n\r") {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+	}
+	return s
 }
 
 func defaultDeviceConfig() DeviceConfig {
@@ -95,6 +188,7 @@ func defaultDeviceConfig() DeviceConfig {
 		ExecutionMethod:     "AUTO",
 		DefaultSimSlot:      -1,
 		SmsForwardEnabled:   true,
+		SmsSenderAllowlist:  []string{},
 		RemoteDebugLogs:     false,
 		AutoWakeAndHome:     true,
 		DismissAfterUssd:    true,
@@ -135,6 +229,9 @@ func mergeDeviceConfig(existing *DeviceConfig, patch DeviceConfigPatch, nowMs in
 		if cfg.ExecutionMethod == "" {
 			cfg.ExecutionMethod = "AUTO"
 		}
+		if cfg.SmsSenderAllowlist == nil {
+			cfg.SmsSenderAllowlist = []string{}
+		}
 	}
 	if patch.TransportMode != nil {
 		t := strings.ToUpper(strings.TrimSpace(*patch.TransportMode))
@@ -159,6 +256,9 @@ func mergeDeviceConfig(existing *DeviceConfig, patch DeviceConfigPatch, nowMs in
 	}
 	if patch.SmsForwardEnabled != nil {
 		cfg.SmsForwardEnabled = *patch.SmsForwardEnabled
+	}
+	if patch.SmsSenderAllowlist != nil {
+		cfg.SmsSenderAllowlist = normalizeSenderList(*patch.SmsSenderAllowlist)
 	}
 	if patch.RemoteDebugLogs != nil {
 		cfg.RemoteDebugLogs = *patch.RemoteDebugLogs
@@ -280,12 +380,17 @@ func (rl *rateLimiter) allow(key string, limit int, windowMs int64) (bool, int, 
 }
 
 func clientIP(r *http.Request) string {
-	if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); fwd != "" {
-		parts := strings.Split(fwd, ",")
-		return strings.TrimSpace(parts[0])
-	}
-	if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
-		return real
+	// Only trust reverse-proxy headers when explicitly configured via TRUST_PROXY=1 or VERCEL=1
+	if os.Getenv("TRUST_PROXY") == "1" || os.Getenv("VERCEL") == "1" {
+		if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); fwd != "" {
+			parts := strings.Split(fwd, ",")
+			if ip := strings.TrimSpace(parts[0]); ip != "" {
+				return ip
+			}
+		}
+		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
+			return real
+		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil && host != "" {
@@ -310,27 +415,86 @@ func (s *Server) checkRateLimit(w http.ResponseWriter, key string, limit int, wi
 	return true
 }
 
+func isBlockedIP(ip net.IP, allowLocal bool) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// Cloud metadata IPs always blocked even with ALLOW_LOCAL_WEBHOOKS=1
+		if v4[0] == 169 && v4[1] == 254 && (v4[2] == 169 && v4[3] == 254 || v4[2] == 170 && v4[3] == 2) {
+			return true
+		}
+		if allowLocal {
+			return false
+		}
+		return v4.IsLoopback() ||
+			v4.IsPrivate() ||
+			v4.IsLinkLocalUnicast() ||
+			v4.IsLinkLocalMulticast() ||
+			v4.IsMulticast() ||
+			v4.IsUnspecified() ||
+			v4[0] == 0 ||
+			cgnatNet.Contains(v4)
+	}
+	low := strings.ToLower(ip.String())
+	if low == "fd00:ec2::254" {
+		return true
+	}
+	if allowLocal {
+		return false
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified() ||
+		ipv6UlaNet.Contains(ip)
+}
+
 func isBlockedWebhookHost(host string) bool {
 	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
 	if h == "" {
 		return true
 	}
-	if h == "169.254.169.254" || h == "metadata.google.internal" || h == "169.254.170.2" || h == "fd00:ec2::254" {
+	if i := strings.IndexByte(h, '%'); i >= 0 {
+		h = h[:i]
+	}
+	if h == "169.254.169.254" || h == "metadata.google.internal" || h == "metadata" || h == "169.254.170.2" || h == "fd00:ec2::254" {
 		return true
 	}
-	if os.Getenv("ALLOW_LOCAL_WEBHOOKS") == "1" {
+	allowLocal := os.Getenv("ALLOW_LOCAL_WEBHOOKS") == "1"
+	if ip := net.ParseIP(h); ip != nil {
+		return isBlockedIP(ip, allowLocal)
+	}
+	if allowLocal {
 		return false
 	}
-	if h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
 		return true
 	}
-	ip := net.ParseIP(h)
-	if ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
-			return true
+	return false
+}
+
+func isSafeResolvedWebhookHost(host string) bool {
+	if isBlockedWebhookHost(host) {
+		return false
+	}
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if net.ParseIP(h) != nil {
+		return true
+	}
+	ips, err := net.LookupIP(h)
+	if err != nil || len(ips) == 0 {
+		return false
+	}
+	allowLocal := os.Getenv("ALLOW_LOCAL_WEBHOOKS") == "1"
+	for _, ip := range ips {
+		if isBlockedIP(ip, allowLocal) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // ─── Optional Neon Postgres Persistence (`github.com/lib/pq`) ────────────────
@@ -400,6 +564,43 @@ func savePostgresSnapshot(db *sql.DB, payload []byte) {
 	}
 }
 
+// ─── Async Debounced Snapshot Writer (keeps global mutex off network/disk I/O) ─
+
+func (s *FileStore) startPersistWorker() {
+	s.persistCh = make(chan struct{}, 1)
+	go func() {
+		for range s.persistCh {
+			time.Sleep(150 * time.Millisecond)
+			s.writeLatestSnapshot()
+		}
+	}()
+}
+
+func (s *FileStore) writeLatestSnapshot() {
+	s.pendingMu.Lock()
+	payload := s.pendingBytes
+	s.pendingBytes = nil
+	s.pendingMu.Unlock()
+	if len(payload) == 0 {
+		return
+	}
+	if s.pgDB != nil {
+		savePostgresSnapshot(s.pgDB, payload)
+		return
+	}
+	tmp := fmt.Sprintf("%s.%d.tmp", s.filePath, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+		log.Printf("[Store] Write error: %v\n", err)
+		return
+	}
+	if err := os.Rename(tmp, s.filePath); err != nil {
+		if wErr := os.WriteFile(s.filePath, payload, 0o600); wErr != nil {
+			log.Printf("[Store] Rename & fallback write error: %v / %v\n", err, wErr)
+		}
+		_ = os.Remove(tmp)
+	}
+}
+
 // ─── Store Helpers (Config, Actions, Expiry) ─────────────────────────────────
 
 func (s *FileStore) getDeviceConfigLocked(deviceID string) DeviceConfig {
@@ -434,7 +635,8 @@ func (s *FileStore) drainActionsLocked(deviceID string, nowMs int64) []DeviceAct
 
 func (s *FileStore) expireStaleLocked(deviceID string, nowMs int64) {
 	changed := false
-	msg := "Command expired in queue before device claimed it."
+	queueMsg := "Command expired in queue before device claimed it."
+	dispMsg := "Execution timed out with no final response from device."
 	for i := range s.data.UssdCommands {
 		c := &s.data.UssdCommands[i]
 		if deviceID != "" && c.DeviceID != deviceID {
@@ -443,14 +645,30 @@ func (s *FileStore) expireStaleLocked(deviceID string, nowMs int64) {
 		if c.Status == "queued" && c.ExpiresAt <= nowMs {
 			c.Status = "timeout"
 			c.UpdatedAt = nowMs
-			mCopy := msg
+			c.Payload.Steps = redactSteps(c.Payload.Steps, c.SensitiveIndices)
+			mCopy := queueMsg
 			c.FinalResponse = &mCopy
 			s.data.UssdLogs = append([]UssdLog{{
 				ID:          "ul_" + randomHex(6),
 				ExecutionID: c.ExecutionID,
 				DeviceID:    c.DeviceID,
 				Status:      "timeout",
-				Response:    msg,
+				Response:    queueMsg,
+				Timestamp:   nowMs,
+			}}, s.data.UssdLogs...)
+			changed = true
+		} else if (c.Status == "dispatched" || c.Status == "running") && c.UpdatedAt+dispatchedTimeoutMs <= nowMs {
+			c.Status = "timeout"
+			c.UpdatedAt = nowMs
+			c.Payload.Steps = redactSteps(c.Payload.Steps, c.SensitiveIndices)
+			mCopy := dispMsg
+			c.FinalResponse = &mCopy
+			s.data.UssdLogs = append([]UssdLog{{
+				ID:          "ul_" + randomHex(6),
+				ExecutionID: c.ExecutionID,
+				DeviceID:    c.DeviceID,
+				Status:      "timeout",
+				Response:    dispMsg,
 				Timestamp:   nowMs,
 			}}, s.data.UssdLogs...)
 			changed = true
@@ -472,6 +690,18 @@ func (s *Server) dispatchRawWs(deviceID string, v interface{}) bool {
 		return false
 	}
 	return sc.writeJSON(v) == nil
+}
+
+func (s *Server) disconnectWs(deviceID string) {
+	s.devMu.Lock()
+	sc, ok := s.devices[deviceID]
+	if ok {
+		delete(s.devices, deviceID)
+	}
+	s.devMu.Unlock()
+	if ok && sc != nil {
+		_ = sc.conn.Close()
+	}
 }
 
 // ─── /api/devices/:id/{config,actions} & DELETE /api/devices/:id ─────────────
@@ -509,6 +739,7 @@ func (s *Server) handleDeviceSubpath(w http.ResponseWriter, r *http.Request) {
 			s.store.persistLocked()
 		}
 		s.store.mu.Unlock()
+		s.disconnectWs(deviceID)
 		if !existed {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "NOT_FOUND"})
 			return
@@ -524,17 +755,14 @@ func (s *Server) handleDeviceSubpath(w http.ResponseWriter, r *http.Request) {
 
 	if len(parts) == 2 && parts[1] == "config" {
 		if r.Method == http.MethodGet {
-			// Admin OR matching device
 			isAdmin := false
-			if key := strings.TrimSpace(r.Header.Get("X-API-Key")); key != "" && s.cfg.APIKey != "" && safeEqual(key, s.cfg.APIKey) {
-				isAdmin = true
-			} else if tok := extractBearer(r.Header.Get("Authorization")); tok != "" && s.verifyAdminToken(tok) {
+			if tok := extractBearer(r.Header.Get("Authorization")); tok != "" && s.verifyAdminJWT(tok) {
 				isAdmin = true
 			}
 			if !isAdmin {
-				devID, ok := s.resolveDeviceID(r)
-				if !ok {
-					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "UNAUTHORIZED"})
+				devID, code, errCode := s.resolveDeviceID(r)
+				if code != 0 {
+					writeJSON(w, code, map[string]string{"error": errCode})
 					return
 				}
 				if devID != deviceID {
@@ -643,6 +871,198 @@ func (s *Server) handleDeviceSubpath(w http.ResponseWriter, r *http.Request) {
 			"action_id": entry.ID,
 			"delivery":  "next_heartbeat",
 		})
+		return
+	}
+
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "NOT_FOUND"})
+}
+
+// ─── /api/payments/export.csv & /api/payments/:id ────────────────────────────
+
+func (s *Server) handlePaymentsExportCSV(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "METHOD_NOT_ALLOWED"})
+		return
+	}
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	rows := s.filterPayments(
+		r.URL.Query().Get("status"),
+		r.URL.Query().Get("method"),
+		r.URL.Query().Get("q"),
+		5000,
+		0,
+	)
+	var sb strings.Builder
+	sb.WriteString("timestamp,method,category,status,amount,trx_id,sender,sms_sender,sim_slot,device_id,order_id,webhook_status\n")
+	for _, p := range rows {
+		tsStr := ""
+		if p.Timestamp > 0 {
+			tsStr = time.UnixMilli(p.Timestamp).UTC().Format(time.RFC3339)
+		}
+		trx := ""
+		if p.TrxID != nil {
+			trx = *p.TrxID
+		}
+		smsS := ""
+		if p.SmsSender != nil {
+			smsS = *p.SmsSender
+		}
+		simStr := ""
+		if p.SimSlot != nil {
+			simStr = fmt.Sprintf("SIM %d", *p.SimSlot+1)
+		}
+		ord := ""
+		if p.ClaimedReference != nil {
+			ord = *p.ClaimedReference
+		}
+		wh := ""
+		if p.WebhookStatus != nil {
+			wh = *p.WebhookStatus
+		}
+		cells := []string{tsStr, p.Method, p.Category, p.Status, p.Amount, trx, p.Sender, smsS, simStr, p.DeviceID, ord, wh}
+		for i, c := range cells {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(csvEscapeCell(c))
+		}
+		sb.WriteByte('\n')
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="epa-payments-%s.csv"`, time.Now().UTC().Format("2006-01-02")))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(sb.String()))
+}
+
+func (s *Server) handlePaymentSubpath(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/payments/"), "/")
+	if rest == "export.csv" {
+		s.handlePaymentsExportCSV(w, r)
+		return
+	}
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	parts := strings.Split(rest, "/")
+	id := parts[0]
+	if id == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "NOT_FOUND"})
+		return
+	}
+
+	if len(parts) == 1 && r.Method == http.MethodPatch {
+		var body struct {
+			Status string  `json:"status"`
+			Note   *string `json:"note"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "INVALID_JSON"})
+			return
+		}
+		next := strings.ToUpper(strings.TrimSpace(body.Status))
+		switch next {
+		case "UNUSED", "CLAIMED", "VOID", "REFUNDED":
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error":   "INVALID_STATUS",
+				"message": "Allowed statuses: UNUSED, CLAIMED, VOID, REFUNDED.",
+			})
+			return
+		}
+		now := time.Now().UnixMilli()
+		var updated *Payment
+		s.store.mu.Lock()
+		for i := range s.store.data.Payments {
+			p := &s.store.data.Payments[i]
+			if p.InternalID == id || p.ID == id {
+				p.Status = next
+				if next == "CLAIMED" {
+					if p.ClaimedAt == nil {
+						p.ClaimedAt = &now
+					}
+				} else if next == "UNUSED" {
+					p.ClaimedAt = nil
+					p.ClaimedReference = nil
+				}
+				if body.Note != nil {
+					n := strings.TrimSpace(*body.Note)
+					if len(n) > 256 {
+						n = n[:256]
+					}
+					if n == "" {
+						p.Note = nil
+					} else {
+						p.Note = &n
+					}
+				}
+				vp := viewPayment(*p, now)
+				updated = &vp
+				s.store.persistLocked()
+				break
+			}
+		}
+		s.store.mu.Unlock()
+		if updated == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "NOT_FOUND"})
+			return
+		}
+		s.broadcastUI(map[string]interface{}{
+			"type":      "PAYMENT_DETECTED",
+			"payment":   *updated,
+			"timestamp": now,
+		})
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "payment": *updated})
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "retry-webhook" && r.Method == http.MethodPost {
+		var target *Payment
+		var hookURL string
+		now := time.Now().UnixMilli()
+		s.store.mu.Lock()
+		for i := range s.store.data.Payments {
+			p := &s.store.data.Payments[i]
+			if p.InternalID == id || p.ID == id {
+				vp := viewPayment(*p, now)
+				target = &vp
+				break
+			}
+		}
+		if target != nil {
+			for _, m := range s.store.data.Methods {
+				if m.Identifier == target.Method {
+					hookURL = m.WebhookURL
+					break
+				}
+			}
+		}
+		s.store.mu.Unlock()
+		if target == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "NOT_FOUND"})
+			return
+		}
+		if hookURL == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "NO_WEBHOOK", "message": "No webhook URL configured for this method."})
+			return
+		}
+		delivered := s.deliverWebhookSync(hookURL, *target)
+		statusCode := http.StatusOK
+		if !delivered {
+			statusCode = http.StatusBadGateway
+		}
+		s.store.mu.Lock()
+		for i := range s.store.data.Payments {
+			if s.store.data.Payments[i].InternalID == target.InternalID {
+				vp := viewPayment(s.store.data.Payments[i], time.Now().UnixMilli())
+				target = &vp
+				break
+			}
+		}
+		s.store.mu.Unlock()
+		writeJSON(w, statusCode, map[string]interface{}{"ok": delivered, "delivered": delivered, "payment": *target})
 		return
 	}
 

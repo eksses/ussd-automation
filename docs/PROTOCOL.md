@@ -1,19 +1,22 @@
-# EPA Gateway Protocol Specification (`v2.1`)
+# EPA Gateway Protocol Specification (`v2.2`)
 
 Unified wire contract implemented across **Node.js 26** (`backends/node/` + `api/index.js`), **Go 1.22** (`backends/go/`), **Rust** (`backends/rust/`), the **Android Agent** (`android/`), and the **Web PWA** (`dashboard/`).
 
 ---
 
-## 1. Authentication
+## 1. Authentication & Role Scoping (`C3`, `H3`)
 
-| Caller | Accepted Header / Credential | Env Variable |
-| :--- | :--- | :--- |
-| **Dashboard Operator** | `Authorization: Bearer <jwt>` (HS256, obtained from `POST /api/login`) | `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `JWT_SECRET` |
-| **External Server / Merchant** | `X-API-Key: <key>` | `API_KEY` |
-| **Android Phone** | `Authorization: Bearer <token>` (or `X-Device-Token: <token>`, `?token=<token>` on WS) + `X-Device-Id: <id>` | `DEVICE_TOKEN` / `DEVICE_TOKENS` (empty = open dev mode) |
+| Caller | Accepted Header / Credential | Env Variable | Scope |
+| :--- | :--- | :--- | :--- |
+| **Dashboard Admin** | `Authorization: Bearer <jwt>` (HS256 w/ `jti`, obtained from `POST /api/login`) | `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `JWT_SECRET` (≥16 chars) | Full admin access + `/ui` WebSocket |
+| **External Merchant** | `X-API-Key: <key>` | `API_KEY` | Scoped **only** to `POST /api/verify`, `POST /api/trigger`, `GET /api/executions/:id`, `POST|DELETE /api/executions/:id[/cancel]`, `GET /api/payments` (`raw_log` stripped), `GET /api/scripts`, `GET /api/devices` |
+| **Android Phone** | `X-Device-Token: <token>` or `Authorization: Bearer <token>` (`?token=<token>` on WS) + `X-Device-Id: <id>` | `DEVICE_TOKEN` / `DEVICE_TOKENS` (supports comma-separated `device_id:token` bindings) | Device heartbeat, pending command poll, USSD response ingest, SMS ingest, own config read |
 
-- All secrets are compared using constant-time equality.
-- `GET /api/devices/:id/config` accepts either admin credentials (`JWT` / `X-API-Key`) **or** a matching phone (`X-Device-Token` + `X-Device-Id: <id>`); mismatched `X-Device-Id` returns `403 FORBIDDEN`.
+- All secrets are compared with constant-time equality.
+- **Fail-closed production device auth (`C3`)**: When `DEVICE_TOKEN`/`DEVICE_TOKENS` is empty in production, device endpoints return `503 DEVICE_AUTH_NOT_CONFIGURED` unless `ALLOW_OPEN_DEVICES=1` is explicitly set.
+- **Per-device token binding (`C3`)**: Entries formatted as `phone-1:secretA,phone-2:secretB` in `DEVICE_TOKENS` reject mismatched `X-Device-Id` with `403 FORBIDDEN`.
+- **Admin-only guard (`H3`)**: Calling `/api/sync`, `/api/methods*`, `/api/credentials`, `/api/audit`, `/api/sms`, `/api/device/logs`, `/api/ussd/history`, `/api/payments/export.csv`, `PATCH /api/payments/:id`, `POST /api/payments/:id/retry-webhook`, device mutations, script mutations, or `/ui` WebSocket with `X-API-Key` returns `403 ADMIN_ONLY`.
+- `GET /api/devices/:id/config` accepts Admin JWT **or** matching phone credentials; mismatched `X-Device-Id` returns `403 FORBIDDEN`.
 
 ---
 
@@ -21,31 +24,34 @@ Unified wire contract implemented across **Node.js 26** (`backends/node/` + `api
 
 ```json
 {
-  "error": "Short human-readable message",
-  "code": "MACHINE_READABLE_CODE"
+  "error": "MACHINE_READABLE_CODE",
+  "message": "Short human-readable explanation"
 }
 ```
 
 | HTTP | Code | Meaning |
 | :--- | :--- | :--- |
-| `400` | `INVALID_AMOUNT` / `REJECT_UNDERPAID` / `REJECT_AMBIGUOUS` / `INVALID_REGEX` / `INVALID_WEBHOOK_URL` | Input rejected |
+| `400` | `INVALID_AMOUNT` | Must be a positive decimal with **≤ 2 decimal places** (`M4`) |
+| `400` | `INVALID_SENDER_SUFFIX` | `sender_suffix` must be ≥ 4 chars when `trx_id` is omitted (`M3`) |
+| `400` | `REJECT_UNDERPAID` / `REJECT_OVERPAID` | Below required amount, or above when `exact_amount: true` (`M3`) |
+| `400` | `REJECT_DEBIT` | Outgoing/debit SMS cannot be claimed as an incoming payment (`C2`) |
+| `400` | `INVALID_REGEX` / `UNSAFE_REGEX` / `INVALID_WEBHOOK_URL` | Rule validation or ReDoS / SSRF rejection (`H2`, `M11`) |
 | `401` | `UNAUTHORIZED` | Missing/invalid JWT, API key, or device token |
-| `403` | `FORBIDDEN` | Authenticated device requested another device's config |
-| `404` | `NOT_FOUND` / `REJECT_NOT_FOUND` | Record or unmatched payment missing |
-| `409` | `DUPLICATE_BURST` | Same phone + USSD + steps triggered within 3s (bypass with `"allow_duplicate": true`) |
+| `403` | `ADMIN_ONLY` / `FORBIDDEN` | Scoped API key on admin route, or cross-device ownership mismatch (`H3`, `H6`) |
+| `404` | `NOT_FOUND` / `REJECT_NOT_FOUND` | Unknown execution/device/payment |
+| `409` | `DUPLICATE_BURST` | Same phone + USSD + steps triggered within 3s (`allow_duplicate: true` overrides) |
+| `409` | `IDEMPOTENCY_KEY_MISMATCH` / `IDEMPOTENCY_IN_PROGRESS` | `Idempotency-Key` reused with different body or concurrent duplicate in flight (`H4`) |
 | `409` | `DEVICE_PAUSED` | Target device has `config.paused = true` |
-| `409` | `REJECT_ALREADY_CLAIMED` | Exact `trx_id` already claimed (or lost atomic race) |
-| `409` | `REJECT_AMBIGUOUS` | Multiple unused payments matched (provide `trx_id` or `sender_suffix`) |
-| `410` | `REJECT_EXPIRED` | Exact `trx_id` exists but is older than 48 hours (`EXPIRED`) |
-| `429` | `RATE_LIMITED` | Sliding-window limit hit (includes `Retry-After` header) |
-| `429` | `DEVICE_QUEUE_FULL` | Device already has `10` queued commands waiting |
-| `503` | `STORAGE_NOT_CONFIGURED` | Vercel serverless started without Postgres or MongoDB URI |
+| `409` | `REJECT_ALREADY_CLAIMED` / `REJECT_VOIDED` / `REJECT_AMBIGUOUS` | Payment already claimed, voided/refunded, or multiple unused matches |
+| `410` | `REJECT_EXPIRED` | Exact `trx_id` exists but is older than the 48-hour claim window |
+| `429` | `RATE_LIMITED` / `DEVICE_QUEUE_FULL` | Sliding-window limit hit (`Retry-After` header) or 10 queued commands per device |
+| `503` | `AUTH_NOT_CONFIGURED` / `DEVICE_AUTH_NOT_CONFIGURED` / `STORAGE_NOT_CONFIGURED` | Missing required server env configuration |
 
 ---
 
-## 3. Rate Limits & Anti-Spam Guards
+## 3. Security & Reliability Guards
 
-Bypassable in local test suites via `DISABLE_RATE_LIMIT=1`.
+Bypassable in local test suites via `DISABLE_RATE_LIMIT=1`. Proxy forwarding headers (`X-Forwarded-For`, `X-Real-IP`) are trusted **only** when `TRUST_PROXY=1` or `VERCEL=1` (`H5`).
 
 | Bucket | Default Limit | Scope |
 | :--- | :--- | :--- |
@@ -53,31 +59,36 @@ Bypassable in local test suites via `DISABLE_RATE_LIMIT=1`.
 | Verify payment | `60` req / `60s` | Client IP |
 | Trigger USSD | `40` req / `60s` | Client IP |
 | Device ingest / heartbeat | `180` req / `60s` | Client IP |
-| WebSocket frames | `80` frames / `10s` | Per socket connection |
+| WebSocket device frames | `80` frames / `10s` | Per socket |
+| WebSocket USSD responses (`ws_resp:`) | `120` frames / `10s` | Per socket (separate bucket so SMS bursts never drop USSD results, `H7`) |
+| UI WebSocket clients | `100` concurrent sockets | Global cap |
 
-Additional reliability guards:
-- **Idempotency**: Pass `Idempotency-Key: <unique-key>` on `POST /api/trigger` (10-minute TTL). Replays return the original response with header `X-Idempotent-Replay: true` without dispatching a second USSD.
-- **Duplicate Burst Guard**: Identical `(device_id, sim_slot, ussd_code, steps)` within `3s` returns `409 DUPLICATE_BURST` unless `allow_duplicate: true`.
-- **Queue Cap & Expiry**: Max `10` pending queued commands per device; max `15` menu steps; every command includes `expires_at` (`120s` TTL). Expired commands are automatically transitioned to `expired` on poll/read and skipped by the Android agent.
-- **Cancel Queued Command**: `POST /api/executions/:id/cancel` or `DELETE /api/executions/:id` cancels a `queued` command before the phone claims it.
-- **SSRF Webhook Guard**: Cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`, `169.254.170.2`, `fd00:ec2::254`) are **always** blocked. Loopback/private RFC1918 ranges are blocked unless `ALLOW_LOCAL_WEBHOOKS=1` (or `NODE_ENV=test`).
-- **ReDoS Guard (Node)**: Rejects nested-quantifier regex patterns in payment rules before evaluation.
+Key hardening guarantees:
+- **SMS Sender Anti-Spoofing (`C1`)**: Every payment method carries `allowed_senders` (defaults: `bKash` → `["bKash"]`, `Nagad` → `["NAGAD", "Nagad"]`). Checked strictly on SMS ingestion (USSD responses bypass sender check).
+- **Credit-Only & Debit Isolation (`C2`)**: Default bKash extractor matches incoming credits (`received|cash in|payment received`, `from`). Any rule matching a `DEBIT` transaction stores `status: "RECORDED"`, skips outbound payment webhooks, and fails `/api/verify` with `400 REJECT_DEBIT`.
+- **Sensitive USSD Redaction (`H1`)**: Template variables matching `pin|mpin|tpin|epin|pass|password|secret|otp|cvv|token` (or explicit `sensitive_indices`) are replaced with `••••` immediately on WebSocket dispatch, immediately after HTTP poll claim, and in all API/WS/history outputs.
+- **Atomic Idempotency (`H4`)**: `Idempotency-Key` on `POST /api/trigger` reserves atomically before dispatch with a SHA-256 payload fingerprint (`10m` TTL). Replays return `X-Idempotent-Replay: true`.
+- **DB-Before-WS & Rollback (`H7`)**: Commands are persisted before WebSocket transmit and rolled back to `queued` if send fails. Reconnect draining claims 1 command at a time with rollback. Deleting a device closes its live WebSocket immediately.
+- **Command & Execution Expiry (`M2`)**: Queued commands expire after `120s`; `dispatched`/`running` commands with no terminal report expire to `timeout` after `180s` (with sensitive steps scrubbed).
+- **SSRF Webhook Guard (`H2`)**: Disables HTTP redirects (`manual`/`none`), performs live DNS resolution before connecting, rejects URLs containing embedded userinfo (`user:pass@`), and blocks loopback, RFC1918, CGNAT (`100.64.0.0/10`), IPv4-mapped IPv6, ULA (`fc00::/7`), link-local (`169.254.0.0/16`, `fe80::/10`), multicast, and cloud metadata endpoints.
+- **CSV Formula Injection Protection (`M10`)**: Cells beginning with `=`, `+`, `-`, `@`, `\t`, or `\r` are prefixed with `'`.
+- **ReDoS Guard & Sandbox Cap (`M11`)**: Rejects nested/ambiguous regex quantifiers; `/api/methods/test` caps `raw_text` at `4000` characters.
 
 ---
 
 ## 4. HTTP Endpoints
 
 ### Public / Health
-- `GET /api/health` — Returns `{ ok, engine, version: "2.1.0", storage, realtime, auth_configured, uptime_sec, devices_online }`.
-- `POST /api/login` — Body `{ username, password }` → `{ token, expires_in, user }`.
-- `GET /api/sync` *(Admin)* — Full initial dashboard snapshot (`devices`, `payments`, `scripts`, `methods`, `ussd_logs`, `sms_logs`, `device_logs`, `credentials`, `meta`).
+- `GET /api/health` — Returns redacted status `{ ok, engine, version: "2.2.0", storage, realtime, auth_configured, device_auth_configured, timestamp }` (no env variable name disclosure, `L3`).
+- `POST /api/login` — Body `{ username, password }` → `{ token, expires_in, username }`.
+- `GET /api/sync` *(Admin JWT)* — Full initial dashboard snapshot (`devices`, `payments`, `scripts`, `methods`, `ussd_logs`, `sms_logs`, `device_logs`, `credentials`).
 
-### Devices & Remote Control (Admin unless noted)
-- `GET /api/devices` — Lists devices with live telemetry, SIM slots, online status, transport (`websocket` | `http_poll`), and current `config`.
-- `GET /api/devices/:id/config` — Returns `{ device_id, config }` (Admin **or** matching device token).
-- `PUT /api/devices/:id/config` — Updates remote device config, increments `version`, clamps all numeric fields, enforces `poll_active_ms <= poll_idle_ms <= poll_deep_ms`, pushes `{ type: "CONFIG_UPDATE", config }` over WebSocket if live or returns `delivery: "next_heartbeat"`.
-- `POST /api/devices/:id/actions` — Body `{ action }` where `action` is one of `sync_sms`, `refresh_sims`, `wake_home`, `reconnect`, `ping` (`120s` TTL; WS push `DEVICE_ACTION` or drained on next heartbeat).
-- `DELETE /api/devices/:id` — Removes device metadata.
+### Devices & Remote Control
+- `GET /api/devices` *(Admin JWT / API Key)* — Lists devices with live telemetry, SIMs, status, transport, and config.
+- `GET /api/devices/:id/config` *(Admin JWT or matching phone)* — Returns `{ device_id, config }`.
+- `PUT /api/devices/:id/config` *(Admin JWT)* — Updates remote config (`version++`, clamps numeric timings, enforces `poll_active_ms <= poll_idle_ms <= poll_deep_ms`, includes `sms_sender_allowlist`).
+- `POST /api/devices/:id/actions` *(Admin JWT)* — Body `{ action }` (`sync_sms`, `refresh_sims`, `wake_home`, `reconnect`, `ping`).
+- `DELETE /api/devices/:id` *(Admin JWT)* — Removes device and immediately closes any active WebSocket session.
 
 ### Remote Device Config Schema
 ```json
@@ -93,6 +104,7 @@ Additional reliability guards:
   "dismiss_after_ussd": true,
   "keep_awake_on_charge": false,
   "paused": false,
+  "sms_sender_allowlist": [],
   "inter_command_delay_ms": 1500,
   "poll_active_ms": 4000,
   "poll_idle_ms": 12000,
@@ -104,69 +116,58 @@ Additional reliability guards:
   "settling_delay_ms": 600
 }
 ```
-- `transport_mode`: `AUTO` | `WEBSOCKET` | `HTTP_POLL`
-- `execution_method`: `AUTO` | `ACCESSIBILITY` | `TELEPHONY`
-- `default_sim_slot`: `-1` (auto) or `0..3`
 
-### USSD Execution & Scripts (Admin / API Key)
-- `POST /api/trigger` — Body `{ device_id, sim_slot?, ussd_code?, steps?, script_id?, variables?, allow_duplicate? }`. Supports `Idempotency-Key` header. Returns `200` (`DISPATCHED` via WebSocket) or `202` (`QUEUED` for HTTP poll) with `{ execution_id, status, delivery, expires_at, payload }`.
-- `GET /api/executions/:id` — Returns execution record (`queued` | `dispatched` | `running` | `completed` | `failed` | `timeout` | `cancelled` | `expired`).
-- `POST /api/executions/:id/cancel` and `DELETE /api/executions/:id` — Cancels a `queued` execution.
-- `GET /api/scripts`, `POST /api/scripts`, `DELETE /api/scripts/:id` — Manage reusable USSD scripts supporting `{{VAR}}` template substitution.
+### USSD Execution & Scripts
+- `POST /api/trigger` *(Admin JWT / API Key)* — Body `{ device_id, sim_slot?, ussd_code?, steps?, script_id?, variables?, sensitive_indices?, success_pattern?, allow_duplicate? }`. Supports `Idempotency-Key`. Returns `200` (`DISPATCHED`) or `202` (`QUEUED`) with redacted steps.
+- `GET /api/executions/:id` *(Admin JWT / API Key)* — Returns execution record (steps redacted).
+- `POST /api/executions/:id/cancel` and `DELETE /api/executions/:id` *(Admin JWT / API Key)* — Cancels a `queued` execution and redacts sensitive steps.
+- `GET /api/scripts` *(Admin JWT / API Key)*; `POST /api/scripts`, `DELETE /api/scripts/:id` *(Admin JWT)* — Manage reusable USSD scripts (`{{VAR}}` templates + optional `success_pattern` regex).
 
-### Payments & Extraction Rules (Admin / API Key)
-- `GET /api/payments` — Lists captured payments (`UNUSED`, `CLAIMED`, `EXPIRED`).
-- `POST /api/verify` — Atomic payment claim. Body `{ trx_id?, sender_suffix?, method?, amount }`. Exact integer `amount_minor` math (no floating-point drift). At least `trx_id` or `sender_suffix` is required.
-- `GET /api/methods`, `POST /api/methods`, `DELETE /api/methods/:identifier` — Manage payment SMS/USSD regex rules and optional webhook URL.
-- `POST /api/methods/test` — Dry-run regex test `{ raw_text, extractors }`.
+### Payments & Extraction Rules
+- `GET /api/payments` *(Admin JWT / API Key; `raw_log` stripped for API keys)* — Supports query params `status` (`UNUSED|CLAIMED|RECORDED|VOID|REFUNDED|EXPIRED`), `method`, `q`, `limit` (`1..500`), `offset` (`M12`).
+- `GET /api/payments/export.csv` *(Admin JWT)* — Formula-safe RFC-4180 CSV export honoring the same filter params (`M10`).
+- `PATCH /api/payments/:id` *(Admin JWT)* — Manual status override `{ status: "UNUSED"|"CLAIMED"|"VOID"|"REFUNDED", note? }`. Broadcasts `PAYMENT_DETECTED`.
+- `POST /api/payments/:id/retry-webhook` *(Admin JWT, Node.js engine)* — Re-dispatches outbound webhook for a captured payment.
+- `POST /api/verify` *(Admin JWT / API Key)* — Atomic claim `{ trx_id?, sender_suffix?, method?, order_id?, exact_amount?, amount }`. Returns `{ status: "SUCCESS", replayed, overpaid_minor, payment }` (`X-Idempotent-Replay: true` when replayed by `order_id`). Broadcasts `PAYMENT_DETECTED` (`L5`).
+- `GET /api/methods`, `POST /api/methods`, `DELETE /api/methods/:identifier` *(Admin JWT)* — Manage payment rules (`allowed_senders`, `extractors`, `webhook_url`, `active`).
+- `POST /api/methods/test` *(Admin JWT)* — Dry-run regex + sender whitelist check `{ raw_text, sms_sender?, allowed_senders?, extractors }`.
 
-### Feeds & Credentials (Admin)
+### Feeds, Audit & Credentials *(Admin JWT)*
 - `GET /api/ussd/history` — Recent USSD execution results.
-- `GET /api/sms` — Recent captured SMS messages.
-- `GET /api/device/logs` — Recent remote diagnostic logs.
-- `GET /api/credentials` — Returns configured API key info and auth/webhook flags.
+- `GET /api/sms` — Recent captured SMS messages (includes `sim_slot` when reported).
+- `GET /api/device/logs` — Recent diagnostic logs.
+- `GET /api/audit` *(Node.js engine)* — Administrative audit log (`actor`, `role`, `action`, `target`, `detail`, `ip`, `timestamp`).
+- `GET /api/credentials` — Returns configured API key and security flags.
 
-### Device HTTP Transport (Android Phone — `Authorization: Bearer <token>` + `X-Device-Id`)
-Used automatically on Vercel serverless or whenever WebSocket is unavailable:
-- `POST /api/device/heartbeat` — Reports telemetry (`device_id`, `model`, `app_version`, `battery_level`, `is_charging`, `battery_temp_c`, `signal_level`, `is_screen_on`, `is_locked`, `is_device_secure`, `queue_size`, `config_version`, `sims`).
-  Returns:
-  ```json
-  {
-    "ok": true,
-    "device_id": "phone-1",
-    "server_time": 1765000000000,
-    "config_version": 3,
-    "config": { "...included only when client config_version < server..." },
-    "actions": [{ "id": "act_...", "action": "wake_home", "created_at": 1765000000000 }]
-  }
-  ```
-- `GET /api/ussd/pending` — Atomically claims queued, non-expired commands (FIFO; `FOR UPDATE SKIP LOCKED` in Postgres).
-- `POST /api/ussd/response` — Reports execution status and final USSD response.
-- `POST /api/device/sms` — Submits single SMS or `{ messages: [...] }` batch (`sender`, `body`, `timestamp`, `device_id`, `sim_slot`).
-- `POST /api/device/logs` — Optional diagnostic line/batch (when `remote_debug_logs` is enabled).
+### Device HTTP Transport *(Android Phone — `X-Device-Token` / `Authorization: Bearer` + `X-Device-Id`)*
+- `POST /api/device/heartbeat` — Telemetry + piggybacked remote `config` (when stale) & pending `actions`.
+- `GET /api/ussd/pending` — Atomically claims queued, non-expired commands (FIFO; scrubs sensitive step indices after claim).
+- `POST /api/ussd/response` — Reports execution update. Enforces existence (`404`), device ownership (`403`), terminal-state idempotency (`200 { ignored: true }`), and `success_pattern` evaluation (`H6`, `M8`).
+- `POST /api/device/sms` — Single SMS or `{ messages: [...] }` batch (`sender`, `body`, `timestamp`, `sim_slot?`).
+- `POST /api/device/logs` — Optional diagnostic line/batch.
 
 ---
 
 ## 5. WebSocket Protocol (Self-Hosted / VPS)
 
-- **Phone Socket**: `ws(s)://<host>/ws?device_id=<id>&token=<device_token>` (or `Authorization: Bearer <token>` + `X-Device-Id: <id>` headers)
-  - **Phone → Server**: `DEVICE_INFO`, `HEARTBEAT`, `DEVICE_SMS`, `DEVICE_SMS_BATCH`, `DEVICE_LOG`, `USSD_RESPONSE` (and legacy `{ execution_id, status, response }`)
-  - **Server → Phone**: Direct execution JSON (`{ execution_id, ussd_code, steps, sim_slot?, expires_at }`), `CONFIG_UPDATE` (`{ type, config }`), `DEVICE_ACTION` (`{ type, action, timestamp }`)
-- **Dashboard Socket**: `ws(s)://<host>/ui?token=<jwt>`
-  - Pushes real-time events (`DEVICE_STATUS`, `DEVICE_SIMS`, `DEVICE_CONFIG_UPDATED`, `DEVICE_REMOVED`, `USSD_RESULT`, `PAYMENT`, `DEVICE_SMS`, `DEVICE_LOG`).
-  - Dashboard automatically falls back to `6s` HTTP polling on serverless hosts where WebSocket is absent.
+- **Phone Socket**: `ws(s)://<host>/ws?device_id=<id>&token=<device_token>` (or `X-Device-Token` / `Authorization: Bearer` + `X-Device-Id` headers)
+  - **Phone → Server**: `DEVICE_INFO`, `HEARTBEAT`, `DEVICE_SMS`, `DEVICE_SMS_BATCH`, `DEVICE_LOG`, `USSD_RESPONSE`
+  - **Server → Phone**: Direct execution JSON (`{ execution_id, ussd_code, steps, sim_slot?, expires_at }`), `CONFIG_UPDATE`, `DEVICE_ACTION`
+- **Dashboard Socket**: `ws(s)://<host>/ui?token=<admin_jwt>` *(Admin JWT only; max 100 clients)*
+  - Pushes real-time events: `DEVICE_STATUS`, `DEVICE_SIMS`, `DEVICE_CONFIG_UPDATED`, `DEVICE_REMOVED`, `COMMAND_DISPATCHED`, `USSD_RESULT`, `PAYMENT_DETECTED`, `DEVICE_SMS`, `DEVICE_LOG`.
+  - Dashboard re-syncs automatically on WS reconnect, browser `online`, and tab foreground, and re-probes WS every `5m` if fallen back to HTTP polling (`M7`).
 
 ---
 
-## 6. Outbound Payment Webhooks
+## 6. Outbound Payment Webhooks & Ops Alerts
 
-When a payment method has a `webhook_url`, the backend sends `POST <webhook_url>` with:
+For `CREDIT` payments (`status: "UNUSED"`), when `webhook_url` is set, the backend sends `POST <webhook_url>` with:
 - `Content-Type: application/json`
 - `X-Gateway-Event: payment.captured`
-- `X-Gateway-Delivery-Id: <uuid>` (safe for consumer deduplication)
+- `X-Gateway-Delivery-Id: <uuid>` (idempotency key preserved across the automatic retry, `L4`)
 - `X-Gateway-Signature: sha256=<hex>` (HMAC-SHA256 of raw JSON body when `WEBHOOK_SECRET` is configured)
 
-On Vercel serverless (`api/index.js`), webhook delivery is awaited with a `4s` timeout before returning from the SMS ingest function so the runtime never terminates the request mid-flight.
+Transient network/5xx errors retry once with backoff. `DEBIT` (`RECORDED`) payments never trigger `payment.captured`. On Node.js, optional `ALERT_WEBHOOK_URL` sends operational alerts (high battery temp, offline phone).
 
 ---
 
@@ -176,4 +177,4 @@ On Vercel serverless (`api/index.js`), webhook delivery is awaited with a `4s` t
 epa://setup?url=https%3A%2F%2Fgateway.example.com&id=phone-1&token=secret
 ```
 
-Supported directly by Android intent filter and 1-tap clipboard paste in the Android app.
+Rendered as an inline SVG QR code inside **Phones → Pair**. The Android app displays an explicit confirmation dialog showing server URL, device ID, and token replacement before saving (`C4`).

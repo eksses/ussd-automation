@@ -1,22 +1,28 @@
 use crate::auth::{
     create_jwt, extract_bearer, get_auth_config, resolve_device_id, safe_equal, sanitize_device_id,
-    sha256_hex, verify_admin_token, AuthUser, DeviceAuth,
+    sha256_hex, verify_admin_jwt, AdminOnly, AuthUser, DeviceAuth,
 };
-use crate::extractor::{extract_payment, is_valid_webhook_url, validate_extractors};
-use crate::gateway::{ingest_sms_batch, ingest_ussd_response, GatewayState};
+use crate::extractor::{
+    csv_escape_cell, extract_payment, is_sensitive_var_name, is_valid_webhook_url,
+    matches_allowed_sender, redact_steps, validate_extractors, MAX_TEST_TEXT_LEN,
+};
+use crate::gateway::{
+    ingest_sms_batch, ingest_ussd_response, GatewayState, IdempotencyRecord, UssdIngestOutcome,
+};
 use crate::models::{
-    normalize_timestamp_ms, DeviceConfigPatch, DevicePatch, Extractor, IncomingSms, PaymentMethod,
-    TriggerRequest, UssdRequest, UssdResponseDoc, UssdScript, BURST_WINDOW_MS, COMMAND_TTL_MS,
-    IDEMPOTENCY_TTL_MS, MAX_PENDING_PER_DEVICE,
+    normalize_sender_list, normalize_timestamp_ms, DeviceConfigPatch, DevicePatch, Extractor,
+    IncomingSms, PaymentMethod, TriggerRequest, UssdRequest, UssdResponseDoc, UssdScript,
+    BURST_WINDOW_MS, COMMAND_TTL_MS, IDEMPOTENCY_TTL_MS, MAX_PENDING_PER_DEVICE,
 };
 use crate::ratelimit::client_ip;
 use crate::storage::VerifyError;
 use axum::{
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{ConnectInfo, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use dashmap::mapref::entry::Entry;
 use futures_util::stream::StreamExt;
 use mongodb::bson::{doc, oid::ObjectId, to_bson};
 use mongodb::options::ReturnDocument;
@@ -24,9 +30,10 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-pub const ENGINE_VERSION: &str = "2.1.0";
+pub const ENGINE_VERSION: &str = "2.2.0";
 
 fn rate_limit_resp(retry_after: i64) -> Response {
     let mut resp = (
@@ -71,8 +78,7 @@ pub async fn health() -> impl IntoResponse {
         "realtime": "websocket",
         "storage": "mongodb",
         "auth_configured": cfg.configured,
-        "missing_env": cfg.missing,
-        "using_dev_defaults": cfg.using_dev_defaults,
+        "device_auth_configured": !cfg.device_tokens.is_empty(),
         "timestamp": chrono::Utc::now().timestamp_millis(),
     }))
 }
@@ -84,13 +90,14 @@ pub struct LoginRequest {
 }
 
 pub async fn login(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Response {
     let (allowed, _, retry) = state
         .limiter
-        .check(&format!("login:{}", client_ip(&headers)), 15, 60_000);
+        .check(&format!("login:{}", client_ip(&headers, peer)), 15, 60_000);
     if !allowed {
         return rate_limit_resp(retry);
     }
@@ -99,7 +106,7 @@ pub async fn login(
         return err_resp(
             StatusCode::SERVICE_UNAVAILABLE,
             "AUTH_NOT_CONFIGURED",
-            format!("Configure {} in environment variables.", cfg.missing.join(", ")),
+            "Server authentication environment variables are not configured.",
         );
     }
 
@@ -135,7 +142,8 @@ pub async fn login(
     }
 }
 
-pub async fn sync_all(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> Response {
+pub async fn sync_all(_auth: AdminOnly, State(state): State<Arc<GatewayState>>) -> Response {
+    let _ = state.db.expire_stale_commands(None).await;
     let now = chrono::Utc::now().timestamp_millis();
 
     let raw_devs = match state.db.list_devices().await {
@@ -156,7 +164,11 @@ pub async fn sync_all(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -
             .then_with(|| b.last_seen.cmp(&a.last_seen))
     });
 
-    let payments = state.db.list_payments(None, 200).await.unwrap_or_default();
+    let payments = state
+        .db
+        .list_payments(None, None, None, 200, 0)
+        .await
+        .unwrap_or_default();
     let methods: Vec<_> = state
         .db
         .methods
@@ -250,7 +262,7 @@ pub async fn list_devices(_auth: AuthUser, State(state): State<Arc<GatewayState>
 }
 
 pub async fn delete_device(
-    _auth: AuthUser,
+    _auth: AdminOnly,
     Path(id): Path<String>,
     State(state): State<Arc<GatewayState>>,
 ) -> Response {
@@ -260,6 +272,7 @@ pub async fn delete_device(
     }
     match state.db.delete_device(&device_id).await {
         Ok(true) => {
+            state.disconnect_device(&device_id);
             state.broadcast_ui(json!({
                 "type": "DEVICE_REMOVED",
                 "device_id": device_id,
@@ -267,7 +280,10 @@ pub async fn delete_device(
             }));
             Json(json!({ "deleted": true, "device_id": device_id })).into_response()
         }
-        Ok(false) => err_resp(StatusCode::NOT_FOUND, "NOT_FOUND", "Device not found."),
+        Ok(false) => {
+            state.disconnect_device(&device_id);
+            err_resp(StatusCode::NOT_FOUND, "NOT_FOUND", "Device not found.")
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()),
     }
 }
@@ -281,19 +297,12 @@ pub async fn get_device_config(
     if device_id.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "INVALID_DEVICE_ID", "Invalid device id.");
     }
-    let cfg_auth = get_auth_config();
-    let x_api = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("");
     let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .map(extract_bearer)
         .unwrap_or_default();
-    let is_admin = (!x_api.is_empty() && !cfg_auth.api_key.is_empty() && safe_equal(x_api, &cfg_auth.api_key))
-        || (!bearer.is_empty() && verify_admin_token(&bearer).is_some());
+    let is_admin = !bearer.is_empty() && verify_admin_jwt(&bearer).is_some();
 
     if !is_admin {
         match resolve_device_id(&headers, None, None) {
@@ -305,7 +314,7 @@ pub async fn get_device_config(
                     "Device may only read its own configuration.",
                 )
             }
-            Err((status, msg)) => return err_resp(status, "UNAUTHORIZED", msg),
+            Err((status, msg)) => return err_resp(status, msg, "Device authentication failed."),
         }
     }
 
@@ -314,7 +323,7 @@ pub async fn get_device_config(
 }
 
 pub async fn update_device_config(
-    _auth: AuthUser,
+    _auth: AdminOnly,
     Path(id): Path<String>,
     State(state): State<Arc<GatewayState>>,
     Json(patch): Json<DeviceConfigPatch>,
@@ -359,7 +368,7 @@ pub struct DeviceActionBody {
 }
 
 pub async fn send_device_action(
-    _auth: AuthUser,
+    _auth: AdminOnly,
     Path(id): Path<String>,
     State(state): State<Arc<GatewayState>>,
     Json(body): Json<DeviceActionBody>,
@@ -523,7 +532,7 @@ pub async fn submit_ussd_response(
         .db
         .upsert_device(&device_id, DevicePatch::default())
         .await;
-    let pay = ingest_ussd_response(
+    match ingest_ussd_response(
         &state,
         &device_id,
         body.execution_id.trim().to_string(),
@@ -531,13 +540,32 @@ pub async fn submit_ussd_response(
         body.response,
         body.timestamp,
     )
-    .await;
-    Json(json!({
-        "success": true,
-        "payment_extracted": pay.is_some(),
-        "payment_id": pay.map(|p| p.internal_id),
-    }))
-    .into_response()
+    .await
+    {
+        UssdIngestOutcome::Accepted(pay) => Json(json!({
+            "success": true,
+            "payment_extracted": pay.is_some(),
+            "payment_id": pay.map(|p| p.internal_id),
+        }))
+        .into_response(),
+        UssdIngestOutcome::IgnoredTerminal => Json(json!({
+            "success": true,
+            "ignored": true,
+            "payment_extracted": false,
+            "payment_id": Value::Null,
+        }))
+        .into_response(),
+        UssdIngestOutcome::DeviceMismatch => err_resp(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "Execution belongs to a different device.",
+        ),
+        UssdIngestOutcome::NotFound => err_resp(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Unknown execution_id.",
+        ),
+    }
 }
 
 pub async fn submit_device_sms(
@@ -633,11 +661,14 @@ pub async fn submit_device_logs(
 #[derive(Deserialize, Default)]
 pub struct ListQuery {
     pub status: Option<String>,
+    pub method: Option<String>,
+    pub q: Option<String>,
     pub limit: Option<i64>,
+    pub offset: Option<u64>,
 }
 
 pub async fn list_sms(
-    _auth: AuthUser,
+    _auth: AdminOnly,
     Query(q): Query<ListQuery>,
     State(state): State<Arc<GatewayState>>,
 ) -> Response {
@@ -649,7 +680,7 @@ pub async fn list_sms(
 }
 
 pub async fn list_device_logs(
-    _auth: AuthUser,
+    _auth: AdminOnly,
     Query(q): Query<ListQuery>,
     State(state): State<Arc<GatewayState>>,
 ) -> Response {
@@ -662,13 +693,14 @@ pub async fn list_device_logs(
 
 pub async fn trigger_script(
     _auth: AuthUser,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Json(req): Json<TriggerRequest>,
 ) -> Response {
     let (allowed, _, retry) = state
         .limiter
-        .check(&format!("trigger:{}", client_ip(&headers)), 40, 60_000);
+        .check(&format!("trigger:{}", client_ip(&headers, peer)), 40, 60_000);
     if !allowed {
         return rate_limit_resp(retry);
     }
@@ -691,26 +723,7 @@ pub async fn trigger_script(
         .take(128)
         .collect();
 
-    if !idemp_key.is_empty() {
-        let now_chk = chrono::Utc::now().timestamp_millis();
-        if let Some(entry) = state.idempotency.get(&idemp_key) {
-            let (code_num, mut cached_body, exp) = entry.value().clone();
-            if exp > now_chk {
-                if let Some(obj) = cached_body.as_object_mut() {
-                    obj.insert("replayed".to_string(), Value::Bool(true));
-                }
-                let st = StatusCode::from_u16(code_num).unwrap_or(StatusCode::OK);
-                let mut resp = (st, Json(cached_body)).into_response();
-                resp.headers_mut().insert(
-                    "x-idempotent-replay",
-                    axum::http::HeaderValue::from_static("true"),
-                );
-                return resp;
-            }
-        }
-    }
-
-    let device_id = req.device_id.trim().to_string();
+    let device_id = sanitize_device_id(&req.device_id);
     if device_id.is_empty() {
         return err_resp(
             StatusCode::BAD_REQUEST,
@@ -720,13 +733,14 @@ pub async fn trigger_script(
     }
 
     let mut final_ussd = req.ussd_code.unwrap_or_default().trim().to_string();
-    let mut final_steps: Vec<String> = req
+    let mut raw_steps: Vec<String> = req
         .steps
         .unwrap_or_default()
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let mut success_pattern = req.success_pattern.unwrap_or_default().trim().to_string();
 
     if let Some(sid) = req.script_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let oid = match ObjectId::parse_str(sid) {
@@ -743,12 +757,15 @@ pub async fn trigger_script(
         match coll.find_one(doc! { "_id": oid }).await {
             Ok(Some(s)) => {
                 final_ussd = s.ussd_code.trim().to_string();
-                final_steps = s
+                raw_steps = s
                     .steps
                     .into_iter()
                     .map(|st| st.trim().to_string())
                     .filter(|st| !st.is_empty())
                     .collect();
+                if success_pattern.is_empty() {
+                    success_pattern = s.success_pattern.unwrap_or_default().trim().to_string();
+                }
             }
             Ok(None) => {
                 return err_resp(
@@ -761,15 +778,52 @@ pub async fn trigger_script(
         }
     }
 
+    if raw_steps.len() > 15 {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "TOO_MANY_STEPS",
+            "Maximum 15 interactive steps allowed.",
+        );
+    }
+
+    // Track sensitive variable positions ({{PIN}}, {{PASS}}, {{OTP}}, {{SECRET}}, etc.)
+    let mut sens_set: HashSet<usize> = HashSet::new();
+    if let Some(indices) = req.sensitive_indices {
+        for i in indices {
+            if i < raw_steps.len() {
+                sens_set.insert(i);
+            }
+        }
+    }
+    if let Ok(tpl_re) = Regex::new(r"\{\{([^}]+)\}\}") {
+        for (idx, st) in raw_steps.iter().enumerate() {
+            for caps in tpl_re.captures_iter(st) {
+                if let Some(m) = caps.get(1) {
+                    if is_sensitive_var_name(m.as_str()) {
+                        sens_set.insert(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut final_steps = raw_steps;
     if let Some(vars) = req.variables {
         for (k, v) in vars {
             let placeholder = format!("{{{{{}}}}}", k);
+            let k_sens = is_sensitive_var_name(&k);
             final_ussd = final_ussd.replace(&placeholder, &v);
-            for step in &mut final_steps {
+            for (idx, step) in final_steps.iter_mut().enumerate() {
+                if k_sens && step.contains(&placeholder) {
+                    sens_set.insert(idx);
+                }
                 *step = step.replace(&placeholder, &v);
             }
         }
     }
+    let mut sens_indices: Vec<usize> = sens_set.into_iter().collect();
+    sens_indices.sort_unstable();
+    let masked_steps = redact_steps(&final_steps, &sens_indices);
 
     if let Ok(tpl_re) = Regex::new(r"\{\{([^}]+)\}\}") {
         let combined = format!("{} {}", final_ussd, final_steps.join(" "));
@@ -809,6 +863,95 @@ pub async fn trigger_script(
     }
 
     let now = chrono::Utc::now().timestamp_millis();
+    let burst_fp = sha256_hex(&format!(
+        "{}|{}|{}|{}",
+        device_id,
+        final_ussd,
+        final_steps.join("|"),
+        req.sim_slot.map(|s| s.to_string()).unwrap_or_default()
+    ));
+
+    // Atomic Idempotency-Key reservation BEFORE dispatch prevents TOCTOU double-dial
+    if !idemp_key.is_empty() {
+        if state.idempotency.len() > 2000 {
+            state.idempotency.retain(|_, v| v.expires_at > now);
+        }
+        match state.idempotency.entry(idemp_key.clone()) {
+            Entry::Occupied(mut occ) => {
+                let existing = occ.get().clone();
+                if existing.expires_at > now {
+                    drop(occ);
+                    if !existing.request_hash.is_empty() && existing.request_hash != burst_fp {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "success": false,
+                                "error": "IDEMPOTENCY_KEY_MISMATCH",
+                                "message": "Idempotency-Key was already used with a different command payload."
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if existing.in_progress {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "success": false,
+                                "error": "IDEMPOTENCY_IN_PROGRESS",
+                                "message": "A request with this Idempotency-Key is currently being processed."
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let mut cached_body = existing.body;
+                    if let Some(obj) = cached_body.as_object_mut() {
+                        obj.insert("replayed".to_string(), Value::Bool(true));
+                    }
+                    let st = StatusCode::from_u16(existing.status_code).unwrap_or(StatusCode::OK);
+                    let mut resp = (st, Json(cached_body)).into_response();
+                    resp.headers_mut()
+                        .insert("x-idempotent-replay", HeaderValue::from_static("true"));
+                    return resp;
+                }
+                occ.insert(IdempotencyRecord {
+                    request_hash: burst_fp.clone(),
+                    in_progress: true,
+                    status_code: 0,
+                    body: Value::Null,
+                    expires_at: now + 60_000,
+                });
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(IdempotencyRecord {
+                    request_hash: burst_fp.clone(),
+                    in_progress: true,
+                    status_code: 0,
+                    body: Value::Null,
+                    expires_at: now + 60_000,
+                });
+            }
+        }
+    }
+
+    let release_idemp = |state: &GatewayState, key: &str| {
+        if !key.is_empty() {
+            state.idempotency.remove_if(key, |_, v| v.in_progress);
+        }
+    };
+
+    if state.db.get_device_config(&device_id).await.paused {
+        release_idemp(&state, &idemp_key);
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "success": false,
+                "error": "DEVICE_PAUSED",
+                "message": format!("Device \"{}\" is paused via remote configuration.", device_id),
+            })),
+        )
+            .into_response();
+    }
+
     let ws_online = state.is_ws_online(&device_id);
     let http_online = if ws_online {
         false
@@ -824,6 +967,7 @@ pub async fn trigger_script(
     };
 
     if !ws_online && !http_online {
+        release_idemp(&state, &idemp_key);
         return (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -836,29 +980,10 @@ pub async fn trigger_script(
             .into_response();
     }
 
-    if final_steps.len() > 15 {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "TOO_MANY_STEPS",
-            "Maximum 15 interactive steps allowed.",
-        );
-    }
-
-    if state.db.get_device_config(&device_id).await.paused {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "success": false,
-                "error": "DEVICE_PAUSED",
-                "message": format!("Device \"{}\" is paused via remote configuration.", device_id),
-            })),
-        )
-            .into_response();
-    }
-
     if !ws_online {
         let queued_cnt = state.db.count_queued_commands(&device_id).await;
         if queued_cnt >= MAX_PENDING_PER_DEVICE {
+            release_idemp(&state, &idemp_key);
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({
@@ -871,13 +996,6 @@ pub async fn trigger_script(
         }
     }
 
-    let burst_fp = sha256_hex(&format!(
-        "{}|{}|{}|{}",
-        device_id,
-        final_ussd,
-        final_steps.join("|"),
-        req.sim_slot.map(|s| s.to_string()).unwrap_or_default()
-    ));
     if idemp_key.is_empty() && !req.allow_duplicate {
         if let Some(prev) = state.bursts.get(&burst_fp) {
             if now - prev.0 < BURST_WINDOW_MS {
@@ -907,7 +1025,7 @@ pub async fn trigger_script(
         .map(|s| s.trim().to_uppercase())
         .filter(|s| matches!(s.as_str(), "AUTO" | "ACCESSIBILITY" | "TELEPHONY"));
 
-    let payload = UssdRequest {
+    let wire_payload = UssdRequest {
         execution_id: execution_id.clone(),
         ussd_code: final_ussd.clone(),
         steps: final_steps.clone(),
@@ -922,12 +1040,51 @@ pub async fn trigger_script(
         expires_at: Some(expires_at),
     };
 
-    let serialized = match serde_json::to_string(&payload) {
+    let serialized = match serde_json::to_string(&wire_payload) {
         Ok(s) => s,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "SERIALIZE_ERROR", e.to_string()),
+        Err(e) => {
+            release_idemp(&state, &idemp_key);
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "SERIALIZE_ERROR", e.to_string());
+        }
     };
 
-    let sent_ws = ws_online && state.dispatch_to_device(&device_id, serialized);
+    let mut stored_payload = wire_payload.clone();
+    let (init_delivery, init_status) = if ws_online {
+        stored_payload.steps = masked_steps.clone();
+        ("websocket", "dispatched")
+    } else {
+        ("http_poll", "queued")
+    };
+
+    // Persist BEFORE dispatching over WebSocket so fast responses never race ahead of DB insert
+    if let Err(e) = state
+        .db
+        .enqueue_command(
+            &execution_id,
+            &device_id,
+            stored_payload,
+            sens_indices,
+            success_pattern,
+            init_delivery,
+            init_status,
+        )
+        .await
+    {
+        release_idemp(&state, &idemp_key);
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string());
+    }
+
+    let sent_ws = if ws_online {
+        if state.dispatch_to_device(&device_id, serialized) {
+            true
+        } else {
+            let _ = state.db.requeue_command(&execution_id, &final_steps).await;
+            false
+        }
+    } else {
+        false
+    };
+
     let (delivery, cmd_status, resp_status, code, msg) = if sent_ws {
         (
             "websocket",
@@ -946,14 +1103,6 @@ pub async fn trigger_script(
         )
     };
 
-    if let Err(e) = state
-        .db
-        .enqueue_command(&execution_id, &device_id, payload.clone(), delivery, cmd_status)
-        .await
-    {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string());
-    }
-
     let _ = state
         .db
         .log_ussd(UssdResponseDoc {
@@ -966,12 +1115,15 @@ pub async fn trigger_script(
         })
         .await;
 
+    let mut safe_payload = wire_payload;
+    safe_payload.steps = masked_steps.clone();
+
     state.broadcast_ui(json!({
         "type": "COMMAND_DISPATCHED",
         "device_id": device_id,
         "execution_id": execution_id,
         "ussd_code": final_ussd,
-        "steps": final_steps,
+        "steps": masked_steps,
         "delivery": delivery,
         "timestamp": now,
     }));
@@ -982,15 +1134,19 @@ pub async fn trigger_script(
         "delivery": delivery,
         "execution_id": execution_id,
         "expires_at": expires_at,
-        "payload": payload,
+        "payload": safe_payload,
     });
     if !idemp_key.is_empty() {
-        if state.idempotency.len() > 2000 {
-            state.idempotency.retain(|_, v| v.2 > now);
-        }
-        state
-            .idempotency
-            .insert(idemp_key, (code.as_u16(), body_json.clone(), now + IDEMPOTENCY_TTL_MS));
+        state.idempotency.insert(
+            idemp_key,
+            IdempotencyRecord {
+                request_hash: burst_fp,
+                in_progress: false,
+                status_code: code.as_u16(),
+                body: body_json.clone(),
+                expires_at: now + IDEMPOTENCY_TTL_MS,
+            },
+        );
     } else if !req.allow_duplicate {
         state.bursts.insert(burst_fp, (now, execution_id));
     }
@@ -1034,7 +1190,7 @@ pub async fn get_execution(
                 "status": cmd.as_ref().map(|c| c.status.clone()).or_else(|| latest.map(|l| l.status.clone())).unwrap_or_else(|| "unknown".to_string()),
                 "delivery": cmd.as_ref().map(|c| c.delivery.clone()),
                 "ussd_code": cmd.as_ref().map(|c| c.payload.ussd_code.clone()),
-                "steps": cmd.as_ref().map(|c| c.payload.steps.clone()).unwrap_or_default(),
+                "steps": cmd.as_ref().map(|c| redact_steps(&c.payload.steps, &c.sensitive_indices)).unwrap_or_default(),
                 "created_at": cmd.as_ref().map(|c| c.created_at),
                 "updated_at": cmd.as_ref().map(|c| c.updated_at),
                 "final_response": cmd.as_ref().and_then(|c| c.final_response.clone()).or_else(|| latest.map(|l| l.response.clone())),
@@ -1047,15 +1203,123 @@ pub async fn get_execution(
     }
 }
 
-pub async fn get_payments(
-    _auth: AuthUser,
+pub async fn export_payments_csv(
+    _auth: AdminOnly,
     Query(q): Query<ListQuery>,
     State(state): State<Arc<GatewayState>>,
 ) -> Response {
-    let status = q.status.as_deref().map(|s| s.trim().to_uppercase());
+    let rows = match state
+        .db
+        .list_payments(q.status.as_deref(), q.method.as_deref(), q.q.as_deref(), 5000, 0)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()),
+    };
+    let mut csv = String::from(
+        "timestamp,method,category,status,amount,trx_id,sender,sms_sender,sim_slot,device_id,order_id,webhook_status\n",
+    );
+    for p in rows {
+        let ts_str = <chrono::Utc as chrono::TimeZone>::timestamp_millis_opt(&chrono::Utc, p.timestamp)
+            .single()
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_default();
+        let sim_str = p
+            .sim_slot
+            .map(|s| format!("SIM {}", s + 1))
+            .unwrap_or_default();
+        let cells = [
+            ts_str,
+            p.method,
+            p.category,
+            p.status,
+            p.amount,
+            p.trx_id.unwrap_or_default(),
+            p.sender,
+            p.sms_sender.unwrap_or_default(),
+            sim_str,
+            p.device_id,
+            p.claimed_reference.unwrap_or_default(),
+            p.webhook_status.unwrap_or_default(),
+        ];
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                csv.push(',');
+            }
+            csv.push_str(&csv_escape_cell(cell));
+        }
+        csv.push('\n');
+    }
+    let filename = format!(
+        "attachment; filename=\"epa-payments-{}.csv\"",
+        chrono::Utc::now().format("%Y-%m-%d")
+    );
+    let mut resp = (StatusCode::OK, csv).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    if let Ok(disp) = HeaderValue::from_str(&filename) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+pub struct UpdatePaymentStatusBody {
+    pub status: String,
+    pub note: Option<String>,
+}
+
+pub async fn update_payment_status(
+    _auth: AdminOnly,
+    Path(id): Path<String>,
+    State(state): State<Arc<GatewayState>>,
+    Json(body): Json<UpdatePaymentStatusBody>,
+) -> Response {
+    match state
+        .db
+        .update_payment_status(id.trim(), &body.status, body.note)
+        .await
+    {
+        Ok(payment) => {
+            state.broadcast_ui(json!({
+                "type": "PAYMENT_DETECTED",
+                "payment": payment,
+                "timestamp": chrono::Utc::now().timestamp_millis(),
+            }));
+            Json(json!({ "ok": true, "payment": payment })).into_response()
+        }
+        Err((status, code, msg)) => err_resp(status, code, msg),
+    }
+}
+
+pub async fn get_payments(
+    auth: AuthUser,
+    Query(q): Query<ListQuery>,
+    State(state): State<Arc<GatewayState>>,
+) -> Response {
     let limit = q.limit.unwrap_or(200).clamp(1, 500) as usize;
-    match state.db.list_payments(status.as_deref(), limit).await {
-        Ok(payments) => Json(payments).into_response(),
+    let offset = q.offset.unwrap_or(0).min(100_000);
+    match state
+        .db
+        .list_payments(
+            q.status.as_deref(),
+            q.method.as_deref(),
+            q.q.as_deref(),
+            limit,
+            offset,
+        )
+        .await
+    {
+        Ok(mut payments) => {
+            if auth.is_api_key {
+                for p in &mut payments {
+                    p.raw_log.clear();
+                }
+            }
+            Json(payments).into_response()
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()),
     }
 }
@@ -1064,18 +1328,24 @@ pub async fn get_payments(
 pub struct VerifyRequest {
     pub trx_id: Option<String>,
     pub sender_suffix: Option<String>,
+    pub method: Option<String>,
+    #[serde(alias = "reference")]
+    pub order_id: Option<String>,
+    #[serde(default)]
+    pub exact_amount: bool,
     pub amount: Value,
 }
 
 pub async fn verify_payment(
-    _auth: AuthUser,
+    auth: AuthUser,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Json(req): Json<VerifyRequest>,
 ) -> Response {
     let (allowed, _, retry) = state
         .limiter
-        .check(&format!("verify:{}", client_ip(&headers)), 60, 60_000);
+        .check(&format!("verify:{}", client_ip(&headers, peer)), 60, 60_000);
     if !allowed {
         return rate_limit_resp(retry);
     }
@@ -1086,14 +1356,44 @@ pub async fn verify_payment(
     };
     match state
         .db
-        .verify_and_claim_payment(req.trx_id, req.sender_suffix, &amount_str)
+        .verify_and_claim_payment(
+            req.trx_id,
+            req.sender_suffix,
+            req.method,
+            req.order_id,
+            req.exact_amount,
+            &amount_str,
+        )
         .await
     {
-        Ok(payment) => (
-            StatusCode::OK,
-            Json(json!({ "status": "SUCCESS", "payment": payment })),
-        )
-            .into_response(),
+        Ok((payment, replayed, overpaid_minor)) => {
+            if !replayed {
+                state.broadcast_ui(json!({
+                    "type": "PAYMENT_DETECTED",
+                    "payment": payment,
+                    "timestamp": chrono::Utc::now().timestamp_millis(),
+                }));
+            }
+            let mut out_pay = payment;
+            if auth.is_api_key {
+                out_pay.raw_log.clear();
+            }
+            let mut resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "SUCCESS",
+                    "replayed": replayed,
+                    "overpaid_minor": overpaid_minor,
+                    "payment": out_pay,
+                })),
+            )
+                .into_response();
+            if replayed {
+                resp.headers_mut()
+                    .insert("x-idempotent-replay", HeaderValue::from_static("true"));
+            }
+            resp
+        }
         Err(VerifyError::NotFound(msg)) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "status": "FAILED", "error": "REJECT_NOT_FOUND", "message": msg })),
@@ -1127,10 +1427,22 @@ pub struct TestMethodRequest {
     #[serde(default)]
     pub raw_text: String,
     #[serde(default)]
+    pub sms_sender: String,
+    #[serde(default)]
+    pub allowed_senders: Vec<String>,
+    #[serde(default)]
     pub extractors: Vec<Extractor>,
 }
 
-pub async fn test_method(_auth: AuthUser, Json(req): Json<TestMethodRequest>) -> Response {
+pub async fn test_method(_auth: AdminOnly, Json(req): Json<TestMethodRequest>) -> Response {
+    let raw_text: String = req.raw_text.chars().take(MAX_TEST_TEXT_LEN).collect();
+    let allowed = normalize_sender_list(req.allowed_senders);
+    let sender_trimmed = req.sms_sender.trim();
+    let sender_allowed = if sender_trimmed.is_empty() {
+        true
+    } else {
+        matches_allowed_sender(sender_trimmed, &allowed)
+    };
     let mut fields = serde_json::Map::new();
     let mut errors = serde_json::Map::new();
     let mut matched_count = 0usize;
@@ -1143,7 +1455,7 @@ pub async fn test_method(_auth: AuthUser, Json(req): Json<TestMethodRequest>) ->
         match Regex::new(&ext.regex) {
             Ok(re) => {
                 let hit = if ext.group_index >= 0 {
-                    re.captures(&req.raw_text)
+                    re.captures(&raw_text)
                         .and_then(|c| c.get(ext.group_index as usize))
                         .map(|m| m.as_str().trim().to_string())
                         .filter(|s| !s.is_empty())
@@ -1164,30 +1476,37 @@ pub async fn test_method(_auth: AuthUser, Json(req): Json<TestMethodRequest>) ->
         }
     }
 
+    let source = if sender_trimmed.is_empty() { "ussd" } else { "sms" };
     let preview = extract_payment(
-        &req.raw_text,
+        &raw_text,
         "sandbox",
         &PaymentMethod {
             id: None,
             name: "sandbox".to_string(),
             identifier: "sandbox".to_string(),
+            allowed_senders: allowed,
             extractors: req.extractors,
             webhook_url: None,
             active: true,
             updated_at: 0,
         },
+        source,
+        sender_trimmed,
+        None,
     );
 
     Json(json!({
         "fields": fields,
         "errors": errors,
         "matched_count": matched_count,
+        "sender_allowed": sender_allowed,
         "would_capture_payment": preview.is_some(),
         "preview": preview.map(|p| json!({
             "amount": p.amount,
             "trx_id": p.trx_id,
             "sender": p.sender,
             "category": p.category,
+            "status": p.status,
             "fee": p.fee,
             "balance": p.balance,
         })),
@@ -1199,6 +1518,8 @@ pub async fn test_method(_auth: AuthUser, Json(req): Json<TestMethodRequest>) ->
 pub struct SaveMethodRequest {
     pub name: String,
     pub identifier: String,
+    #[serde(default)]
+    pub allowed_senders: Vec<String>,
     #[serde(default)]
     pub extractors: Vec<Extractor>,
     #[serde(default)]
@@ -1212,12 +1533,13 @@ fn default_active() -> bool {
 }
 
 pub async fn add_method(
-    _auth: AuthUser,
+    _auth: AdminOnly,
     State(state): State<Arc<GatewayState>>,
     Json(req): Json<SaveMethodRequest>,
 ) -> Response {
     let name = req.name.trim().to_string();
     let identifier = req.identifier.trim().to_lowercase();
+    let allowed_senders = normalize_sender_list(req.allowed_senders);
     let webhook_url = req.webhook_url.unwrap_or_default().trim().to_string();
 
     if name.is_empty() {
@@ -1237,7 +1559,7 @@ pub async fn add_method(
         return err_resp(
             StatusCode::BAD_REQUEST,
             "INVALID_WEBHOOK_URL",
-            "webhook_url must start with http:// or https://.",
+            "webhook_url must be a public http:// or https:// URL without embedded credentials.",
         );
     }
 
@@ -1260,6 +1582,7 @@ pub async fn add_method(
                 "$set": {
                     "name": &name,
                     "identifier": &identifier,
+                    "allowed_senders": allowed_senders.clone(),
                     "extractors": ext_bson,
                     "webhook_url": &webhook_url,
                     "active": req.active,
@@ -1276,6 +1599,7 @@ pub async fn add_method(
             id: None,
             name,
             identifier,
+            allowed_senders,
             extractors: clean_ext,
             webhook_url: Some(webhook_url),
             active: req.active,
@@ -1288,7 +1612,7 @@ pub async fn add_method(
     (StatusCode::OK, Json(saved.into_view())).into_response()
 }
 
-pub async fn get_methods(_auth: AuthUser, State(state): State<Arc<GatewayState>>) -> Response {
+pub async fn get_methods(_auth: AdminOnly, State(state): State<Arc<GatewayState>>) -> Response {
     let coll = state.db.db.collection::<PaymentMethod>("payment_methods");
     let mut cursor = match coll.find(doc! {}).sort(doc! { "identifier": 1 }).await {
         Ok(c) => c,
@@ -1305,7 +1629,7 @@ pub async fn get_methods(_auth: AuthUser, State(state): State<Arc<GatewayState>>
 }
 
 pub async fn delete_method(
-    _auth: AuthUser,
+    _auth: AdminOnly,
     Path(identifier): Path<String>,
     State(state): State<Arc<GatewayState>>,
 ) -> Response {
@@ -1356,7 +1680,7 @@ fn extract_script_oid(id: &Option<String>, mongo_id: &Option<Value>) -> Option<O
 }
 
 pub async fn save_script(
-    _auth: AuthUser,
+    _auth: AdminOnly,
     State(state): State<Arc<GatewayState>>,
     Json(req): Json<SaveScriptRequest>,
 ) -> Response {
@@ -1425,7 +1749,7 @@ pub async fn list_scripts(_auth: AuthUser, State(state): State<Arc<GatewayState>
 }
 
 pub async fn delete_script(
-    _auth: AuthUser,
+    _auth: AdminOnly,
     Path(id): Path<String>,
     State(state): State<Arc<GatewayState>>,
 ) -> Response {
@@ -1444,7 +1768,7 @@ pub async fn delete_script(
 }
 
 pub async fn get_ussd_history(
-    _auth: AuthUser,
+    _auth: AdminOnly,
     Query(q): Query<ListQuery>,
     State(state): State<Arc<GatewayState>>,
 ) -> Response {
@@ -1455,6 +1779,6 @@ pub async fn get_ussd_history(
     }
 }
 
-pub async fn get_credentials(_auth: AuthUser) -> impl IntoResponse {
+pub async fn get_credentials(_auth: AdminOnly) -> impl IntoResponse {
     Json(credentials_json())
 }

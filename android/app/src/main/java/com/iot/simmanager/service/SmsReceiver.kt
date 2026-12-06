@@ -1,9 +1,13 @@
 package com.iot.simmanager.service
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.provider.Telephony
+import android.telephony.SubscriptionManager
+import androidx.core.content.ContextCompat
 import com.iot.simmanager.data.local.SettingsManager
 import com.iot.simmanager.data.remote.models.SmsItemDto
 import com.iot.simmanager.domain.repository.UssdRepository
@@ -16,11 +20,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 /**
- * Incoming SMS receiver that:
+ * Incoming SMS receiver (v2.2):
  * - Concatenates multipart SMS PDUs grouped by sender so long payment alerts never truncate.
- * - Uses `goAsync()` with a 9s timeout so Android does not kill the process during HTTP delivery.
- * - Delivers over WebSocket when connected, or transparently falls back to REST (`/api/device/sms`)
- *   for Vercel serverless deployments.
+ * - Extracts dual-SIM `sim_slot` index (0 = SIM 1, 1 = SIM 2) from intent extras / SubscriptionManager.
+ * - Uses `goAsync()` with a 9s timeout so Android does not kill the process during delivery.
+ * - Persists failed deliveries into an offline retry queue (`enqueueFailedSms`) so payments
+ *   received during transient network outages are never dropped.
  */
 @AndroidEntryPoint
 class SmsReceiver : BroadcastReceiver() {
@@ -32,6 +37,8 @@ class SmsReceiver : BroadcastReceiver() {
         if (intent?.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
         val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent)
         if (parts.isNullOrEmpty()) return
+
+        val simSlot = resolveSimSlot(context, intent)
 
         // Group and concatenate multipart SMS segments in arrival order
         val grouped = LinkedHashMap<String, Pair<StringBuilder, Long>>()
@@ -52,7 +59,8 @@ class SmsReceiver : BroadcastReceiver() {
                 SmsItemDto(
                     sender = sender,
                     body = pair.first.toString().trim(),
-                    timestamp = pair.second
+                    timestamp = pair.second,
+                    simSlot = simSlot
                 )
             }
             .filter { it.body.isNotEmpty() }
@@ -71,12 +79,37 @@ class SmsReceiver : BroadcastReceiver() {
                         settingsManager.setLastSyncedSmsTimestamp(maxTs)
                         AppLogger.i("SmsReceiver", "Forwarded ${items.size} SMS message(s)", localOnly = true)
                     } else {
-                        AppLogger.w("SmsReceiver", "SMS delivery failed; will retry on next sync", localOnly = true)
+                        repository.enqueueFailedSms(items)
+                        AppLogger.w("SmsReceiver", "Queued ${items.size} SMS for offline retry", localOnly = true)
                     }
                 }
             } finally {
                 pending.finish()
             }
         }
+    }
+
+    private fun resolveSimSlot(context: Context, intent: Intent): Int? {
+        val extras = intent.extras ?: return null
+        val subId = extras.getInt(
+            "android.telephony.extra.SUBSCRIPTION_INDEX",
+            extras.getInt("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+        )
+        if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            val subMgr = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+            @Suppress("MissingPermission")
+            val slot = subMgr?.getActiveSubscriptionInfo(subId)?.simSlotIndex
+            if (slot != null && slot in 0..3) return slot
+        }
+        val directSlot = when {
+            extras.containsKey("slot") -> extras.getInt("slot", -1)
+            extras.containsKey("simSlot") -> extras.getInt("simSlot", -1)
+            extras.containsKey("phone") -> extras.getInt("phone", -1)
+            else -> -1
+        }
+        return directSlot.takeIf { it in 0..3 }
     }
 }

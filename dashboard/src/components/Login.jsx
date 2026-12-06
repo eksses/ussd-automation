@@ -5,7 +5,6 @@ import { useStore } from '../store/useStore';
 
 export function Login() {
   const setSession = useStore((s) => s.setSession);
-  const startRealtime = useStore((s) => s.startRealtime);
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
@@ -27,8 +26,8 @@ export function Login() {
     setBusy(true);
     try {
       const res = await api.login(username.trim(), password);
+      // App.jsx automatically triggers startRealtime() when token changes (L9)
       setSession(res.token, res.username || username.trim());
-      startRealtime();
     } catch (err) {
       setError(err.message || 'Sign in failed');
     } finally {
@@ -59,11 +58,9 @@ export function Login() {
             <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
-                Set env vars:{' '}
-                {[
-                  ...(health.missing_env || []),
-                  ...(health.storage === 'unconfigured' ? ['POSTGRES_URL or MONGODB_URI'] : []),
-                ].join(', ')}
+                {!health.auth_configured
+                  ? 'Server authentication environment variables are not configured.'
+                  : 'Database storage is not configured on this server.'}
               </span>
             </div>
           )}

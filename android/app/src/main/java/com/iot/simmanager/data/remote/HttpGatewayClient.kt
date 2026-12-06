@@ -34,7 +34,10 @@ class HttpGatewayClient @Inject constructor(
 
     private fun Request.Builder.withDeviceHeaders(deviceId: String, deviceToken: String): Request.Builder {
         if (deviceId.isNotBlank()) header("X-Device-Id", deviceId)
-        if (deviceToken.isNotBlank()) header("Authorization", "Bearer $deviceToken")
+        if (deviceToken.isNotBlank()) {
+            header("Authorization", "Bearer $deviceToken")
+            header("X-Device-Token", deviceToken)
+        }
         header("Accept", "application/json")
         return this
     }

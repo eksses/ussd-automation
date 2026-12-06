@@ -4,11 +4,35 @@ use std::collections::HashMap;
 
 pub const ONLINE_TTL_MS: i64 = 45_000;
 pub const COMMAND_TTL_MS: i64 = 120_000;
+pub const DISPATCHED_TIMEOUT_MS: i64 = 180_000;
 pub const ACTION_TTL_MS: i64 = 120_000;
 pub const IDEMPOTENCY_TTL_MS: i64 = 10 * 60_000;
 pub const BURST_WINDOW_MS: i64 = 3_000;
 pub const MAX_PENDING_PER_DEVICE: u64 = 10;
 pub const PAYMENT_WINDOW_MS: i64 = 48 * 60 * 60 * 1000;
+
+pub fn normalize_sender_list(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in raw {
+        let trimmed: String = item.trim().chars().take(48).collect();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed);
+            if out.len() >= 32 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn sanitize_sim_slot(slot: Option<i32>) -> Option<i32> {
+    slot.filter(|s| (0..=3).contains(s))
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DeviceConfig {
@@ -18,6 +42,8 @@ pub struct DeviceConfig {
     pub execution_method: String,
     pub default_sim_slot: i32,
     pub sms_forward_enabled: bool,
+    #[serde(default)]
+    pub sms_sender_allowlist: Vec<String>,
     pub remote_debug_logs: bool,
     pub auto_wake_and_home: bool,
     pub dismiss_after_ussd: bool,
@@ -43,6 +69,7 @@ impl Default for DeviceConfig {
             execution_method: "AUTO".to_string(),
             default_sim_slot: -1,
             sms_forward_enabled: true,
+            sms_sender_allowlist: Vec::new(),
             remote_debug_logs: false,
             auto_wake_and_home: true,
             dismiss_after_ussd: true,
@@ -67,6 +94,7 @@ pub struct DeviceConfigPatch {
     pub execution_method: Option<String>,
     pub default_sim_slot: Option<i32>,
     pub sms_forward_enabled: Option<bool>,
+    pub sms_sender_allowlist: Option<Vec<String>>,
     pub remote_debug_logs: Option<bool>,
     pub auto_wake_and_home: Option<bool>,
     pub dismiss_after_ussd: Option<bool>,
@@ -102,6 +130,9 @@ impl DeviceConfig {
         }
         if let Some(v) = patch.sms_forward_enabled {
             self.sms_forward_enabled = v;
+        }
+        if let Some(list) = patch.sms_sender_allowlist {
+            self.sms_sender_allowlist = normalize_sender_list(list);
         }
         if let Some(v) = patch.remote_debug_logs {
             self.remote_debug_logs = v;
@@ -343,6 +374,8 @@ pub struct TriggerRequest {
     pub script_id: Option<String>,
     pub ussd_code: Option<String>,
     pub steps: Option<Vec<String>>,
+    pub sensitive_indices: Option<Vec<usize>>,
+    pub success_pattern: Option<String>,
     pub variables: Option<HashMap<String, String>>,
     pub timeout: Option<i64>,
     pub sim_slot: Option<i32>,
@@ -364,6 +397,10 @@ pub struct UssdCommandDoc {
     pub execution_id: String,
     pub device_id: String,
     pub payload: UssdRequest,
+    #[serde(default)]
+    pub sensitive_indices: Vec<usize>,
+    #[serde(default)]
+    pub success_pattern: String,
     pub delivery: String,
     pub status: String,
     pub created_at: i64,
@@ -417,6 +454,8 @@ pub struct IncomingSms {
     #[serde(default)]
     pub body: String,
     #[serde(default)]
+    pub sim_slot: Option<i32>,
+    #[serde(default)]
     pub timestamp: i64,
 }
 
@@ -433,6 +472,8 @@ pub struct SmsLogDoc {
     #[serde(default)]
     pub body: String,
     #[serde(default)]
+    pub sim_slot: Option<i32>,
+    #[serde(default)]
     pub timestamp: i64,
     #[serde(default)]
     pub is_payment: bool,
@@ -446,6 +487,7 @@ pub struct SmsLogView {
     pub device_id: String,
     pub sender: String,
     pub body: String,
+    pub sim_slot: Option<i32>,
     pub timestamp: i64,
     pub is_payment: bool,
     pub payment_id: Option<String>,
@@ -458,6 +500,7 @@ impl SmsLogDoc {
             device_id: self.device_id,
             sender: self.sender,
             body: self.body,
+            sim_slot: self.sim_slot,
             timestamp: normalize_timestamp_ms(self.timestamp),
             is_payment: self.is_payment,
             payment_id: self.payment_id,
@@ -508,6 +551,8 @@ pub struct PaymentMethod {
     pub name: String,
     pub identifier: String,
     #[serde(default)]
+    pub allowed_senders: Vec<String>,
+    #[serde(default)]
     pub extractors: Vec<Extractor>,
     #[serde(default)]
     pub webhook_url: Option<String>,
@@ -522,6 +567,7 @@ pub struct PaymentMethodView {
     pub id: String,
     pub name: String,
     pub identifier: String,
+    pub allowed_senders: Vec<String>,
     pub extractors: Vec<Extractor>,
     pub webhook_url: String,
     pub active: bool,
@@ -535,6 +581,7 @@ impl PaymentMethod {
             id: self.id.map(|o| o.to_hex()).unwrap_or_else(|| ident.clone()),
             name: self.name,
             identifier: ident,
+            allowed_senders: self.allowed_senders,
             extractors: self.extractors,
             webhook_url: self.webhook_url.unwrap_or_default(),
             active: self.active,
@@ -599,6 +646,10 @@ pub struct Payment {
     #[serde(default)]
     pub sender: String,
     #[serde(default)]
+    pub sms_sender: Option<String>,
+    #[serde(default)]
+    pub sim_slot: Option<i32>,
+    #[serde(default)]
     pub category: String,
     pub method: String,
     pub status: String,
@@ -609,6 +660,12 @@ pub struct Payment {
     pub timestamp: i64,
     #[serde(default)]
     pub claimed_at: Option<i64>,
+    #[serde(default)]
+    pub claimed_reference: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub webhook_status: Option<String>,
     #[serde(default)]
     pub fee: Option<String>,
     #[serde(default)]
@@ -623,13 +680,24 @@ pub struct PaymentView {
     pub amount: String,
     pub amount_minor: i64,
     pub sender: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sms_sender: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sim_slot: Option<i32>,
     pub category: String,
     pub method: String,
     pub status: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub raw_log: String,
     pub device_id: String,
     pub timestamp: i64,
     pub claimed_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook_status: Option<String>,
     pub fee: Option<String>,
     pub balance: Option<String>,
 }
@@ -670,6 +738,8 @@ impl Payment {
             } else {
                 self.sender
             },
+            sms_sender: self.sms_sender,
+            sim_slot: self.sim_slot,
             category: if self.category.is_empty() {
                 "UNKNOWN".to_string()
             } else {
@@ -681,6 +751,9 @@ impl Payment {
             device_id: self.device_id,
             timestamp: ts,
             claimed_at: self.claimed_at.map(normalize_timestamp_ms),
+            claimed_reference: self.claimed_reference,
+            note: self.note,
+            webhook_status: self.webhook_status,
             fee: self.fee,
             balance: self.balance,
         }

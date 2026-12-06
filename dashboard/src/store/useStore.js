@@ -4,6 +4,8 @@ import { api, buildUiWsUrl, getToken, setToken } from '../lib/api';
 let uiSocket = null;
 let pollTimer = null;
 let reconnectTimer = null;
+let wsReprobeTimer = null;
+let networkCleanup = null;
 let socketGen = 0;
 
 function stopRealtime() {
@@ -12,9 +14,17 @@ function stopRealtime() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  if (wsReprobeTimer) {
+    clearInterval(wsReprobeTimer);
+    wsReprobeTimer = null;
+  }
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
+  }
+  if (networkCleanup) {
+    networkCleanup();
+    networkCleanup = null;
   }
   if (uiSocket) {
     try {
@@ -140,6 +150,37 @@ export const useStore = create((set, get) => ({
 
     const gen = ++socketGen;
     let fails = 0;
+    let hadConnectedOnce = false;
+
+    const onOnline = () => {
+      if (gen === socketGen && get().token) {
+        get().syncAll(true);
+      }
+    };
+    const onVisibility = () => {
+      if (gen === socketGen && document.visibilityState === 'visible' && get().token) {
+        get().syncAll(true);
+      }
+    };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    networkCleanup = () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+
+    const startFallbackPolling = () => {
+      startPolling();
+      if (wsReprobeTimer) clearInterval(wsReprobeTimer);
+      // M7: Re-probe WebSocket every 5 minutes when temporarily fallen back to polling
+      wsReprobeTimer = setInterval(() => {
+        if (gen !== socketGen || !get().token) return;
+        if (document.visibilityState === 'visible' && get().linkState === 'poll') {
+          fails = 0;
+          openWs();
+        }
+      }, 300_000);
+    };
 
     const openWs = () => {
       if (gen !== socketGen || !get().token) return;
@@ -149,12 +190,20 @@ export const useStore = create((set, get) => ({
 
         ws.onopen = () => {
           if (gen !== socketGen) return ws.close();
+          const isReconnect = hadConnectedOnce;
+          hadConnectedOnce = true;
           fails = 0;
           if (pollTimer) {
             clearInterval(pollTimer);
             pollTimer = null;
           }
+          if (wsReprobeTimer) {
+            clearInterval(wsReprobeTimer);
+            wsReprobeTimer = null;
+          }
           set({ linkState: 'ws' });
+          // M7: Immediately re-sync missed events after reconnect
+          if (isReconnect) get().syncAll(true);
         };
 
         ws.onmessage = (ev) => {
@@ -171,7 +220,7 @@ export const useStore = create((set, get) => ({
           if (gen !== socketGen || !get().token) return;
           fails += 1;
           if (fails >= 2) {
-            startPolling();
+            startFallbackPolling();
             return;
           }
           set({ linkState: 'offline' });
@@ -182,7 +231,7 @@ export const useStore = create((set, get) => ({
           try { ws.close(); } catch { /* ignore */ }
         };
       } catch {
-        startPolling();
+        startFallbackPolling();
       }
     };
 
@@ -213,6 +262,15 @@ export const useStore = create((set, get) => ({
         set((s) => ({
           devices: s.devices.map((d) =>
             d.device_id === msg.device_id ? { ...d, config: msg.config } : d
+          ),
+        }));
+        break;
+      }
+      case 'DEVICE_SIMS': {
+        if (!msg.device_id || !Array.isArray(msg.sims)) return;
+        set((s) => ({
+          devices: s.devices.map((d) =>
+            d.device_id === msg.device_id ? { ...d, sims: msg.sims } : d
           ),
         }));
         break;

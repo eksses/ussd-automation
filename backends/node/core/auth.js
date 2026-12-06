@@ -1,10 +1,12 @@
 'use strict';
 
-const crypto = require('crypto');
+const crypto = require('node:crypto');
 
 // Ephemeral fallback JWT secret for local development only (never used on Vercel/prod).
 const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString('hex');
 let warnedDevDefaults = false;
+let warnedWeakJwt = false;
+let warnedOpenDevices = false;
 
 function isProductionRuntime() {
   return process.env.VERCEL === '1' || process.env.NODE_ENV === 'production';
@@ -17,6 +19,30 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
+/**
+ * Parses `DEVICE_TOKENS` / `DEVICE_TOKEN`.
+ * Supports both shared tokens (`secret1,secret2`) and per-device bound tokens
+ * (`phone-1:secret1,phone-2:secret2`).
+ */
+function parseDeviceTokens(raw) {
+  const entries = [];
+  for (const part of String(raw || '').split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon > 0 && colon < trimmed.length - 1) {
+      const boundId = sanitizeDeviceId(trimmed.slice(0, colon));
+      const token = trimmed.slice(colon + 1).trim();
+      if (boundId && token) {
+        entries.push({ token, boundDeviceId: boundId });
+        continue;
+      }
+    }
+    entries.push({ token: trimmed, boundDeviceId: null });
+  }
+  return entries;
+}
+
 function getAuthConfig() {
   const prod = isProductionRuntime();
   const rawUser = (process.env.ADMIN_USERNAME || '').trim();
@@ -24,27 +50,37 @@ function getAuthConfig() {
   const rawJwt = (process.env.JWT_SECRET || '').trim();
   const apiKey = (process.env.API_KEY || '').trim();
   const webhookSecret = (process.env.WEBHOOK_SECRET || '').trim();
+  const allowOpenDevices = process.env.ALLOW_OPEN_DEVICES === '1';
 
   const deviceTokensRaw = process.env.DEVICE_TOKENS || process.env.DEVICE_TOKEN || '';
-  const deviceTokens = deviceTokensRaw
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const deviceTokenEntries = parseDeviceTokens(deviceTokensRaw);
+  const deviceTokens = deviceTokenEntries.map((e) => e.token);
 
   if (prod) {
     const missing = [];
     if (!rawPass) missing.push('ADMIN_PASSWORD');
     if (!rawJwt) missing.push('JWT_SECRET');
+    else if (rawJwt.length < 16) missing.push('JWT_SECRET (min 16 chars)');
+    if (deviceTokenEntries.length === 0 && !allowOpenDevices && !warnedOpenDevices && process.env.NODE_ENV !== 'test') {
+      warnedOpenDevices = true;
+      console.warn(
+        '[WARN] DEVICE_TOKEN is unset in production. Device endpoints fail closed (503) until DEVICE_TOKEN is configured.'
+      );
+    }
     return {
       configured: missing.length === 0,
       missing,
       usingDevDefaults: false,
+      deviceAuthConfigured: deviceTokenEntries.length > 0,
+      deviceAuthRequired: !allowOpenDevices,
+      allowOpenDevices,
       adminUsername: rawUser || 'admin',
       adminPassword: rawPass,
       jwtSecret: rawJwt,
       apiKey,
       webhookSecret,
       deviceTokens,
+      deviceTokenEntries,
     };
   }
 
@@ -53,20 +89,28 @@ function getAuthConfig() {
     warnedDevDefaults = true;
     console.warn(
       '[WARN] Running with local dev defaults (ADMIN_USERNAME/ADMIN_PASSWORD/JWT_SECRET not fully set). ' +
-      'Set explicit values in .env before exposing this server to a network.'
+        'Set explicit values in .env before exposing this server to a network.'
     );
+  }
+  if (rawJwt && rawJwt.length < 32 && !warnedWeakJwt && process.env.NODE_ENV !== 'test') {
+    warnedWeakJwt = true;
+    console.warn('[WARN] JWT_SECRET is shorter than 32 characters; use a long random secret.');
   }
 
   return {
     configured: true,
     missing: [],
     usingDevDefaults,
+    deviceAuthConfigured: deviceTokenEntries.length > 0,
+    deviceAuthRequired: false,
+    allowOpenDevices,
     adminUsername: rawUser || 'admin',
     adminPassword: rawPass || 'admin123',
     jwtSecret: rawJwt || EPHEMERAL_DEV_SECRET,
     apiKey,
     webhookSecret,
     deviceTokens,
+    deviceTokenEntries,
   };
 }
 
@@ -87,6 +131,7 @@ function signJwt(payload, secret, ttlSeconds = 7 * 24 * 60 * 60) {
   const body = b64urlEncode(
     JSON.stringify({
       ...payload,
+      jti: crypto.randomBytes(8).toString('hex'),
       iat: nowSec,
       exp: nowSec + ttlSeconds,
     })
@@ -130,72 +175,90 @@ function extractBearer(authHeader) {
 
 function sanitizeDeviceId(raw) {
   if (typeof raw !== 'string') return '';
-  const cleaned = raw.trim().replace(/[^a-zA-Z0-9._:@-]/g, '_').slice(0, 64);
-  return cleaned;
+  return raw.trim().replace(/[^a-zA-Z0-9._:@-]/g, '_').slice(0, 64);
 }
 
-function verifyAdminToken(token) {
+function verifyAdminToken(token, { allowApiKey = true } = {}) {
   const cfg = getAuthConfig();
   if (!cfg.configured || !token) return null;
 
-  if (cfg.apiKey && safeEqual(token, cfg.apiKey)) {
+  if (allowApiKey && cfg.apiKey && safeEqual(token, cfg.apiKey)) {
     return { sub: 'api_key', role: 'api' };
   }
 
   const claims = verifyJwt(token, cfg.jwtSecret);
   if (claims && claims.sub) {
-    return { sub: String(claims.sub), role: 'admin' };
+    return { sub: String(claims.sub), role: 'admin', jti: claims.jti || null };
   }
 
   return null;
 }
 
-function authenticateAdmin(req, res, next) {
+function resolveCallerIdentity(req) {
   const cfg = getAuthConfig();
   if (!cfg.configured) {
-    return res.status(503).json({
-      error: 'AUTH_NOT_CONFIGURED',
-      message: `Missing required environment variables: ${cfg.missing.join(', ')}`,
-    });
+    return { ok: false, status: 503, error: 'AUTH_NOT_CONFIGURED', message: 'Server authentication is not configured.' };
   }
 
   const xApiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
   if (xApiKey) {
     if (cfg.apiKey && safeEqual(xApiKey, cfg.apiKey)) {
-      req.user = { sub: 'api_key', role: 'api' };
-      return next();
+      return { ok: true, user: { sub: 'api_key', role: 'api' } };
     }
-    return res.status(401).json({ error: 'INVALID_API_KEY', message: 'Invalid X-API-Key header.' });
+    return { ok: false, status: 401, error: 'INVALID_API_KEY', message: 'Invalid X-API-Key header.' };
   }
 
   const authHeader = req.headers.authorization;
   if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
     const token = extractBearer(authHeader);
-    const identity = verifyAdminToken(token);
+    const identity = verifyAdminToken(token, { allowApiKey: true });
     if (identity) {
-      req.user = identity;
-      return next();
+      return { ok: true, user: identity };
     }
   }
 
-  return res.status(401).json({
-    error: 'UNAUTHORIZED',
-    message: 'Valid Bearer JWT or X-API-Key is required.',
-  });
+  return { ok: false, status: 401, error: 'UNAUTHORIZED', message: 'Valid Bearer JWT or X-API-Key is required.' };
+}
+
+/**
+ * Allows either an admin operator JWT OR a merchant `X-API-Key` (for scoped merchant endpoints:
+ * `/api/verify`, `/api/trigger`, `/api/executions/*`, read-only `/api/payments`, `/api/scripts`, `/api/devices`).
+ */
+function authenticateMerchantOrAdmin(req, res, next) {
+  const resolved = resolveCallerIdentity(req);
+  if (!resolved.ok) {
+    return res.status(resolved.status).json({ error: resolved.error, message: resolved.message });
+  }
+  req.user = resolved.user;
+  return next();
+}
+
+/**
+ * Requires a full admin operator JWT (blocks scoped merchant `X-API-Key` with 403 ADMIN_ONLY).
+ * Prevents a leaked store API key from redirecting webhooks, reading raw SMS OTPs, or editing device configs.
+ */
+function authenticateAdmin(req, res, next) {
+  const resolved = resolveCallerIdentity(req);
+  if (!resolved.ok) {
+    return res.status(resolved.status).json({ error: resolved.error, message: resolved.message });
+  }
+  if (resolved.user.role !== 'admin') {
+    return res.status(403).json({
+      error: 'ADMIN_ONLY',
+      message: 'This endpoint requires an admin JWT session. Merchant API keys are scoped to verify, trigger, and read-only status routes.',
+    });
+  }
+  req.user = resolved.user;
+  return next();
 }
 
 function authenticateAdminOrDevice(req, res, next) {
   const cfg = getAuthConfig();
-  const xApiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
-  if (cfg.configured && xApiKey && cfg.apiKey && safeEqual(xApiKey, cfg.apiKey)) {
-    req.user = { sub: 'api_key', role: 'api' };
-    return next();
-  }
   const authHeader = req.headers.authorization;
   if (cfg.configured && typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
     const token = extractBearer(authHeader);
-    const identity = verifyAdminToken(token);
-    if (identity) {
+    const identity = verifyAdminToken(token, { allowApiKey: false });
+    if (identity && identity.role === 'admin') {
       req.user = identity;
       return next();
     }
@@ -212,22 +275,39 @@ function authenticateAdminOrDevice(req, res, next) {
       message: 'Device may only access its own configuration.',
     });
   }
+  if (devRes.status === 503 || devRes.status === 403) {
+    return res.status(devRes.status).json({ error: devRes.error, message: devRes.message });
+  }
   return res.status(401).json({
     error: 'UNAUTHORIZED',
-    message: 'Valid admin JWT, X-API-Key, or matching device token is required.',
+    message: 'Valid admin JWT or matching device token is required.',
   });
 }
 
 function resolveDeviceIdentity(headers, queryToken = '', queryDeviceId = '') {
   const cfg = getAuthConfig();
+  const xDevToken = typeof headers['x-device-token'] === 'string' ? headers['x-device-token'].trim() : '';
   const authHeader = headers.authorization || '';
-  const token = authHeader ? extractBearer(authHeader) : String(queryToken || '').trim();
+  const token = xDevToken || (authHeader ? extractBearer(authHeader) : String(queryToken || '').trim());
   const explicitId = sanitizeDeviceId(headers['x-device-id'] || queryDeviceId || '');
 
-  if (cfg.deviceTokens.length > 0) {
-    const matched = token && cfg.deviceTokens.some((allowed) => safeEqual(token, allowed));
-    if (!matched) {
+  if (cfg.deviceTokenEntries.length > 0) {
+    const match = token
+      ? cfg.deviceTokenEntries.find((entry) => safeEqual(token, entry.token))
+      : null;
+    if (!match) {
       return { ok: false, status: 401, error: 'INVALID_DEVICE_TOKEN', message: 'Device token rejected.' };
+    }
+    if (match.boundDeviceId) {
+      if (explicitId && explicitId !== match.boundDeviceId) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'DEVICE_ID_MISMATCH',
+          message: 'Device token is bound to a different device_id.',
+        };
+      }
+      return { ok: true, deviceId: match.boundDeviceId };
     }
     const derivedId =
       explicitId ||
@@ -235,7 +315,17 @@ function resolveDeviceIdentity(headers, queryToken = '', queryDeviceId = '') {
     return { ok: true, deviceId: derivedId };
   }
 
-  // No shared DEVICE_TOKEN configured.
+  // Fail closed in production unless operator explicitly set ALLOW_OPEN_DEVICES=1
+  if (isProductionRuntime() && !cfg.allowOpenDevices) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'DEVICE_AUTH_NOT_CONFIGURED',
+      message: 'Configure DEVICE_TOKEN (or DEVICE_TOKENS) on the server before connecting phones.',
+    };
+  }
+
+  // Local dev (or explicit ALLOW_OPEN_DEVICES=1)
   const id = explicitId || sanitizeDeviceId(token);
   if (!id) {
     if (isProductionRuntime()) {
@@ -243,7 +333,7 @@ function resolveDeviceIdentity(headers, queryToken = '', queryDeviceId = '') {
         ok: false,
         status: 401,
         error: 'MISSING_DEVICE_ID',
-        message: 'Provide Authorization: Bearer <token> or X-Device-Id header.',
+        message: 'Provide Authorization: Bearer <token>, X-Device-Token, or X-Device-Id header.',
       };
     }
     return {
@@ -278,6 +368,7 @@ module.exports = {
   verifyJwt,
   verifyAdminToken,
   authenticateAdmin,
+  authenticateMerchantOrAdmin,
   authenticateAdminOrDevice,
   authenticateDevice,
   resolveDeviceIdentity,

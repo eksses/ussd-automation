@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Telephony
+import android.telephony.SubscriptionManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.work.Constraints
@@ -119,6 +120,13 @@ class BackgroundUssdService : Service() {
         _isServiceRunning.value = true
         _statusText.value = "Starting"
         registerNetworkRecovery()
+        serviceScope.launch {
+            val saved = settingsManager.loadSeenExecutionIds()
+            val now = System.currentTimeMillis()
+            synchronized(seenExecutionIds) {
+                for (id in saved) seenExecutionIds[id] = now
+            }
+        }
         startQueueWorker()
         listenToWsStreams()
     }
@@ -373,6 +381,7 @@ class BackgroundUssdService : Service() {
                 )
                 wsClient.sendDeviceInfo(info)
                 repository.flushUnsyncedResponses()
+                repository.flushPendingSms()
                 if (latest.smsForwardEnabled) {
                     syncRecentSms(forceLookbackMinutes = null)
                 }
@@ -382,6 +391,7 @@ class BackgroundUssdService : Service() {
         wsClient.connect(cfg.serverUrl, cfg.deviceId, cfg.deviceToken)
 
         heartbeatJob = serviceScope.launch {
+            var lastPeriodicSmsMs = System.currentTimeMillis()
             while (isActive) {
                 delay(90_000L)
                 val latest = settingsManager.getConfig()
@@ -395,6 +405,12 @@ class BackgroundUssdService : Service() {
                     )
                     wsClient.sendDeviceInfo(info)
                     repository.flushUnsyncedResponses()
+                    repository.flushPendingSms()
+                    val now = System.currentTimeMillis()
+                    if (latest.smsForwardEnabled && now - lastPeriodicSmsMs >= 300_000L) {
+                        syncRecentSms(forceLookbackMinutes = null)
+                        lastPeriodicSmsMs = now
+                    }
                 }
             }
         }
@@ -426,13 +442,29 @@ class BackgroundUssdService : Service() {
 
         transportJob = serviceScope.launch {
             var lastHeartbeatMs = 0L
-            var initialSmsSynced = false
+            var lastSmsSyncMs = 0L
+            var lastWsReprobeMs = System.currentTimeMillis()
             var consecutiveErrors = 0
 
             while (isActive) {
                 val cfg = settingsManager.getConfig()
                 syncChargeWakeLock(cfg)
                 val now = System.currentTimeMillis()
+
+                // Re-probe WebSocket every 5m when in AUTO fallback on a non-serverless host
+                if (cfg.transportMode.equals("AUTO", ignoreCase = true) &&
+                    !GatewayUrlResolver.looksLikeServerlessPollingHost(cfg.serverUrl) &&
+                    now - lastWsReprobeMs >= 300_000L
+                ) {
+                    lastWsReprobeMs = now
+                    val health = httpClient.fetchHealth(cfg.serverUrl).getOrNull()
+                    if (health != null && health.realtime.equals("websocket", ignoreCase = true)) {
+                        AppLogger.i(tag, "Re-probing WebSocket transport", localOnly = true)
+                        _activeTransport.value = "websocket"
+                        startWebSocketMode(cfg)
+                        return@launch
+                    }
+                }
 
                 // Send telemetry heartbeat every 30s on HTTP poll so remote configs & actions arrive fast!
                 if (now - lastHeartbeatMs >= 30_000L || lastHeartbeatMs == 0L) {
@@ -450,9 +482,10 @@ class BackgroundUssdService : Service() {
                             if (act.action.isNotBlank()) handleRemoteAction(act.action)
                         }
                         repository.flushUnsyncedResponses()
-                        if (!initialSmsSynced && cfg.smsForwardEnabled) {
+                        repository.flushPendingSms()
+                        if (cfg.smsForwardEnabled && (lastSmsSyncMs == 0L || now - lastSmsSyncMs >= 300_000L)) {
                             syncRecentSms(forceLookbackMinutes = null)
-                            initialSmsSynced = true
+                            lastSmsSyncMs = now
                         }
                     }
                 }
@@ -525,7 +558,7 @@ class BackgroundUssdService : Service() {
             )
             return
         }
-        // 2. Duplicate execution_id LRU guard (never execute same command twice!)
+        // 2. Duplicate execution_id LRU guard (persisted across process restarts)
         synchronized(seenExecutionIds) {
             if (seenExecutionIds.containsKey(req.executionId)) {
                 AppLogger.w(tag, "Ignored duplicate ${req.executionId}", localOnly = true)
@@ -533,6 +566,7 @@ class BackgroundUssdService : Service() {
             }
             seenExecutionIds[req.executionId] = now
         }
+        settingsManager.recordSeenExecutionId(req.executionId)
         // 3. Respect remote pause switch
         if (settingsManager.getConfig().paused) {
             repository.recordAndSendResponse(
@@ -638,8 +672,12 @@ class BackgroundUssdService : Service() {
                 else -> {
                     if (steps.isEmpty()) {
                         val silent = telephonyExecutor.executeSingleShot(req.ussdCode, simSlot, timeoutMs)
+                        // H10: Never blindly re-dial parameterized USSD strings (e.g. *247*1*num*amt*pin#)
+                        // via Tier-2 after a Tier-1 failure, avoiding duplicate money transfers.
+                        val allowTier2Fallback = !isParameterizedUssd(req.ussdCode)
                         if (silent is UssdExecutionResult.Failure &&
                             silent.status == "failed" &&
+                            allowTier2Fallback &&
                             AccessibilityStateManager.isServiceBound.value
                         ) {
                             executeInteractiveTier2(req, steps, simSlot, cfg)
@@ -740,16 +778,37 @@ class BackgroundUssdService : Service() {
         )
     }
 
+    private fun isParameterizedUssd(code: String): Boolean {
+        val inner = code.trim().trimStart('*').trimEnd('#')
+        // Two or more '*' segments after the root code indicates arguments/transfers (e.g. *247*1*017...*500#)
+        return inner.count { it == '*' } >= 2
+    }
+
     private suspend fun syncRecentSms(forceLookbackMinutes: Int?) {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
             return
         }
         val now = System.currentTimeMillis()
         val stored = settingsManager.getLastSyncedSmsTimestamp()
+        // M1: 2-minute overlap catches SMS that arrived during clock skew or brief out-of-order writes;
+        // gateway deduplicates strictly by SHA-256 fingerprint.
         val sinceTs = when {
             forceLookbackMinutes != null -> now - forceLookbackMinutes * 60_000L
-            stored > 0L -> stored
+            stored > 0L -> (stored - 120_000L).coerceAtLeast(0L)
             else -> now - 10 * 60_000L
+        }
+
+        val subToSlot = HashMap<Int, Int>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching {
+                val subMgr = getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+                @Suppress("MissingPermission")
+                subMgr?.activeSubscriptionInfoList.orEmpty().forEach { info ->
+                    if (info.simSlotIndex in 0..3) subToSlot[info.subscriptionId] = info.simSlotIndex
+                }
+            }
         }
 
         val items = mutableListOf<SmsItemDto>()
@@ -758,7 +817,8 @@ class BackgroundUssdService : Service() {
             val projection = arrayOf(
                 Telephony.Sms.Inbox.ADDRESS,
                 Telephony.Sms.Inbox.BODY,
-                Telephony.Sms.Inbox.DATE
+                Telephony.Sms.Inbox.DATE,
+                Telephony.Sms.Inbox.SUBSCRIPTION_ID
             )
             contentResolver.query(
                 Uri.parse("content://sms/inbox"),
@@ -770,12 +830,21 @@ class BackgroundUssdService : Service() {
                 val addrIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.ADDRESS)
                 val bodyIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.BODY)
                 val dateIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.DATE)
+                val subIdx = cursor.getColumnIndex(Telephony.Sms.Inbox.SUBSCRIPTION_ID)
                 while (cursor.moveToNext() && items.size < 50) {
                     val sender = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else "Unknown"
                     val body = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
                     val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else now
+                    val slot = if (subIdx >= 0) subToSlot[cursor.getInt(subIdx)] else null
                     if (body.isNotBlank()) {
-                        items.add(SmsItemDto(sender = sender.ifBlank { "Unknown" }, body = body, timestamp = date))
+                        items.add(
+                            SmsItemDto(
+                                sender = sender.ifBlank { "Unknown" },
+                                body = body,
+                                timestamp = date,
+                                simSlot = slot
+                            )
+                        )
                         if (date > maxTs) maxTs = date
                     }
                 }
@@ -791,8 +860,8 @@ class BackgroundUssdService : Service() {
     }
 
     private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
