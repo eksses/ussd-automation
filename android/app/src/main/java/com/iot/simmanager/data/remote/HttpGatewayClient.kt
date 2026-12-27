@@ -316,6 +316,31 @@ class HttpGatewayClient @Inject constructor(
         }.getOrDefault(false)
     }
 
+    /**
+     * POST /api/device/sms/reconcile. Returns the indexes (into [messages]) that the server does
+     * not have, or null if the request failed (the caller then leaves items as they are).
+     */
+    suspend fun postSmsReconcile(
+        serverUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        messages: List<SmsItemDto>
+    ): List<Int>? = withContext(Dispatchers.IO) {
+        val base = GatewayUrlResolver.toHttpBase(serverUrl) ?: return@withContext null
+        runCatching {
+            val json = gson.toJson(mapOf("messages" to messages))
+            val req = Request.Builder()
+                .url("$base/api/device/sms/reconcile")
+                .withDeviceHeaders(deviceId, deviceToken)
+                .post(json.toRequestBody(jsonMedia))
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null
+                else gson.fromJson(resp.body?.string().orEmpty(), ReconcileHttpResponse::class.java)?.missing
+            }
+        }.getOrNull()
+    }
+
     private fun hmacSha256Hex(key: String, message: String): String {
         val mac = javax.crypto.Mac.getInstance("HmacSHA256")
         mac.init(javax.crypto.spec.SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
@@ -342,3 +367,6 @@ class HttpGatewayClient @Inject constructor(
         }.getOrDefault(false)
     }
 }
+
+/** Response of POST /api/device/sms/reconcile: indexes of messages the server does not have. */
+data class ReconcileHttpResponse(val missing: List<Int> = emptyList())

@@ -80,6 +80,7 @@ private val RedErr = Color(0xFFDC2626)
 fun SettingsScreen(
     settingsManager: SettingsManager,
     httpClient: HttpGatewayClient,
+    repository: com.iot.simmanager.domain.repository.UssdRepository,
     onBack: () -> Unit,
     onOpenLogs: (() -> Unit)? = null
 ) {
@@ -87,6 +88,7 @@ fun SettingsScreen(
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
+    var statusNote by remember { mutableStateOf("") }
     var serverUrl by remember { mutableStateOf("") }
     var deviceId by remember { mutableStateOf("") }
     var deviceToken by remember { mutableStateOf("") }
@@ -178,6 +180,9 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            SmsStatusCard(repository = repository, busy = { msg -> statusNote = msg })
+            if (statusNote.isNotEmpty()) Text(statusNote, color = Muted)
+
             // 1-Tap Paste Setup Code
             OutlinedButton(
                 onClick = {

@@ -16,16 +16,15 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 /**
  * Incoming SMS receiver (v2.2):
  * - Concatenates multipart SMS PDUs grouped by sender so long payment alerts never truncate.
  * - Extracts dual-SIM `sim_slot` index (0 = SIM 1, 1 = SIM 2) from intent extras / SubscriptionManager.
- * - Uses `goAsync()` with a 9s timeout so Android does not kill the process during delivery.
- * - Persists failed deliveries into an offline retry queue (`enqueueFailedSms`) so payments
- *   received during transient network outages are never dropped.
+ * - Uses `goAsync()` so Android does not kill the process while the SMS is stored.
+ * - Saves every SMS to the durable outbox before sending, so payments are never lost
+ *   during network outages, timeouts or crashes.
  */
 @AndroidEntryPoint
 class SmsReceiver : BroadcastReceiver() {
@@ -72,20 +71,12 @@ class SmsReceiver : BroadcastReceiver() {
             try {
                 val cfg = settingsManager.getConfig()
                 if (!cfg.smsForwardEnabled || cfg.serverUrl.isBlank()) return@launch
-                // Delivery is bounded, but a timeout/cancel must NEVER drop the SMS:
-                // anything not confirmed by the server goes to the persistent queue.
-                val delivered = withTimeoutOrNull(9_000L) { repository.deliverSms(items) } ?: false
-                if (delivered) {
-                    val maxTs = items.maxOf { it.timestamp }
-                    settingsManager.setLastSyncedSmsTimestamp(maxTs)
-                    AppLogger.i("SmsReceiver", "Forwarded ${items.size} SMS message(s)", localOnly = true)
-                } else {
-                    repository.enqueueFailedSms(items)
-                    AppLogger.w("SmsReceiver", "Queued ${items.size} SMS for offline retry", localOnly = true)
-                }
+                // Saved to the durable outbox first, so a timeout or crash cannot lose it.
+                repository.receiveSms(items)
+                settingsManager.setLastSyncedSmsTimestamp(items.maxOf { it.timestamp })
+                AppLogger.i("SmsReceiver", "Accepted ${items.size} SMS into outbox", localOnly = true)
             } catch (e: Exception) {
-                runCatching { repository.enqueueFailedSms(items) }
-                AppLogger.w("SmsReceiver", "SMS delivery error, queued for retry: ${e.message}", localOnly = true)
+                AppLogger.w("SmsReceiver", "SMS intake error: ${e.message}", localOnly = true)
             } finally {
                 pending.finish()
             }

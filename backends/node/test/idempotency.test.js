@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { FileStore } = require('../core/store');
+const { FileStore, smsDedupKeyFor } = require('../core/store');
 
 const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'epa-idem-')), 'store.json');
 const store = new FileStore(file);
@@ -55,6 +55,12 @@ const smsEntry = {
   assert.equal(payments.filter((p) => p.trx_id === 'ABC123XYZ').length, 1);
   const sms = await store.listSms({ limit: 50 });
   assert.equal(sms.filter((s) => s.body === smsEntry.body).length, 1);
+
+  // 4) Reconcile: an SMS the server holds is not reported missing; an unknown one is.
+  const heldKey = smsDedupKeyFor(smsEntry.device_id, smsEntry.sender, smsEntry.body, smsEntry.timestamp);
+  assert.equal(await store.hasSmsDedupKey(heldKey), true);
+  const unknownKey = smsDedupKeyFor('phone-1', 'bKash', 'not stored', now);
+  assert.equal(await store.hasSmsDedupKey(unknownKey), false);
 
   console.log('idempotency tests passed');
 })().catch((err) => {

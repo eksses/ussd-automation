@@ -108,6 +108,18 @@ function normalizeTimestampMs(ts) {
   return n < 1_000_000_000_000 ? Math.round(n * 1000) : Math.round(n);
 }
 
+/**
+ * Dedup key for an incoming SMS. Single source of truth: the stores use it to save, and the
+ * reconcile endpoint uses it to check what the server already holds.
+ */
+// Remembered dedup keys. Larger than before so a long offline device can never replay old SMS.
+const SEEN_KEY_CAP = 50000;
+
+function smsDedupKeyFor(deviceId, sender, body, timestamp) {
+  const ts = normalizeTimestampMs(timestamp);
+  return sha256(`${deviceId}|${sender}|${body}|${ts}`);
+}
+
 function sha256(str) {
   return crypto.createHash('sha256').update(String(str)).digest('hex');
 }
@@ -656,6 +668,10 @@ class FileStore {
     return false;
   }
 
+  async hasSmsDedupKey(key) {
+    return this._smsKeySet.has(key);
+  }
+
   async saveSmsIfNew(entry) {
     const ts = normalizeTimestampMs(entry.timestamp);
     const dedupKey = sha256(`${entry.device_id}|${entry.sender}|${entry.body}|${ts}`);
@@ -664,8 +680,8 @@ class FileStore {
     }
     this._smsKeySet.add(dedupKey);
     this.state.seen_sms_keys.push(dedupKey);
-    if (this.state.seen_sms_keys.length > 10000) {
-      const removed = this.state.seen_sms_keys.splice(0, this.state.seen_sms_keys.length - 10000);
+    if (this.state.seen_sms_keys.length > SEEN_KEY_CAP) {
+      const removed = this.state.seen_sms_keys.splice(0, this.state.seen_sms_keys.length - SEEN_KEY_CAP);
       for (const k of removed) this._smsKeySet.delete(k);
     }
     const doc = {
@@ -740,8 +756,8 @@ class FileStore {
     }
     this._paymentKeySet.add(payment.dedup_key);
     this.state.seen_payment_keys.push(payment.dedup_key);
-    if (this.state.seen_payment_keys.length > 10000) {
-      const removed = this.state.seen_payment_keys.splice(0, this.state.seen_payment_keys.length - 10000);
+    if (this.state.seen_payment_keys.length > SEEN_KEY_CAP) {
+      const removed = this.state.seen_payment_keys.splice(0, this.state.seen_payment_keys.length - SEEN_KEY_CAP);
       for (const k of removed) this._paymentKeySet.delete(k);
     }
     const doc = {
@@ -1765,6 +1781,11 @@ class PostgresStore {
   async deleteScript(id) {
     const res = await this.pool.query('DELETE FROM epa_ussd_scripts WHERE id = $1', [id]);
     return res.rowCount > 0;
+  }
+
+  async hasSmsDedupKey(key) {
+    const res = await this.pool.query('SELECT 1 FROM epa_sms_logs WHERE dedup_key = $1 LIMIT 1', [key]);
+    return res.rows.length > 0;
   }
 
   async saveSmsIfNew(entry) {
@@ -2846,6 +2867,11 @@ class MongoStore {
     return res.deletedCount > 0;
   }
 
+  async hasSmsDedupKey(key) {
+    const doc = await this.db.collection('sms_logs').findOne({ dedup_key: key }, { projection: { _id: 1 } });
+    return Boolean(doc);
+  }
+
   async saveSmsIfNew(entry) {
     const ts = normalizeTimestampMs(entry.timestamp);
     const dedupKey = sha256(`${entry.device_id}|${entry.sender}|${entry.body}|${ts}`);
@@ -3604,6 +3630,7 @@ async function getSharedStore({ isServerless = false } = {}) {
 
 module.exports = {
   ONLINE_TTL_MS,
+  smsDedupKeyFor,
   COMMAND_TTL_MS,
   DISPATCHED_TIMEOUT_MS,
   PAYMENT_WINDOW_MS,

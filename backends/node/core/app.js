@@ -39,6 +39,7 @@ const {
   getConfiguredStorageKind,
   normalizeTimestampMs,
   sanitizeSimSlot,
+  smsDedupKeyFor,
 } = require('./store');
 
 const ENGINE_VERSION = '2.2.0';
@@ -63,6 +64,32 @@ function maybeSendDeviceAlert(eventName, deviceId, details, { isServerless = fal
     { device_id: deviceId, timestamp: now, ...details },
     { isServerless }
   ).catch(() => null);
+}
+
+const STALE_HEARTBEAT_MS = 15 * 60 * 1000;
+const STALE_HEARTBEAT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Alerts (via ALERT_WEBHOOK_URL, with cooldown) for devices whose heartbeat stopped.
+ * Devices silent for more than 24h are treated as decommissioned and not alerted.
+ */
+function checkStaleDeviceHeartbeats(devices, opts = {}) {
+  const now = Date.now();
+  const tasks = [];
+  for (const d of Array.isArray(devices) ? devices : []) {
+    const last = normalizeTimestampMs(d?.last_seen);
+    if (!last) continue;
+    const age = now - last;
+    if (age <= STALE_HEARTBEAT_MS || age >= STALE_HEARTBEAT_WINDOW_MS) continue;
+    const t = maybeSendDeviceAlert(
+      'device.heartbeat_stopped',
+      d.device_id,
+      { last_seen: last, minutes_silent: Math.round(age / 60000) },
+      opts
+    );
+    if (t && typeof t.catch === 'function') tasks.push(t.catch(() => {}));
+  }
+  return tasks;
 }
 
 function evaluateTelemetryAlerts(deviceId, telemetry, opts) {
@@ -751,6 +778,30 @@ function createApp({
     })
   );
 
+  // Reconcile: which of these SMS does the server NOT have? The device re-queues those.
+  app.post(
+    '/api/device/sms/reconcile',
+    authenticateDevice,
+    verifyDeviceSignatureMiddleware,
+    deviceLimit,
+    withStore(async (req, res, store) => {
+      const list = Array.isArray(req.body?.messages) ? req.body.messages : [];
+      if (list.length > 200) {
+        return res.status(400).json({ error: 'BATCH_TOO_LARGE', message: 'Max 200 SMS per reconcile.' });
+      }
+      const missing = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const raw = list[i];
+        const body = String(raw?.body || '').trim().slice(0, 2000);
+        if (!body) continue; // empty messages are never stored, so never reported missing
+        const sender = String(raw?.sender || 'Unknown').trim().slice(0, 64) || 'Unknown';
+        const key = smsDedupKeyFor(req.deviceId, sender, body, normalizeTimestampMs(raw?.timestamp));
+        if (!(await store.hasSmsDedupKey(key))) missing.push(i);
+      }
+      res.json({ success: true, checked: list.length, missing });
+    })
+  );
+
   app.post(
     '/api/device/logs',
     authenticateDevice,
@@ -816,6 +867,7 @@ function createApp({
           ? store.listActiveCommands(null, 50)
           : Promise.resolve([]),
       ]);
+      checkStaleDeviceHeartbeats(devices, { isServerless });
       res.json({
         server_time: Date.now(),
         engine,
@@ -1852,6 +1904,7 @@ function createApp({
 module.exports = {
   ENGINE_VERSION,
   createApp,
+  checkStaleDeviceHeartbeats,
   evaluateTelemetryAlerts,
   maybeSendDeviceAlert,
   processIncomingSms,

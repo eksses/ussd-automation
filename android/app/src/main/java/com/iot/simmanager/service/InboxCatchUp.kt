@@ -51,11 +51,8 @@ object InboxCatchUp {
         var maxTs = cursor
         var processed = 0
         for (chunk in messages.chunked(CHUNK)) {
-            val delivered = runCatching { repository.deliverSms(chunk) }.getOrDefault(false)
-            if (!delivered) {
-                // Keep them on the device; the outbox retries with backoff.
-                runCatching { repository.enqueueFailedSms(chunk) }
-            }
+            // Durable intake: stored in the outbox first, then sent with backoff on failure.
+            runCatching { repository.receiveSms(chunk) }
             settings.addRecentSmsKeys(chunk, System.currentTimeMillis())
             maxTs = maxOf(maxTs, chunk.maxOf { it.timestamp })
             settings.setLastSyncedSmsTimestamp(maxTs)

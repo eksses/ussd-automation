@@ -127,6 +127,7 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var settingsManager: SettingsManager
     @Inject lateinit var httpClient: HttpGatewayClient
     @Inject lateinit var ussdResultDao: UssdResultDao
+    @Inject lateinit var repository: com.iot.simmanager.domain.repository.UssdRepository
 
     private val pendingSetupLink = mutableStateOf<SetupLinkData?>(null)
 
@@ -157,6 +158,7 @@ class MainActivity : ComponentActivity() {
                     AppRoute.SETTINGS -> SettingsScreen(
                         settingsManager = settingsManager,
                         httpClient = httpClient,
+                        repository = repository,
                         onBack = { route = AppRoute.HOME },
                         onOpenLogs = {
                             logsReturnRoute = AppRoute.SETTINGS

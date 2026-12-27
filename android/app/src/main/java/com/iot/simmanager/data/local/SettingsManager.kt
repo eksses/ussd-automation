@@ -100,6 +100,7 @@ class SettingsManager @Inject constructor(
         val PENDING_SMS_QUEUE = stringPreferencesKey("pending_sms_queue_json")
         val PENDING_SMS_RETRY = stringPreferencesKey("pending_sms_retry_json")
         val RECENT_SMS_KEYS = stringPreferencesKey("recent_sms_keys_json")
+        val LAST_RECONCILE_AT = longPreferencesKey("last_reconcile_at")
         val SEEN_EXECUTION_IDS = stringPreferencesKey("seen_execution_ids")
         val CONFIG_VERSION = intPreferencesKey("remote_config_version")
 
@@ -364,6 +365,12 @@ class SettingsManager @Inject constructor(
 
     /** Stable identity of a queued SMS (sender + timestamp + body hash). */
     fun pendingSmsKey(e: SmsItemDto): String = "${e.sender}|${e.timestamp}|${e.body.hashCode()}"
+
+    suspend fun getLastReconcileAt(): Long = context.dataStore.data.first()[Keys.LAST_RECONCILE_AT] ?: 0L
+
+    suspend fun setLastReconcileAt(ts: Long) {
+        context.dataStore.edit { prefs -> prefs[Keys.LAST_RECONCILE_AT] = ts }
+    }
 
     /** Keys of SMS delivered recently (inside the catch-up overlap), so re-reads are not re-sent. */
     suspend fun getRecentSmsKeys(): Set<String> {

@@ -35,6 +35,12 @@ class UssdWatchdogWorker @AssistedInject constructor(
         runCatching { repository.flushUnsyncedResponses() }
         // Payment SMS queued during outages must also drain without waiting for a USSD run.
         runCatching { repository.flushPendingSms() }
+        // Reconcile sent SMS with the server every 6 hours (re-queues anything the server lost).
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - settingsManager.getLastReconcileAt() > 6L * 60 * 60 * 1000) {
+            runCatching { repository.reconcileWithServer() }
+            settingsManager.setLastReconcileAt(nowMs)
+        }
         // Inbox catch-up with a 2-hour overlap, so no SMS is skipped if the receiver missed it.
         runCatching { com.iot.simmanager.service.InboxCatchUp.run(applicationContext, settingsManager, repository) }
 
