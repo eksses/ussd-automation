@@ -43,6 +43,11 @@ function parseDeviceTokens(raw) {
   return entries;
 }
 
+/** Parsed device token entries from the environment (token + optional bound device id). */
+function getDeviceTokenEntries() {
+  return parseDeviceTokens(process.env.DEVICE_TOKENS || process.env.DEVICE_TOKEN || '');
+}
+
 function getAuthConfig() {
   const prod = isProductionRuntime();
   const rawUser = (process.env.ADMIN_USERNAME || '').trim();
@@ -404,6 +409,7 @@ module.exports = {
   safeEqual,
   verifyDeviceSignatureMiddleware,
   getAuthConfig,
+  getDeviceTokenEntries,
   signJwt,
   verifyJwt,
   verifyAdminToken,

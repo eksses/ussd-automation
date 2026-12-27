@@ -23,6 +23,7 @@ import { formatTime, parseCsvList } from '../lib/format';
 import { useStore } from '../store/useStore';
 import { Sheet } from './common/Sheet';
 import { ConfirmSheet } from './common/ConfirmSheet';
+import { SecretsCard } from './SecretsCard';
 
 export function Setup() {
   const navigate = useNavigate();
@@ -292,6 +293,8 @@ export function Setup() {
 
       {tab === 'api' && (
         <div className="space-y-3 max-w-xl">
+          <SecretsCard />
+
           <div className="card p-4 space-y-3">
             <div className="flex items-center justify-between text-xs">
               <span className="font-semibold text-slate-500 uppercase">Engine</span>
