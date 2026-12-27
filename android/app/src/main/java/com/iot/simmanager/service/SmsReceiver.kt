@@ -70,19 +70,22 @@ class SmsReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                withTimeoutOrNull(9_000L) {
-                    val cfg = settingsManager.getConfig()
-                    if (!cfg.smsForwardEnabled || cfg.serverUrl.isBlank()) return@withTimeoutOrNull
-                    val delivered = repository.deliverSms(items)
-                    if (delivered) {
-                        val maxTs = items.maxOf { it.timestamp }
-                        settingsManager.setLastSyncedSmsTimestamp(maxTs)
-                        AppLogger.i("SmsReceiver", "Forwarded ${items.size} SMS message(s)", localOnly = true)
-                    } else {
-                        repository.enqueueFailedSms(items)
-                        AppLogger.w("SmsReceiver", "Queued ${items.size} SMS for offline retry", localOnly = true)
-                    }
+                val cfg = settingsManager.getConfig()
+                if (!cfg.smsForwardEnabled || cfg.serverUrl.isBlank()) return@launch
+                // Delivery is bounded, but a timeout/cancel must NEVER drop the SMS:
+                // anything not confirmed by the server goes to the persistent queue.
+                val delivered = withTimeoutOrNull(9_000L) { repository.deliverSms(items) } ?: false
+                if (delivered) {
+                    val maxTs = items.maxOf { it.timestamp }
+                    settingsManager.setLastSyncedSmsTimestamp(maxTs)
+                    AppLogger.i("SmsReceiver", "Forwarded ${items.size} SMS message(s)", localOnly = true)
+                } else {
+                    repository.enqueueFailedSms(items)
+                    AppLogger.w("SmsReceiver", "Queued ${items.size} SMS for offline retry", localOnly = true)
                 }
+            } catch (e: Exception) {
+                runCatching { repository.enqueueFailedSms(items) }
+                AppLogger.w("SmsReceiver", "SMS delivery error, queued for retry: ${e.message}", localOnly = true)
             } finally {
                 pending.finish()
             }

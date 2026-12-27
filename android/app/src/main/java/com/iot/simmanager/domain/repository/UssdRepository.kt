@@ -6,6 +6,8 @@ import com.iot.simmanager.data.local.UssdResultEntity
 import com.iot.simmanager.data.remote.HttpGatewayClient
 import com.iot.simmanager.data.remote.WebSocketClient
 import com.iot.simmanager.data.remote.models.SmsItemDto
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.iot.simmanager.data.remote.models.UssdResponsePayload
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -168,22 +170,25 @@ class UssdRepository @Inject constructor(
         }
     }
 
-    suspend fun flushPendingSms(): Int {
+    private val smsFlushMutex = Mutex()
+
+    /**
+     * Sends queued SMS in chunks. Only the items actually confirmed are removed
+     * (by key), so SMS received while a flush is running are never overwritten.
+     */
+    suspend fun flushPendingSms(): Int = smsFlushMutex.withLock {
         val pending = settings.getPendingSms()
-        if (pending.isEmpty()) return 0
-        val chunks = pending.chunked(25)
+        if (pending.isEmpty()) return@withLock 0
         var sentCount = 0
-        for ((idx, chunk) in chunks.withIndex()) {
+        for (chunk in pending.chunked(25)) {
             if (deliverSms(chunk)) {
+                settings.removePendingSms(chunk)
                 sentCount += chunk.size
             } else {
-                val leftover = chunks.drop(idx).flatten()
-                settings.setPendingSms(leftover)
-                return sentCount
+                break
             }
         }
-        settings.setPendingSms(emptyList())
-        return sentCount
+        sentCount
     }
 
     suspend fun clearHistory() {

@@ -21,6 +21,10 @@ import kotlinx.coroutines.flow.map
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import com.iot.simmanager.utils.AppLogger
+
+/** Max queued SMS kept on-device while the server is unreachable (payments are never dropped silently below this). */
+private const val PENDING_SMS_CAP = 2000
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "epa_settings")
 
@@ -296,7 +300,10 @@ class SettingsManager @Inject constructor(
                 val key = "${item.sender}|${item.timestamp}|${item.body.hashCode()}"
                 if (seen.add(key)) existing.add(item)
             }
-            val trimmed = if (existing.size > 200) existing.takeLast(200) else existing
+            if (existing.size > PENDING_SMS_CAP) {
+                AppLogger.w("SettingsManager", "SMS retry queue full; dropping oldest ${existing.size - PENDING_SMS_CAP}", localOnly = true)
+            }
+            val trimmed = if (existing.size > PENDING_SMS_CAP) existing.takeLast(PENDING_SMS_CAP) else existing
             prefs[Keys.PENDING_SMS_QUEUE] = gson.toJson(trimmed)
         }
     }
@@ -310,9 +317,25 @@ class SettingsManager @Inject constructor(
 
     suspend fun setPendingSms(remaining: List<SmsItemDto>) {
         context.dataStore.edit { prefs ->
-            prefs[Keys.PENDING_SMS_QUEUE] = if (remaining.isEmpty()) "" else gson.toJson(remaining.takeLast(200))
+            prefs[Keys.PENDING_SMS_QUEUE] = if (remaining.isEmpty()) "" else gson.toJson(remaining.takeLast(PENDING_SMS_CAP))
         }
     }
+
+    /** Removes exactly the given SMS from the queue (by key), keeping anything queued meanwhile. */
+    suspend fun removePendingSms(sent: List<SmsItemDto>) {
+        if (sent.isEmpty()) return
+        val sentKeys = sent.map { pendingSmsKey(it) }.toHashSet()
+        context.dataStore.edit { prefs ->
+            val raw = prefs[Keys.PENDING_SMS_QUEUE].orEmpty()
+            if (raw.isBlank()) return@edit
+            val current = runCatching { gson.fromJson<List<SmsItemDto>>(raw, smsListType).orEmpty() }
+                .getOrDefault(emptyList())
+            val remaining = current.filterNot { pendingSmsKey(it) in sentKeys }
+            prefs[Keys.PENDING_SMS_QUEUE] = if (remaining.isEmpty()) "" else gson.toJson(remaining)
+        }
+    }
+
+    private fun pendingSmsKey(e: SmsItemDto): String = "${e.sender}|${e.timestamp}|${e.body.hashCode()}"
 
     /** Persists recent execution IDs across process kills/reboots to prevent double-dialing. */
     suspend fun loadSeenExecutionIds(): List<String> {

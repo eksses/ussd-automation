@@ -33,6 +33,8 @@ class UssdWatchdogWorker @AssistedInject constructor(
         }
 
         runCatching { repository.flushUnsyncedResponses() }
+        // Payment SMS queued during outages must also drain without waiting for a USSD run.
+        runCatching { repository.flushPendingSms() }
 
         if (!BackgroundUssdService.isServiceRunning.value) {
             AppLogger.i("Watchdog", "Service was stopped by OS — restarting", localOnly = true)
