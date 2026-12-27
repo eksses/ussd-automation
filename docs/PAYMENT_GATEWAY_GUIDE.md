@@ -891,6 +891,30 @@ Limits: at most 3 entries are opened per check, and each dial is tried up to 3 t
 statement page is read in this version. The phone must have accessibility enabled and the bKash menu
 must match the steps; test on a device first.
 
+### 8.12e `POST /api/verify` with statement fallback — merchant or admin
+
+Same request as `POST /api/verify` (section 8.x) with one optional field: `device_id`. When no SMS
+payment matches **and** `method` is `bkash` **and** `device_id` is given, the server asks that phone
+to check its bKash statement, then saves the matching payment. Nothing is dialed otherwise.
+
+Request:
+
+```json
+{ "trx_id": "NEWTRX1234", "amount": "15.00", "method": "bkash", "order_id": "ORD-2", "device_id": "phone-1" }
+```
+
+Responses:
+
+- First call, statement check started → `202` `{ "status": "PENDING", "execution_id": "exec_...", "retry_after_sec": 20 }`
+- Same order within 5 minutes → `202` with the same `execution_id` (no new dial)
+- Payment now saved by the statement check → `200` `{ "status": "SUCCESS", "replayed": false, ... }`
+- No SMS and no `device_id` → `404` `REJECT_NOT_FOUND` (unchanged)
+- `412` `PIN_NOT_SET` · `409` `DEVICE_PAUSED` · `503` `DEVICE_OFFLINE`
+- `429` `RATE_LIMITED` with `retry_after_sec`: more than 4 statement dials per phone per minute
+
+Rules: a statement entry is saved only if its TrxID equals `trx_id` (when given) and its sender ends
+with `sender_suffix` (when given). Each saved TrxID is unique, so a claimed payment cannot be reused.
+
 ### 8.13 `GET /api/credentials` — admin
 
 Shows which credential types are configured (never the secret values).

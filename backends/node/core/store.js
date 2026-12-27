@@ -219,6 +219,7 @@ function stripInternalPayloadFields(payload) {
   const copy = { ...payload };
   delete copy.sensitive_indices;
   delete copy.masked_ussd_code;
+  delete copy.match; // server-side verify context, never sent to the phone
   return copy;
 }
 

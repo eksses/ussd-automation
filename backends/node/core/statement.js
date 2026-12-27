@@ -222,11 +222,18 @@ function pickStatementEntries(entries, requiredMinor, now = Date.now()) {
  * Saves one payment from a single statement detail page. Returns { view, reason }.
  * reason is null when saved; otherwise BAD_DETAIL, OUTSIDE_WINDOW, or ALREADY_RECORDED.
  */
-async function savePaymentFromDetail(store, { text, requiredMinor, method, deviceId, now = Date.now() }) {
+async function savePaymentFromDetail(store, { text, requiredMinor, method, deviceId, now = Date.now(), match = null }) {
   const detail = parseStatementDetail(text);
   if (!detail) return { view: null, reason: 'BAD_DETAIL' };
   if (detail.timestamp < now - WINDOW_MS || detail.timestamp > now + FUTURE_SKEW_MS) {
     return { view: null, reason: 'OUTSIDE_WINDOW' };
+  }
+  // A verify-driven dial only saves the entry the caller asked for (TrxID and/or sender suffix).
+  if (match && match.trx_id && detail.trx_id !== match.trx_id) {
+    return { view: null, reason: 'NOT_MATCH' };
+  }
+  if (match && match.sender_suffix && !String(detail.sender).endsWith(match.sender_suffix)) {
+    return { view: null, reason: 'NOT_MATCH' };
   }
   const entry = { amount_minor: requiredMinor };
   const view = await store.savePaymentIfNew(buildStatementPayment(detail, entry, method, deviceId));
