@@ -10,7 +10,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node test/api.test.js && node test/device-signature.test.js"
+    "test": "node test/api.test.js && node test/device-signature.test.js && node test/idempotency.test.js"
   },
   "dependencies": {
     "express": "^4.21.2",

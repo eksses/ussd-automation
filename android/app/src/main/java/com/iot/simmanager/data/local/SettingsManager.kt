@@ -26,11 +26,18 @@ import com.iot.simmanager.utils.AppLogger
 /** Retry bookkeeping for one queued SMS. */
 data class SmsRetryState(val attempts: Int, val nextAtMs: Long)
 
-/** Exponential backoff: 15s, 30s, 1m, 2m, ... capped at 1 hour. */
+/** Exponential backoff with jitter: 15s, 30s, 1m, 2m, ... capped at 1 hour. */
 fun retryBackoffMs(attempts: Int): Long {
     val shift = (attempts - 1).coerceIn(0, 10)
-    return (15_000L shl shift).coerceAtMost(3_600_000L)
+    val base = (15_000L shl shift).coerceAtMost(3_600_000L)
+    // +/-20% jitter so many phones recovering at once do not retry in lockstep.
+    val jitter = (base * 0.2 * (kotlin.random.Random.nextDouble() * 2 - 1)).toLong()
+    return base + jitter
 }
+
+/** Window used to remember delivered SMS for catch-up de-duplication (matches the catch-up overlap). */
+private const val RECENT_SMS_WINDOW_MS = 3 * 60 * 60 * 1000L
+private const val RECENT_SMS_CAP = 3000
 
 /** Max queued SMS kept on-device while the server is unreachable (payments are never dropped silently below this). */
 private const val PENDING_SMS_CAP = 2000
@@ -71,6 +78,7 @@ class SettingsManager @Inject constructor(
     private val gson = Gson()
     private val smsListType = object : TypeToken<List<SmsItemDto>>() {}.type
     private val retryMapType = object : TypeToken<Map<String, SmsRetryState>>() {}.type
+    private val recentKeysType = object : TypeToken<Map<String, Long>>() {}.type
 
     private object Keys {
         val SERVER_URL = stringPreferencesKey("server_url")
@@ -91,6 +99,7 @@ class SettingsManager @Inject constructor(
         val SMS_SENDER_ALLOWLIST = stringPreferencesKey("sms_sender_allowlist")
         val PENDING_SMS_QUEUE = stringPreferencesKey("pending_sms_queue_json")
         val PENDING_SMS_RETRY = stringPreferencesKey("pending_sms_retry_json")
+        val RECENT_SMS_KEYS = stringPreferencesKey("recent_sms_keys_json")
         val SEEN_EXECUTION_IDS = stringPreferencesKey("seen_execution_ids")
         val CONFIG_VERSION = intPreferencesKey("remote_config_version")
 
@@ -355,6 +364,33 @@ class SettingsManager @Inject constructor(
 
     /** Stable identity of a queued SMS (sender + timestamp + body hash). */
     fun pendingSmsKey(e: SmsItemDto): String = "${e.sender}|${e.timestamp}|${e.body.hashCode()}"
+
+    /** Keys of SMS delivered recently (inside the catch-up overlap), so re-reads are not re-sent. */
+    suspend fun getRecentSmsKeys(): Set<String> {
+        val raw = context.dataStore.data.first()[Keys.RECENT_SMS_KEYS].orEmpty()
+        if (raw.isBlank()) return emptySet()
+        return runCatching { gson.fromJson<Map<String, Long>>(raw, recentKeysType).orEmpty().keys.toSet() }
+            .getOrDefault(emptySet())
+    }
+
+    /** Remembers delivered SMS keys for [RECENT_SMS_WINDOW_MS]; bounded to [RECENT_SMS_CAP] entries. */
+    suspend fun addRecentSmsKeys(items: List<SmsItemDto>, nowMs: Long) {
+        if (items.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val raw = prefs[Keys.RECENT_SMS_KEYS].orEmpty()
+            val map: MutableMap<String, Long> = if (raw.isBlank()) mutableMapOf() else {
+                runCatching { gson.fromJson<Map<String, Long>>(raw, recentKeysType).orEmpty().toMutableMap() }
+                    .getOrDefault(mutableMapOf())
+            }
+            for (item in items) map[pendingSmsKey(item)] = item.timestamp
+            val cutoff = nowMs - RECENT_SMS_WINDOW_MS
+            val kept = map.filterValues { it >= cutoff }.entries
+                .sortedByDescending { it.value }
+                .take(RECENT_SMS_CAP)
+                .associate { it.key to it.value }
+            prefs[Keys.RECENT_SMS_KEYS] = gson.toJson(kept)
+        }
+    }
 
     /** Per-SMS retry state: attempts so far and the earliest time the next attempt is allowed. */
     suspend fun getPendingSmsRetry(): Map<String, SmsRetryState> {

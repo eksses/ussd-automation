@@ -35,6 +35,8 @@ class UssdWatchdogWorker @AssistedInject constructor(
         runCatching { repository.flushUnsyncedResponses() }
         // Payment SMS queued during outages must also drain without waiting for a USSD run.
         runCatching { repository.flushPendingSms() }
+        // Inbox catch-up with a 2-hour overlap, so no SMS is skipped if the receiver missed it.
+        runCatching { com.iot.simmanager.service.InboxCatchUp.run(applicationContext, settingsManager, repository) }
 
         if (!BackgroundUssdService.isServiceRunning.value) {
             AppLogger.i("Watchdog", "Service was stopped by OS — restarting", localOnly = true)

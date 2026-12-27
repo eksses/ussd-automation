@@ -22,6 +22,7 @@ import javax.inject.Inject
 class BootReceiver : BroadcastReceiver() {
 
     @Inject lateinit var settingsManager: SettingsManager
+    @Inject lateinit var repository: com.iot.simmanager.domain.repository.UssdRepository
 
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
@@ -41,6 +42,8 @@ class BootReceiver : BroadcastReceiver() {
                     } catch (e: Exception) {
                         AppLogger.w("BootReceiver", "Deferred FGS start to watchdog: ${e.message}", localOnly = true)
                     }
+                    // Catch up on SMS received while the phone was off or the app was not running.
+                    runCatching { InboxCatchUp.run(appCtx, settingsManager, repository) }
                 }
             } finally {
                 pending.finish()
