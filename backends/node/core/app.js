@@ -15,8 +15,6 @@ const {
   getDeviceTokenEntries,
 } = require('./auth');
 const { ALLOWED_DEVICE_ACTIONS, clampInt } = require('./config');
-const { encryptSecret, isEncryptionConfigured } = require('./secret-box');
-
 const BKASH_PIN_NAME = 'bkash_pin';
 const {
   MAX_TEST_TEXT_LENGTH,
@@ -1942,7 +1940,7 @@ function createApp({
     })
   );
 
-  // ---- bKash PIN (admin only). Stored encrypted; no route ever returns the PIN itself. ----
+  // ---- bKash PIN (admin only). Stored as entered; no route ever returns the PIN itself. ----
   app.get(
     '/api/secrets/pin',
     authenticateAdmin,
@@ -1952,7 +1950,6 @@ function createApp({
       res.json({
         configured: Boolean(row),
         updated_at: row ? row.updated_at : null,
-        encryption_ready: isEncryptionConfigured(),
       });
     })
   );
@@ -1962,18 +1959,12 @@ function createApp({
     authenticateAdmin,
     withStore(async (req, res, store) => {
       res.set('Cache-Control', 'no-store');
-      if (!isEncryptionConfigured()) {
-        return res.status(503).json({
-          error: 'PIN_ENCRYPTION_NOT_CONFIGURED',
-          message: 'Set PIN_ENCRYPTION_KEY (at least 32 characters) on the server first.',
-        });
-      }
       const pin = String(req.body?.pin ?? '').trim();
       if (!/^\d{4,8}$/.test(pin)) {
         return res.status(400).json({ error: 'INVALID_PIN', message: 'PIN must be 4 to 8 digits.' });
       }
       const updatedAt = Date.now();
-      await store.putSecret(BKASH_PIN_NAME, { blob: encryptSecret(pin), updated_at: updatedAt });
+      await store.putSecret(BKASH_PIN_NAME, { blob: pin, updated_at: updatedAt });
       // Audit records the fact of the change only, never the value.
       await store.addAuditLog({
         actor: req.user?.sub || 'anon',
@@ -1983,7 +1974,7 @@ function createApp({
         detail: '',
         ip: getClientIp(req),
       });
-      return res.json({ configured: true, updated_at: updatedAt, encryption_ready: true });
+      return res.json({ configured: true, updated_at: updatedAt });
     })
   );
 
@@ -2003,7 +1994,7 @@ function createApp({
           ip: getClientIp(req),
         });
       }
-      return res.json({ configured: false, updated_at: null, encryption_ready: isEncryptionConfigured() });
+      return res.json({ configured: false, updated_at: null });
     })
   );
 
