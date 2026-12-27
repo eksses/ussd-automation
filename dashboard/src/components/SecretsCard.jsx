@@ -35,7 +35,7 @@ function PinSection() {
     try {
       setStatus(await api.setPin(draft));
       setDraft('');
-      toast('PIN saved (encrypted)', 'success');
+      toast('PIN saved', 'success');
     } catch (err) {
       toast(err.message || 'Could not save PIN', 'error');
     } finally {
@@ -60,17 +60,12 @@ function PinSection() {
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="text-xs font-medium text-slate-700">bKash PIN</div>
-          <div className="text-[11px] text-slate-400">Stored encrypted. Never shown again after saving.</div>
+          <div className="text-[11px] text-slate-400">Saved on the server. Never shown again after saving.</div>
         </div>
         <span className={`text-xs font-medium ${status?.configured ? 'text-emerald-700' : 'text-amber-600'}`}>
           {status == null ? '…' : status.configured ? 'Set' : 'Not set'}
         </span>
       </div>
-      {status && !status.encryption_ready && (
-        <p className="text-[11px] text-rose-600 mt-1.5">
-          Server needs PIN_ENCRYPTION_KEY (32+ characters) before a PIN can be saved.
-        </p>
-      )}
       <form onSubmit={save} className="mt-2 flex items-center gap-2">
         <input
           type="password"
@@ -84,7 +79,7 @@ function PinSection() {
         />
         <button
           type="submit"
-          disabled={busy || !draft || !status?.encryption_ready}
+          disabled={busy || !draft}
           className="h-9 px-3 rounded-xl bg-slate-900 text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-40"
         >
           <Save className="w-3.5 h-3.5" />
@@ -188,6 +183,7 @@ export function SecretsCard() {
         <KeyRound className="w-4 h-4 text-slate-500" />
         <span className="text-xs font-semibold text-slate-500 uppercase">Secrets</span>
       </div>
+      <PinSection />
       {error && <p className="text-xs text-rose-600">{error}</p>}
       {!data && !error && <p className="text-xs text-slate-400">Loading…</p>}
       {rows.map((row) => {
@@ -229,7 +225,6 @@ export function SecretsCard() {
           </div>
         );
       })}
-      <PinSection />
       {data && (
         <p className="text-[11px] text-slate-400">
           Values are hidden by default and hide again after 30 seconds. Each reveal is recorded in the

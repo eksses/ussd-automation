@@ -865,15 +865,14 @@ Errors: `400 INVALID_KIND`, `404 SECRET_NOT_FOUND`, `403 ADMIN_ONLY` for merchan
 
 ### 8.12c bKash PIN — admin only
 
-The PIN is stored encrypted with AES-256-GCM. The server needs `PIN_ENCRYPTION_KEY` (32 or more
-characters; generate with `openssl rand -base64 32`), or it refuses to save.
+The PIN is saved on the server as entered (plain text). It is never returned by any route.
 
-- `GET /api/secrets/pin` → `{ "configured": true, "updated_at": 1798372800000, "encryption_ready": true }`
+- `GET /api/secrets/pin` → `{ "configured": true, "updated_at": 1798372800000 }`
 - `PUT /api/secrets/pin` with `{ "pin": "48213" }` → same shape. The PIN must be 4 to 8 digits.
-  Errors: `400 INVALID_PIN`, `503 PIN_ENCRYPTION_NOT_CONFIGURED`.
-- `DELETE /api/secrets/pin` → `{ "configured": false, ... }`
+  Error: `400 INVALID_PIN`.
+- `DELETE /api/secrets/pin` → `{ "configured": false, "updated_at": null }`
 
-No route returns the PIN. Changes are written to the audit log as `pin.set` and `pin.clear`, with no value.
+Changes are written to the audit log as `pin.set` and `pin.clear`, with no value.
 
 ### 8.13 `GET /api/credentials` — admin
 
