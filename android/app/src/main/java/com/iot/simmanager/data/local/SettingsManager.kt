@@ -126,7 +126,7 @@ class SettingsManager @Inject constructor(
         GatewayConfig(
             serverUrl = rawUrl.trim(),
             deviceId = prefs[Keys.DEVICE_ID].orEmpty().trim(),
-            deviceToken = prefs[Keys.DEVICE_TOKEN].orEmpty().trim(),
+            deviceToken = SecretBox.decrypt(prefs[Keys.DEVICE_TOKEN].orEmpty()).trim(),
             transportMode = prefs[Keys.TRANSPORT_MODE] ?: "AUTO",
             executionMethod = prefs[Keys.EXECUTION_METHOD] ?: "AUTO",
             defaultSimSlot = (prefs[Keys.DEFAULT_SIM_SLOT] ?: -1).coerceIn(-1, 3),
@@ -188,7 +188,7 @@ class SettingsManager @Inject constructor(
         context.dataStore.edit { prefs ->
             prefs[Keys.SERVER_URL] = serverUrl.trim()
             prefs[Keys.DEVICE_ID] = deviceId.trim().ifEmpty { defaultDeviceId() }
-            prefs[Keys.DEVICE_TOKEN] = deviceToken.trim()
+            prefs[Keys.DEVICE_TOKEN] = SecretBox.encrypt(deviceToken.trim())
             prefs[Keys.TRANSPORT_MODE] = transportMode
             prefs[Keys.EXECUTION_METHOD] = executionMethod
             prefs[Keys.DEFAULT_SIM_SLOT] = defaultSimSlot.coerceIn(-1, 3)
@@ -209,7 +209,7 @@ class SettingsManager @Inject constructor(
                 prefs[Keys.DEVICE_ID] = defaultDeviceId()
             }
             if (deviceToken != null) {
-                prefs[Keys.DEVICE_TOKEN] = deviceToken.trim()
+                prefs[Keys.DEVICE_TOKEN] = SecretBox.encrypt(deviceToken.trim())
             }
         }
     }

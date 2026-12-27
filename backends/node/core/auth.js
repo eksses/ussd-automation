@@ -354,6 +354,45 @@ function authenticateDevice(req, res, next) {
   return next();
 }
 
+/** Max age of a signed device request (anti-replay window). */
+const DEVICE_SIGNATURE_WINDOW_MS = 5 * 60 * 1000;
+
+/**
+ * Verifies `X-EPA-Signature` = HMAC-SHA256(deviceToken, `${X-EPA-Timestamp}.${rawBody}`).
+ * Unsigned requests are accepted unless DEVICE_REQUIRE_SIGNATURE=1, so older phones keep
+ * working until every device runs a signing build. Signed requests are always verified.
+ */
+function verifyDeviceSignatureMiddleware(req, res, next) {
+  const tsHeader = req.headers['x-epa-timestamp'];
+  const sigHeader = req.headers['x-epa-signature'];
+  const required = process.env.DEVICE_REQUIRE_SIGNATURE === '1';
+  if (!tsHeader && !sigHeader) {
+    if (required) {
+      return res.status(401).json({ error: 'SIGNATURE_REQUIRED', message: 'Signed device request required.' });
+    }
+    return next();
+  }
+  const ts = Number(tsHeader);
+  if (!Number.isFinite(ts) || !sigHeader) {
+    return res.status(401).json({ error: 'INVALID_SIGNATURE', message: 'Signature headers are malformed.' });
+  }
+  if (Math.abs(Date.now() - ts) > DEVICE_SIGNATURE_WINDOW_MS) {
+    return res.status(401).json({ error: 'SIGNATURE_EXPIRED', message: 'Signed request timestamp is outside the allowed window.' });
+  }
+  const xDevToken = typeof req.headers['x-device-token'] === 'string' ? req.headers['x-device-token'].trim() : '';
+  const authHeader = req.headers.authorization || '';
+  const token = xDevToken || (authHeader ? extractBearer(authHeader) : '');
+  if (!token) {
+    return res.status(401).json({ error: 'INVALID_SIGNATURE', message: 'Device token is required to verify signature.' });
+  }
+  const body = req.rawBody ? req.rawBody.toString('utf8') : '';
+  const expected = crypto.createHmac('sha256', token).update(`${String(tsHeader)}.${body}`).digest('hex');
+  if (!safeEqual(String(sigHeader), expected)) {
+    return res.status(401).json({ error: 'INVALID_SIGNATURE', message: 'Request signature mismatch.' });
+  }
+  return next();
+}
+
 function signWebhookPayload(bodyStr) {
   const cfg = getAuthConfig();
   if (!cfg.webhookSecret) return null;
@@ -363,6 +402,7 @@ function signWebhookPayload(bodyStr) {
 
 module.exports = {
   safeEqual,
+  verifyDeviceSignatureMiddleware,
   getAuthConfig,
   signJwt,
   verifyJwt,

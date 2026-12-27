@@ -300,14 +300,26 @@ class HttpGatewayClient @Inject constructor(
                 messages = messages,
                 backfill = if (backfill) true else null
             )
-            val body = gson.toJson(payload).toRequestBody(jsonMedia)
-            val req = Request.Builder()
+            // Sign the exact JSON bytes sent: HMAC-SHA256(token, "<timestamp>.<json>").
+            val json = gson.toJson(payload)
+            val ts = System.currentTimeMillis().toString()
+            val builder = Request.Builder()
                 .url("$base/api/device/sms")
                 .withDeviceHeaders(deviceId, deviceToken)
-                .post(body)
-                .build()
+                .post(json.toRequestBody(jsonMedia))
+            if (deviceToken.isNotBlank()) {
+                builder.header("X-EPA-Timestamp", ts)
+                builder.header("X-EPA-Signature", hmacSha256Hex(deviceToken, "$ts.$json"))
+            }
+            val req = builder.build()
             okHttpClient.newCall(req).execute().use { it.isSuccessful }
         }.getOrDefault(false)
+    }
+
+    private fun hmacSha256Hex(key: String, message: String): String {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return mac.doFinal(message.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }
 
     suspend fun postDeviceLog(

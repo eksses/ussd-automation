@@ -6,6 +6,7 @@ const {
   authenticateAdmin,
   authenticateAdminOrDevice,
   authenticateDevice,
+  verifyDeviceSignatureMiddleware,
   authenticateMerchantOrAdmin,
   getAuthConfig,
   safeEqual,
@@ -360,7 +361,15 @@ function createApp({
     next();
   });
 
-  app.use(express.json({ limit: '256kb' }));
+  app.use(
+    express.json({
+      limit: '256kb',
+      // Keep the exact bytes for HMAC verification of signed device requests.
+      verify: (req, _res, buf) => {
+        req.rawBody = buf;
+      },
+    })
+  );
 
   const lastThrottledHit = new Map();
   const SKIP_OK_PATHS = new Set([
@@ -720,6 +729,7 @@ function createApp({
   app.post(
     '/api/device/sms',
     authenticateDevice,
+    verifyDeviceSignatureMiddleware,
     deviceLimit,
     withStore(async (req, res, store) => {
       const list = Array.isArray(req.body?.messages) ? req.body.messages : [req.body];
