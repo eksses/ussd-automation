@@ -203,5 +203,45 @@ async function savePaymentsFromStatementScan(store, { pages, method, deviceId, r
   return { saved, skipped };
 }
 
+/** Bangladesh calendar date (YYYY-MM-DD) for an epoch-ms instant. */
+function bdDate(ms) {
+  return new Date(ms + BD_UTC_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/**
+ * Picks the list entries worth opening: incoming, exact amount, and dated within the window.
+ * List rows carry a date but no time, so the window is applied by calendar day (Bangladesh time).
+ */
+function pickStatementEntries(entries, requiredMinor, now = Date.now()) {
+  if (!Number.isInteger(requiredMinor)) return [];
+  const cutoff = bdDate(now - WINDOW_MS);
+  return entries.filter((e) => e.incoming && e.amount_minor === requiredMinor && e.date >= cutoff);
+}
+
+/**
+ * Saves one payment from a single statement detail page. Returns { view, reason }.
+ * reason is null when saved; otherwise BAD_DETAIL, OUTSIDE_WINDOW, or ALREADY_RECORDED.
+ */
+async function savePaymentFromDetail(store, { text, requiredMinor, method, deviceId, now = Date.now(), match = null }) {
+  const detail = parseStatementDetail(text);
+  if (!detail) return { view: null, reason: 'BAD_DETAIL' };
+  if (detail.timestamp < now - WINDOW_MS || detail.timestamp > now + FUTURE_SKEW_MS) {
+    return { view: null, reason: 'OUTSIDE_WINDOW' };
+  }
+  // A verify-driven dial only saves the entry the caller asked for (TrxID and/or sender suffix).
+  if (match && match.trx_id && detail.trx_id !== match.trx_id) {
+    return { view: null, reason: 'NOT_MATCH' };
+  }
+  if (match && match.sender_suffix && !String(detail.sender).endsWith(match.sender_suffix)) {
+    return { view: null, reason: 'NOT_MATCH' };
+  }
+  const entry = { amount_minor: requiredMinor };
+  const view = await store.savePaymentIfNew(buildStatementPayment(detail, entry, method, deviceId));
+  return view ? { view, reason: null } : { view: null, reason: 'ALREADY_RECORDED' };
+}
+
 module.exports.savePaymentsFromStatementScan = savePaymentsFromStatementScan;
+module.exports.savePaymentFromDetail = savePaymentFromDetail;
+module.exports.pickStatementEntries = pickStatementEntries;
+module.exports.bdDate = bdDate;
 module.exports.WINDOW_MS = WINDOW_MS;

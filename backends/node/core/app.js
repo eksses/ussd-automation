@@ -16,6 +16,18 @@ const {
 } = require('./auth');
 const { ALLOWED_DEVICE_ACTIONS, clampInt } = require('./config');
 const BKASH_PIN_NAME = 'bkash_pin';
+const { parseStatementList, pickStatementEntries, savePaymentFromDetail, bdDate } = require('./statement');
+
+// Statement check: dial limits. A check never dials more than STATEMENT_MAX_DETAILS entries,
+// and each dial is retried at most STATEMENT_MAX_ATTEMPTS times in total.
+const STATEMENT_DIAL_CODE = '*247#';
+const STATEMENT_MAX_ATTEMPTS = 3;
+const STATEMENT_MAX_DETAILS = 3;
+const STATEMENT_TIMEOUT_MS = 60_000;
+// Verify-driven dials: at most this many dials per phone per minute, and one dial per order
+// (idempotency key) for this long. A repeated verify inside the window returns PENDING, not a new dial.
+const STATEMENT_DIAL_LIMIT_PER_MIN = 4;
+const VERIFY_STATEMENT_KEY_TTL_MS = 5 * 60_000;
 const {
   MAX_TEST_TEXT_LENGTH,
   compileSafeRegex,
@@ -247,12 +259,134 @@ async function processIncomingSms(
   return { inserted, duplicates, paymentsExtracted };
 }
 
+/**
+ * Queues one statement dial on the phone: *247# -> 9 -> 2 -> PIN [-> entry index].
+ * The PIN comes from the server's stored bKash PIN. It is marked sensitive, so it is redacted
+ * from stored and UI copies once the dial finishes.
+ */
+async function enqueueStatementDial(
+  store,
+  { deviceId, purpose, pin, attempt = 1, requiredMinor, entryIndex = null, dispatch = null, isWsOnline = false, match = null }
+) {
+  const executionId = `exec_${crypto.randomBytes(8).toString('hex')}`;
+  const now = Date.now();
+  const steps = ['9', '2', pin];
+  if (entryIndex) steps.push(String(entryIndex));
+  const payload = {
+    execution_id: executionId,
+    ussd_code: STATEMENT_DIAL_CODE,
+    steps,
+    timeout: STATEMENT_TIMEOUT_MS,
+    expires_at: now + STATEMENT_TIMEOUT_MS + 20_000,
+    sensitive_indices: [2],
+    purpose,
+    method_identifier: 'bkash',
+    required_minor: requiredMinor,
+    attempt,
+    entry_index: entryIndex,
+    match: match || null,
+  };
+  const { sensitive_indices, match: _match, ...wire } = payload;
+  const wsOnline = Boolean(isWsOnline && typeof dispatch === 'function');
+  await store.enqueueCommand({
+    executionId,
+    deviceId,
+    payload,
+    delivery: wsOnline ? 'websocket' : 'http_poll',
+    status: wsOnline ? 'dispatched' : 'queued',
+    successPattern: '',
+    scrubImmediately: wsOnline,
+  });
+  if (wsOnline) {
+    const sent = Boolean(dispatch(deviceId, JSON.stringify(wire)));
+    if (!sent) await store.requeueCommand(executionId, payload);
+  }
+  await store.logUssdResponse({
+    execution_id: executionId,
+    device_id: deviceId,
+    status: wsOnline ? 'dispatched' : 'queued',
+    response: `Statement ${purpose} (attempt ${attempt})`,
+    timestamp: now,
+  });
+  return executionId;
+}
+
+/**
+ * Handles the phone's reply for a statement dial.
+ *  - list page: opens up to STATEMENT_MAX_DETAILS matching entries (one dial each)
+ *  - detail page: saves the payment (dedup on TrxID)
+ * Unexpected replies and failed dials are retried up to STATEMENT_MAX_ATTEMPTS.
+ */
+async function handleStatementResult(store, { purpose, payload, status, response, deviceId, now, dispatch, isWsOnline, broadcastToUi }) {
+  const ok = status === 'success' || status === 'success_forced';
+  const attempt = Number.isInteger(payload.attempt) ? payload.attempt : 1;
+  const requiredMinor = Number.isInteger(payload.required_minor) ? payload.required_minor : null;
+  const method = { identifier: payload.method_identifier || 'bkash' };
+  const match = payload.match && typeof payload.match === 'object' ? payload.match : null;
+  const pinRow = await store.getSecret(BKASH_PIN_NAME);
+  const pin = pinRow && pinRow.blob ? pinRow.blob : null;
+
+  const retry = async (entryIndex = payload.entry_index || null) => {
+    if (!pin || attempt >= STATEMENT_MAX_ATTEMPTS) return false;
+    await enqueueStatementDial(store, {
+      deviceId, purpose, pin, attempt: attempt + 1, requiredMinor, entryIndex, dispatch, isWsOnline, match,
+    });
+    return true;
+  };
+
+  if (purpose === 'statement_list') {
+    if (!ok) {
+      await retry(null);
+      return null;
+    }
+    const { entries } = parseStatementList(response);
+    if (entries.length === 0) {
+      await retry(null);
+      return null;
+    }
+    const matches = pickStatementEntries(entries, requiredMinor, now).slice(0, STATEMENT_MAX_DETAILS);
+    for (const entry of matches) {
+      if (!pin) break;
+      await enqueueStatementDial(store, {
+        deviceId, purpose: 'statement_detail', pin, attempt: 1, requiredMinor, entryIndex: entry.index, dispatch, isWsOnline, match,
+      });
+    }
+    await store.logUssdResponse({
+      execution_id: payload.execution_id || '',
+      device_id: deviceId,
+      status: 'success',
+      response: `Statement list: ${entries.length} entries, ${matches.length} to open`,
+      timestamp: now,
+    });
+    return null;
+  }
+
+  if (purpose === 'statement_detail') {
+    if (!ok) {
+      await retry();
+      return null;
+    }
+    const { view, reason } = await savePaymentFromDetail(store, {
+      text: response, requiredMinor, method, deviceId, now, match,
+    });
+    if (reason === 'BAD_DETAIL') {
+      await retry();
+      return null;
+    }
+    if (view) {
+      broadcastToUi({ type: 'PAYMENT_DETECTED', payment: view, timestamp: Date.now() });
+    }
+    return view || null;
+  }
+  return null;
+}
+
 async function processIncomingUssdResponse(
   store,
   deviceId,
   payload,
   broadcastToUi,
-  { isServerless = false } = {}
+  { isServerless = false, dispatch = null, isWsOnline = () => false } = {}
 ) {
   const executionId = String(payload?.execution_id || '').trim().slice(0, 96);
   let status = String(payload?.status || '').trim().toLowerCase().slice(0, 32);
@@ -308,6 +442,23 @@ async function processIncomingUssdResponse(
     response,
     timestamp,
   });
+
+  // Statement dials are handled here, not by the generic SMS-style extractor.
+  const purpose = transition.payload && transition.payload.purpose;
+  if (purpose) {
+    const view = await handleStatementResult(store, {
+      purpose,
+      payload: transition.payload,
+      status,
+      response,
+      deviceId,
+      now: timestamp,
+      dispatch,
+      isWsOnline: Boolean(isWsOnline(deviceId)),
+      broadcastToUi,
+    });
+    return { ok: true, payment: view };
+  }
 
   if (status === 'success' || status === 'success_forced') {
     const methods = await store.listMethods();
@@ -728,7 +879,7 @@ function createApp({
         req.deviceId,
         req.body,
         broadcastToUi,
-        { isServerless }
+        { isServerless, dispatch: dispatchToWsDevice, isWsOnline: isWsDeviceConnected }
       );
       if (!out.ok) {
         if (out.reason === 'DEVICE_MISMATCH') {
@@ -1199,6 +1350,69 @@ function createApp({
     })
   );
 
+  // Returns { status, body } when the statement dial was started or refused, or null when the
+  // fallback does not apply. Only a device that is online, unpaused and has the PIN saved can dial.
+  async function startVerifyStatementFallback(store, req, { deviceId, trxId, senderSuffix, requiredMinor, orderId }) {
+    if (!deviceId) return null;
+    const pinRow = await store.getSecret(BKASH_PIN_NAME);
+    if (!pinRow || !pinRow.blob) {
+      return { status: 412, body: { status: 'FAILED', error: 'PIN_NOT_SET', message: 'Save the bKash PIN in Setup > API > Secrets first.' } };
+    }
+    const devCfg = await store.getDeviceConfig(deviceId);
+    if (devCfg.paused) {
+      return { status: 409, body: { status: 'FAILED', error: 'DEVICE_PAUSED', message: `Device "${deviceId}" is paused.` } };
+    }
+    const wsOnline = Boolean(isWsDeviceConnected(deviceId));
+    const devView = await store.getDevice(deviceId, isWsDeviceConnected);
+    if (!wsOnline && devView?.status !== 'online') {
+      return { status: 503, body: { status: 'FAILED', error: 'DEVICE_OFFLINE', message: `Device "${deviceId}" is offline.` } };
+    }
+
+    // Per-order idempotency: one statement dial per order/payment per window.
+    const idemKey = `verify-statement:${deviceId}:${trxId || '-'}:${senderSuffix || '-'}:${requiredMinor}:${orderId || '-'}`;
+    const fp = crypto.createHash('sha256').update(idemKey).digest('hex');
+    const reservation = await store.reserveIdempotencyKey(idemKey, fp, VERIFY_STATEMENT_KEY_TTL_MS);
+    if (reservation.state === 'replay' && reservation.response) {
+      return { status: 202, body: reservation.response };
+    }
+    if (reservation.state !== 'acquired') {
+      return { status: 202, body: { status: 'PENDING', message: 'A statement check for this payment is already running.', retry_after_sec: 20 } };
+    }
+
+    // Per-phone rate limit, checked only after the order key is reserved.
+    const rate = limiter.check(`statement-dial:${deviceId}`, STATEMENT_DIAL_LIMIT_PER_MIN, 60_000);
+    if (!rate.allowed) {
+      await store.releaseIdempotencyKey(idemKey);
+      return { status: 429, body: { status: 'FAILED', error: 'RATE_LIMITED', message: 'Too many statement checks for this phone.', retry_after_sec: rate.retryAfterSec } };
+    }
+
+    let executionId;
+    try {
+      executionId = await enqueueStatementDial(store, {
+        deviceId,
+        purpose: 'statement_list',
+        pin: pinRow.blob,
+        attempt: 1,
+        requiredMinor,
+        dispatch: dispatchToWsDevice,
+        isWsOnline: wsOnline,
+        match: { trx_id: trxId || null, sender_suffix: senderSuffix || null, order_id: orderId || null },
+      });
+    } catch (err) {
+      await store.releaseIdempotencyKey(idemKey);
+      throw err;
+    }
+    const body = {
+      status: 'PENDING',
+      message: 'No SMS payment found. Checking the phone statement. Call verify again in about 20 seconds.',
+      execution_id: executionId,
+      retry_after_sec: 20,
+    };
+    await store.completeIdempotencyKey(idemKey, fp, body, VERIFY_STATEMENT_KEY_TTL_MS);
+    audit(store, req, 'payment.verify_statement', deviceId, `${(requiredMinor / 100).toFixed(2)} ref=${orderId || '-'} [${executionId}]`);
+    return { status: 202, body };
+  }
+
   app.post(
     '/api/verify',
     authenticateMerchantOrAdmin,
@@ -1240,6 +1454,19 @@ function createApp({
         exactAmount,
         requiredMinor,
       });
+      if (!result.ok && result.error === 'REJECT_NOT_FOUND' && method === 'bkash' && req.body?.device_id) {
+        // No SMS-based payment matched. Ask the named phone to check its bKash statement.
+        const fallback = await startVerifyStatementFallback(store, req, {
+          deviceId: sanitizeDeviceId(String(req.body.device_id)),
+          trxId,
+          senderSuffix,
+          requiredMinor,
+          orderId,
+        });
+        if (fallback) {
+          return res.status(fallback.status).json(fallback.body);
+        }
+      }
       if (!result.ok) {
         return res.status(result.status).json({
           status: 'FAILED',
@@ -1937,6 +2164,50 @@ function createApp({
         ip: getClientIp(req),
       });
       return res.json({ kind, index, value });
+    })
+  );
+
+  // ---- Manual statement check (admin). Dials the phone's statement for a given amount. ----
+  app.post(
+    '/api/statement/check',
+    authenticateAdmin,
+    withStore(async (req, res, store) => {
+      const deviceId = sanitizeDeviceId(req.body?.device_id || '');
+      if (!deviceId) {
+        return res.status(400).json({ error: 'MISSING_DEVICE_ID', message: 'device_id is required.' });
+      }
+      const amountMinor = parseAmountToMinor(String(req.body?.amount ?? ''));
+      if (!amountMinor) {
+        return res.status(400).json({ error: 'INVALID_AMOUNT', message: 'amount must be a positive number like "10.00".' });
+      }
+      const pinRow = await store.getSecret(BKASH_PIN_NAME);
+      if (!pinRow || !pinRow.blob) {
+        return res.status(412).json({ error: 'PIN_NOT_SET', message: 'Save the bKash PIN in Setup > API > Secrets first.' });
+      }
+      const devCfg = await store.getDeviceConfig(deviceId);
+      if (devCfg.paused) {
+        return res.status(409).json({ error: 'DEVICE_PAUSED', message: `Device "${deviceId}" is paused.` });
+      }
+      const wsOnline = Boolean(isWsDeviceConnected(deviceId));
+      const devView = await store.getDevice(deviceId, isWsDeviceConnected);
+      if (!wsOnline && devView?.status !== 'online') {
+        return res.status(404).json({ error: 'DEVICE_OFFLINE', message: `Device "${deviceId}" is offline.` });
+      }
+      const rate = limiter.check(`statement-dial:${deviceId}`, STATEMENT_DIAL_LIMIT_PER_MIN, 60_000);
+      if (!rate.allowed) {
+        return res.status(429).json({ error: 'RATE_LIMITED', message: 'Too many statement checks for this phone.', retry_after_sec: rate.retryAfterSec });
+      }
+      const executionId = await enqueueStatementDial(store, {
+        deviceId,
+        purpose: 'statement_list',
+        pin: pinRow.blob,
+        attempt: 1,
+        requiredMinor: amountMinor,
+        dispatch: dispatchToWsDevice,
+        isWsOnline: wsOnline,
+      });
+      audit(store, req, 'statement.check', deviceId, `${(amountMinor / 100).toFixed(2)} [${executionId}]`);
+      return res.status(202).json({ success: true, status: 'QUEUED', execution_id: executionId });
     })
   );
 

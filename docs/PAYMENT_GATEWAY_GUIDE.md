@@ -874,6 +874,47 @@ The PIN is saved on the server as entered (plain text). It is never returned by 
 
 Changes are written to the audit log as `pin.set` and `pin.clear`, with no value.
 
+### 8.12d `POST /api/statement/check` — admin
+
+Manual statement check for when the SMS never arrived. The phone dials `*247#`, `9`, `2`, then the
+saved bKash PIN, reads the statement list, and opens each Send Money or Cash In entry whose amount
+matches and that falls in the last 48 hours. Each matching entry is saved as a payment (dedup on
+TrxID), so you can then claim it with `POST /api/verify`.
+
+Request: `{ "device_id": "phone-1", "amount": "500.00" }`
+
+- `202` → `{ "success": true, "status": "QUEUED", "execution_id": "exec_..." }`
+- `400 MISSING_DEVICE_ID` / `400 INVALID_AMOUNT`
+- `412 PIN_NOT_SET` (save the PIN first), `404 DEVICE_OFFLINE`, `409 DEVICE_PAUSED`
+
+Limits: at most 3 entries are opened per check, and each dial is tried up to 3 times. Only the first
+statement page is read in this version. The phone must have accessibility enabled and the bKash menu
+must match the steps; test on a device first.
+
+### 8.12e `POST /api/verify` with statement fallback — merchant or admin
+
+Same request as `POST /api/verify` (section 8.x) with one optional field: `device_id`. When no SMS
+payment matches **and** `method` is `bkash` **and** `device_id` is given, the server asks that phone
+to check its bKash statement, then saves the matching payment. Nothing is dialed otherwise.
+
+Request:
+
+```json
+{ "trx_id": "NEWTRX1234", "amount": "15.00", "method": "bkash", "order_id": "ORD-2", "device_id": "phone-1" }
+```
+
+Responses:
+
+- First call, statement check started → `202` `{ "status": "PENDING", "execution_id": "exec_...", "retry_after_sec": 20 }`
+- Same order within 5 minutes → `202` with the same `execution_id` (no new dial)
+- Payment now saved by the statement check → `200` `{ "status": "SUCCESS", "replayed": false, ... }`
+- No SMS and no `device_id` → `404` `REJECT_NOT_FOUND` (unchanged)
+- `412` `PIN_NOT_SET` · `409` `DEVICE_PAUSED` · `503` `DEVICE_OFFLINE`
+- `429` `RATE_LIMITED` with `retry_after_sec`: more than 4 statement dials per phone per minute
+
+Rules: a statement entry is saved only if its TrxID equals `trx_id` (when given) and its sender ends
+with `sender_suffix` (when given). Each saved TrxID is unique, so a claimed payment cannot be reused.
+
 ### 8.13 `GET /api/credentials` — admin
 
 Shows which credential types are configured (never the secret values).

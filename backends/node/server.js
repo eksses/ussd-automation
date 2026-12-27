@@ -325,7 +325,10 @@ function createStandaloneServer(options = {}) {
         }
 
         if (isUssdResp) {
-          await processIncomingUssdResponse(store, deviceId, parsed, broadcastToUi);
+          await processIncomingUssdResponse(store, deviceId, parsed, broadcastToUi, {
+            dispatch: dispatchToWsDevice,
+            isWsOnline: isWsDeviceConnected,
+          });
         }
       } catch (err) {
         if (process.env.NODE_ENV !== 'test') {

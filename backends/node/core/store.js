@@ -219,6 +219,7 @@ function stripInternalPayloadFields(payload) {
   const copy = { ...payload };
   delete copy.sensitive_indices;
   delete copy.masked_ussd_code;
+  delete copy.match; // server-side verify context, never sent to the phone
   return copy;
 }
 
@@ -1208,7 +1209,7 @@ class FileStore {
       cmd.payload = scrubPayloadSecrets(cmd.payload);
     }
     this._persist(TERMINAL_CMD_STATUSES.has(status));
-    return { ok: true, successPattern: cmd.success_pattern || '' };
+    return { ok: true, successPattern: cmd.success_pattern || '', payload: cmd.payload || null };
   }
 
   async listActiveCommands(deviceId = null, limit = 50) {
@@ -2478,7 +2479,7 @@ class PostgresStore {
         [status, now, executionId]
       );
     }
-    return { ok: true, successPattern: row.success_pattern || '' };
+    return { ok: true, successPattern: row.success_pattern || '', payload: row.payload || null };
   }
 
   async listActiveCommands(deviceId = null, limit = 50) {
@@ -3491,7 +3492,7 @@ class MongoStore {
       update.payload = scrubPayloadSecrets(existing.payload);
     }
     await coll.updateOne({ _id: existing._id }, { $set: update });
-    return { ok: true, successPattern: existing.success_pattern || '' };
+    return { ok: true, successPattern: existing.success_pattern || '', payload: existing.payload || null };
   }
 
   async listActiveCommands(deviceId = null, limit = 50) {
