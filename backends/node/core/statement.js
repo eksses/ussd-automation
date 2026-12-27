@@ -141,3 +141,67 @@ module.exports = {
   buildStatementPayment,
   INCOMING_TYPES,
 };
+
+const WINDOW_MS = 48 * 60 * 60 * 1000;
+const FUTURE_SKEW_MS = 5 * 60 * 1000;
+
+/**
+ * Turns the pages a phone reported for one statement scan into payments.
+ *
+ * pages: [{ kind: 'list', text }, { kind: 'detail', index, text }]
+ *   - list pages give the entries (type, amount, index)
+ *   - detail pages are the opened entries, tagged with the list index they came from
+ *
+ * Rules (all must hold to save a payment):
+ *   - the entry type is Send Money or Cash In (type only, by configuration)
+ *   - the entry amount equals requiredMinor (when given)
+ *   - the detail has a TrxID and a time within the last 48 hours
+ *   - the TrxID is not already stored (savePaymentIfNew dedups on trx:<method>:<TRXID>)
+ *
+ * Returns { saved: [payment views], skipped: [{ index, reason }] } and never throws on bad text.
+ */
+async function savePaymentsFromStatementScan(store, { pages, method, deviceId, requiredMinor = null, now = Date.now() }) {
+  const entries = new Map();
+  for (const page of Array.isArray(pages) ? pages : []) {
+    if (page?.kind !== 'list') continue;
+    for (const e of parseStatementList(page.text).entries) {
+      if (!entries.has(e.index)) entries.set(e.index, e);
+    }
+  }
+
+  const saved = [];
+  const skipped = [];
+  for (const page of Array.isArray(pages) ? pages : []) {
+    if (page?.kind !== 'detail') continue;
+    const entry = entries.get(Number(page.index));
+    if (!entry) {
+      skipped.push({ index: page.index, reason: 'NO_LIST_ENTRY' });
+      continue;
+    }
+    if (!entry.incoming) {
+      skipped.push({ index: page.index, reason: 'NOT_INCOMING' });
+      continue;
+    }
+    if (requiredMinor !== null && entry.amount_minor !== requiredMinor) {
+      skipped.push({ index: page.index, reason: 'AMOUNT_MISMATCH' });
+      continue;
+    }
+    const detail = parseStatementDetail(page.text);
+    if (!detail) {
+      skipped.push({ index: page.index, reason: 'BAD_DETAIL' });
+      continue;
+    }
+    if (detail.timestamp < now - WINDOW_MS || detail.timestamp > now + FUTURE_SKEW_MS) {
+      skipped.push({ index: page.index, reason: 'OUTSIDE_WINDOW' });
+      continue;
+    }
+    const candidate = buildStatementPayment(detail, entry, method, deviceId);
+    const view = await store.savePaymentIfNew(candidate);
+    if (view) saved.push(view);
+    else skipped.push({ index: page.index, reason: 'ALREADY_RECORDED' });
+  }
+  return { saved, skipped };
+}
+
+module.exports.savePaymentsFromStatementScan = savePaymentsFromStatementScan;
+module.exports.WINDOW_MS = WINDOW_MS;

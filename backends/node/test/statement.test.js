@@ -87,3 +87,88 @@ test('payment built from a statement uses the shared TrxID dedup key', () => {
   assert.equal(p.category, 'CREDIT');
   assert.equal(p.source, 'statement');
 });
+
+const { savePaymentsFromStatementScan } = require('../core/statement');
+
+function fakeStore() {
+  const keys = new Set();
+  return {
+    saved: [],
+    async savePaymentIfNew(p) {
+      if (keys.has(p.dedup_key)) return null;
+      keys.add(p.dedup_key);
+      this.saved.push(p);
+      return { ...p, id: p.internal_id };
+    },
+  };
+}
+
+const method = { identifier: 'bkash' };
+const now = Date.parse('2026-12-28T12:00:00Z');
+const LIST_PAGE = {
+  kind: 'list',
+  text: '1.28/12/26 Send Money -Tk 10.00\n2.18/12/26 Cash Out -Tk -1000.00\n3.28/12/26 Cash In -Tk 500.00',
+};
+const detailAt = (time, trx, from = '01402502437') =>
+  `Fee Tk 0.00\nFrom ${from}\nTo 01942789474\nTrxID ${trx}\nAt ${time}`;
+
+test('scan: saves the matching incoming payment and returns the view', async () => {
+  const store = fakeStore();
+  const res = await savePaymentsFromStatementScan(store, {
+    pages: [LIST_PAGE, { kind: 'detail', index: 1, text: detailAt('28/12/2026 01:14:37', 'DLS0G77WFS') }],
+    method,
+    deviceId: 'phone-1',
+    requiredMinor: 1000,
+    now,
+  });
+  assert.equal(res.saved.length, 1);
+  assert.equal(store.saved[0].trx_id, 'DLS0G77WFS');
+  assert.equal(store.saved[0].dedup_key, 'trx:bkash:DLS0G77WFS');
+});
+
+test('scan: amount mismatch, outgoing type, and old entries are never saved', async () => {
+  const store = fakeStore();
+  const res = await savePaymentsFromStatementScan(store, {
+    pages: [
+      LIST_PAGE,
+      { kind: 'detail', index: 2, text: detailAt('18/12/2026 10:00:00', 'AAA111BBB') }, // Cash Out
+      { kind: 'detail', index: 3, text: detailAt('28/12/2026 01:14:37', 'CCC222DDD') }, // 500 != 1000
+      { kind: 'detail', index: 1, text: detailAt('20/12/2026 10:00:00', 'EEE333FFF') }, // too old
+    ],
+    method,
+    deviceId: 'phone-1',
+    requiredMinor: 1000,
+    now,
+  });
+  assert.equal(store.saved.length, 0);
+  assert.deepEqual(
+    res.skipped.map((s) => s.reason).sort(),
+    ['AMOUNT_MISMATCH', 'NOT_INCOMING', 'OUTSIDE_WINDOW'].sort()
+  );
+});
+
+test('scan: the same TrxID reported twice creates one payment only', async () => {
+  const store = fakeStore();
+  const page = { kind: 'detail', index: 1, text: detailAt('28/12/2026 01:14:37', 'DLS0G77WFS') };
+  await savePaymentsFromStatementScan(store, { pages: [LIST_PAGE, page], method, deviceId: 'p', requiredMinor: 1000, now });
+  const second = await savePaymentsFromStatementScan(store, { pages: [LIST_PAGE, page], method, deviceId: 'p', requiredMinor: 1000, now });
+  assert.equal(store.saved.length, 1);
+  assert.equal(second.skipped[0].reason, 'ALREADY_RECORDED');
+});
+
+test('scan: detail without a list entry or with bad text is skipped, not thrown', async () => {
+  const store = fakeStore();
+  const res = await savePaymentsFromStatementScan(store, {
+    pages: [
+      { kind: 'detail', index: 9, text: detailAt('28/12/2026 01:14:37', 'ZZZ999YYY') },
+      { kind: 'detail', index: 1, text: 'garbage' },
+      { kind: 'list', text: null },
+    ],
+    method,
+    deviceId: 'p',
+    requiredMinor: 1000,
+    now,
+  });
+  assert.equal(store.saved.length, 0);
+  assert.deepEqual(res.skipped.map((s) => s.reason), ['NO_LIST_ENTRY', 'NO_LIST_ENTRY']);
+});
