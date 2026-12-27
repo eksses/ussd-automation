@@ -1,6 +1,10 @@
 package com.iot.simmanager.domain.repository
 
 import com.iot.simmanager.data.local.SettingsManager
+import com.iot.simmanager.data.local.OutboxDao
+import com.iot.simmanager.data.local.OutboxEntity
+import com.iot.simmanager.data.local.OutboxStatus
+import com.iot.simmanager.data.local.retryBackoffMs
 import com.iot.simmanager.data.local.UssdResultDao
 import com.iot.simmanager.data.local.UssdResultEntity
 import com.iot.simmanager.data.remote.HttpGatewayClient
@@ -19,7 +23,8 @@ class UssdRepository @Inject constructor(
     private val dao: UssdResultDao,
     private val wsClient: WebSocketClient,
     private val httpClient: HttpGatewayClient,
-    private val settings: SettingsManager
+    private val settings: SettingsManager,
+    private val outboxDao: OutboxDao
 ) {
     val recentResults: Flow<List<UssdResultEntity>> = dao.getLatestPerExecution()
 
@@ -155,41 +160,121 @@ class UssdRepository @Inject constructor(
         )
     }
 
-    suspend fun enqueueFailedSms(messages: List<SmsItemDto>) {
-        if (messages.isEmpty()) return
-        val cfg = settings.getConfig()
-        val allow = cfg.smsSenderAllowlist
-        val filtered = if (allow.isEmpty()) {
-            messages
-        } else {
-            val allowedLower = allow.map { it.trim().lowercase() }.toSet()
-            messages.filter { it.sender.trim().lowercase() in allowedLower }
-        }
-        if (filtered.isNotEmpty()) {
-            settings.enqueuePendingSms(filtered)
-        }
+    private val smsFlushMutex = Mutex()
+    @Volatile private var recoveredSending = false
+
+    /** Max attempts before an item is marked FAILED (it keeps being retried at the 1-hour cap). */
+    private val maxSmsAttempts = 8
+
+    private fun allowlisted(messages: List<SmsItemDto>, allow: List<String>): List<SmsItemDto> {
+        if (allow.isEmpty()) return messages
+        val allowedLower = allow.map { it.trim().lowercase() }.toSet()
+        return messages.filter { it.sender.trim().lowercase() in allowedLower }
     }
 
-    private val smsFlushMutex = Mutex()
+    /**
+     * Durable intake: every SMS is written to the outbox BEFORE any network call, so a crash,
+     * reboot or timeout can never lose it. Duplicates are ignored by the outbox primary key.
+     */
+    suspend fun receiveSms(messages: List<SmsItemDto>): Int {
+        if (messages.isEmpty()) return 0
+        val cfg = settings.getConfig()
+        val items = allowlisted(messages, cfg.smsSenderAllowlist)
+        if (items.isEmpty()) return 0
+        val now = System.currentTimeMillis()
+        outboxDao.insertIgnore(items.map { it.toOutbox(now) })
+        flushPendingSms()
+        return items.size
+    }
+
+    private fun SmsItemDto.toOutbox(now: Long): OutboxEntity = OutboxEntity(
+        dedupKey = settings.pendingSmsKey(this),
+        sender = sender,
+        body = body,
+        timestamp = timestamp,
+        simSlot = simSlot,
+        createdAt = now,
+        updatedAt = now
+    )
+
+    /** Moves SMS from the old DataStore queue (builds before v3) into the outbox, once. */
+    private suspend fun migrateLegacyQueue() {
+        val legacy = settings.getPendingSms()
+        if (legacy.isEmpty()) return
+        val now = System.currentTimeMillis()
+        outboxDao.insertIgnore(legacy.map { it.toOutbox(now) })
+        settings.setPendingSms(emptyList())
+    }
 
     /**
-     * Sends queued SMS in chunks. Only the items actually confirmed are removed
-     * (by key), so SMS received while a flush is running are never overwritten.
+     * Sends due outbox items in chunks of 25. Each item moves PENDING -> SENDING -> SENT.
+     * A failure puts the chunk back to PENDING with exponential backoff and jitter.
+     * Rows are never deleted here; a successful send marks them SENT.
      */
     suspend fun flushPendingSms(): Int = smsFlushMutex.withLock {
-        val pending = settings.getPendingSms()
-        if (pending.isEmpty()) return@withLock 0
+        migrateLegacyQueue()
+        if (!recoveredSending) {
+            outboxDao.resetSending()
+            recoveredSending = true
+        }
         var sentCount = 0
-        for (chunk in pending.chunked(25)) {
-            if (deliverSms(chunk)) {
-                settings.removePendingSms(chunk)
+        val due = outboxDao.dueItems(System.currentTimeMillis(), 200)
+        for (chunk in due.chunked(25)) {
+            val keys = chunk.map { it.dedupKey }
+            outboxDao.markSending(keys, System.currentTimeMillis())
+            val items = chunk.map { SmsItemDto(it.sender, it.body, it.timestamp, it.simSlot) }
+            val ok = runCatching { deliverSms(items) }.getOrDefault(false)
+            val now = System.currentTimeMillis()
+            if (ok) {
+                outboxDao.markSent(keys, now)
                 sentCount += chunk.size
             } else {
+                for (entry in chunk) {
+                    val attempts = entry.attempts + 1
+                    outboxDao.update(
+                        entry.copy(
+                            status = if (attempts >= maxSmsAttempts) OutboxStatus.FAILED else OutboxStatus.PENDING,
+                            attempts = attempts,
+                            nextAttemptAt = now + retryBackoffMs(attempts),
+                            lastError = "Server unreachable",
+                            updatedAt = now
+                        )
+                    )
+                }
                 break
             }
         }
+        outboxDao.pruneSent(System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000)
         sentCount
     }
+
+    /** Operator action: put FAILED items back in the queue and send now. */
+    suspend fun retryFailedNow(): Int {
+        smsFlushMutex.withLock { outboxDao.resetFailed() }
+        return flushPendingSms()
+    }
+
+    /**
+     * Reconciles with the server: SENT items the server does not have are queued again,
+     * covering lost acknowledgements or a server database reset. Safe to repeat.
+     */
+    suspend fun reconcileWithServer(): Int = smsFlushMutex.withLock {
+        val cfg = settings.getConfig()
+        if (cfg.serverUrl.isBlank()) return@withLock 0
+        val sent = outboxDao.recentSent(System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000, 200)
+        if (sent.isEmpty()) return@withLock 0
+        val items = sent.map { SmsItemDto(it.sender, it.body, it.timestamp, it.simSlot) }
+        val missing = httpClient.postSmsReconcile(cfg.serverUrl, cfg.deviceId, cfg.deviceToken, items)
+            ?: return@withLock 0
+        val keys = missing.mapNotNull { sent.getOrNull(it)?.dedupKey }
+        if (keys.isNotEmpty()) outboxDao.requeue(keys, System.currentTimeMillis())
+        keys.size
+    }
+
+    fun outboxCount(status: String): Flow<Int> = outboxDao.countFlow(status)
+    fun outboxLastSent(): Flow<Long?> = outboxDao.lastSentFlow()
+    fun outboxLastReceived(): Flow<Long?> = outboxDao.lastReceivedFlow()
+    fun outboxRecentFailed(): Flow<List<OutboxEntity>> = outboxDao.recentFailedFlow()
 
     suspend fun clearHistory() {
         dao.clearAll()

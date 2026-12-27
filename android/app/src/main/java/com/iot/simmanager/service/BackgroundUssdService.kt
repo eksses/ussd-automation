@@ -1382,9 +1382,9 @@ class BackgroundUssdService : Service() {
         }
 
         if (items.isEmpty()) return
-        if (repository.deliverSms(items)) {
-            settingsManager.setLastSyncedSmsTimestamp(maxTs)
-        }
+        // Durable intake: stored in the outbox before sending, so a failed upload is retried.
+        repository.receiveSms(items)
+        settingsManager.setLastSyncedSmsTimestamp(maxTs)
     }
 
     /**

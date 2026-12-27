@@ -23,6 +23,22 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import com.iot.simmanager.utils.AppLogger
 
+/** Retry bookkeeping for one queued SMS. */
+data class SmsRetryState(val attempts: Int, val nextAtMs: Long)
+
+/** Exponential backoff with jitter: 15s, 30s, 1m, 2m, ... capped at 1 hour. */
+fun retryBackoffMs(attempts: Int): Long {
+    val shift = (attempts - 1).coerceIn(0, 10)
+    val base = (15_000L shl shift).coerceAtMost(3_600_000L)
+    // +/-20% jitter so many phones recovering at once do not retry in lockstep.
+    val jitter = (base * 0.2 * (kotlin.random.Random.nextDouble() * 2 - 1)).toLong()
+    return base + jitter
+}
+
+/** Window used to remember delivered SMS for catch-up de-duplication (matches the catch-up overlap). */
+private const val RECENT_SMS_WINDOW_MS = 3 * 60 * 60 * 1000L
+private const val RECENT_SMS_CAP = 3000
+
 /** Max queued SMS kept on-device while the server is unreachable (payments are never dropped silently below this). */
 private const val PENDING_SMS_CAP = 2000
 
@@ -61,6 +77,8 @@ class SettingsManager @Inject constructor(
 ) {
     private val gson = Gson()
     private val smsListType = object : TypeToken<List<SmsItemDto>>() {}.type
+    private val retryMapType = object : TypeToken<Map<String, SmsRetryState>>() {}.type
+    private val recentKeysType = object : TypeToken<Map<String, Long>>() {}.type
 
     private object Keys {
         val SERVER_URL = stringPreferencesKey("server_url")
@@ -80,6 +98,9 @@ class SettingsManager @Inject constructor(
         val LAST_SYNCED_SMS_TS = longPreferencesKey("last_synced_sms_ts")
         val SMS_SENDER_ALLOWLIST = stringPreferencesKey("sms_sender_allowlist")
         val PENDING_SMS_QUEUE = stringPreferencesKey("pending_sms_queue_json")
+        val PENDING_SMS_RETRY = stringPreferencesKey("pending_sms_retry_json")
+        val RECENT_SMS_KEYS = stringPreferencesKey("recent_sms_keys_json")
+        val LAST_RECONCILE_AT = longPreferencesKey("last_reconcile_at")
         val SEEN_EXECUTION_IDS = stringPreferencesKey("seen_execution_ids")
         val CONFIG_VERSION = intPreferencesKey("remote_config_version")
 
@@ -115,7 +136,7 @@ class SettingsManager @Inject constructor(
         GatewayConfig(
             serverUrl = rawUrl.trim(),
             deviceId = prefs[Keys.DEVICE_ID].orEmpty().trim(),
-            deviceToken = prefs[Keys.DEVICE_TOKEN].orEmpty().trim(),
+            deviceToken = SecretBox.decrypt(prefs[Keys.DEVICE_TOKEN].orEmpty()).trim(),
             transportMode = prefs[Keys.TRANSPORT_MODE] ?: "AUTO",
             executionMethod = prefs[Keys.EXECUTION_METHOD] ?: "AUTO",
             defaultSimSlot = (prefs[Keys.DEFAULT_SIM_SLOT] ?: -1).coerceIn(-1, 3),
@@ -177,7 +198,7 @@ class SettingsManager @Inject constructor(
         context.dataStore.edit { prefs ->
             prefs[Keys.SERVER_URL] = serverUrl.trim()
             prefs[Keys.DEVICE_ID] = deviceId.trim().ifEmpty { defaultDeviceId() }
-            prefs[Keys.DEVICE_TOKEN] = deviceToken.trim()
+            prefs[Keys.DEVICE_TOKEN] = SecretBox.encrypt(deviceToken.trim())
             prefs[Keys.TRANSPORT_MODE] = transportMode
             prefs[Keys.EXECUTION_METHOD] = executionMethod
             prefs[Keys.DEFAULT_SIM_SLOT] = defaultSimSlot.coerceIn(-1, 3)
@@ -198,7 +219,7 @@ class SettingsManager @Inject constructor(
                 prefs[Keys.DEVICE_ID] = defaultDeviceId()
             }
             if (deviceToken != null) {
-                prefs[Keys.DEVICE_TOKEN] = deviceToken.trim()
+                prefs[Keys.DEVICE_TOKEN] = SecretBox.encrypt(deviceToken.trim())
             }
         }
     }
@@ -332,10 +353,82 @@ class SettingsManager @Inject constructor(
                 .getOrDefault(emptyList())
             val remaining = current.filterNot { pendingSmsKey(it) in sentKeys }
             prefs[Keys.PENDING_SMS_QUEUE] = if (remaining.isEmpty()) "" else gson.toJson(remaining)
+            val retryRaw = prefs[Keys.PENDING_SMS_RETRY].orEmpty()
+            if (retryRaw.isNotBlank()) {
+                val retry = runCatching { gson.fromJson<Map<String, SmsRetryState>>(retryRaw, retryMapType).orEmpty() }
+                    .getOrDefault(emptyMap())
+                val kept = retry.filterKeys { it !in sentKeys }
+                prefs[Keys.PENDING_SMS_RETRY] = if (kept.isEmpty()) "" else gson.toJson(kept)
+            }
         }
     }
 
-    private fun pendingSmsKey(e: SmsItemDto): String = "${e.sender}|${e.timestamp}|${e.body.hashCode()}"
+    /** Stable identity of a queued SMS (sender + timestamp + body hash). */
+    fun pendingSmsKey(e: SmsItemDto): String = "${e.sender}|${e.timestamp}|${e.body.hashCode()}"
+
+    suspend fun getLastReconcileAt(): Long = context.dataStore.data.first()[Keys.LAST_RECONCILE_AT] ?: 0L
+
+    suspend fun setLastReconcileAt(ts: Long) {
+        context.dataStore.edit { prefs -> prefs[Keys.LAST_RECONCILE_AT] = ts }
+    }
+
+    /** Keys of SMS delivered recently (inside the catch-up overlap), so re-reads are not re-sent. */
+    suspend fun getRecentSmsKeys(): Set<String> {
+        val raw = context.dataStore.data.first()[Keys.RECENT_SMS_KEYS].orEmpty()
+        if (raw.isBlank()) return emptySet()
+        return runCatching { gson.fromJson<Map<String, Long>>(raw, recentKeysType).orEmpty().keys.toSet() }
+            .getOrDefault(emptySet())
+    }
+
+    /** Remembers delivered SMS keys for [RECENT_SMS_WINDOW_MS]; bounded to [RECENT_SMS_CAP] entries. */
+    suspend fun addRecentSmsKeys(items: List<SmsItemDto>, nowMs: Long) {
+        if (items.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val raw = prefs[Keys.RECENT_SMS_KEYS].orEmpty()
+            val map: MutableMap<String, Long> = if (raw.isBlank()) mutableMapOf() else {
+                runCatching { gson.fromJson<Map<String, Long>>(raw, recentKeysType).orEmpty().toMutableMap() }
+                    .getOrDefault(mutableMapOf())
+            }
+            for (item in items) map[pendingSmsKey(item)] = item.timestamp
+            val cutoff = nowMs - RECENT_SMS_WINDOW_MS
+            val kept = map.filterValues { it >= cutoff }.entries
+                .sortedByDescending { it.value }
+                .take(RECENT_SMS_CAP)
+                .associate { it.key to it.value }
+            prefs[Keys.RECENT_SMS_KEYS] = gson.toJson(kept)
+        }
+    }
+
+    /** Per-SMS retry state: attempts so far and the earliest time the next attempt is allowed. */
+    suspend fun getPendingSmsRetry(): Map<String, SmsRetryState> {
+        val raw = context.dataStore.data.first()[Keys.PENDING_SMS_RETRY].orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return runCatching { gson.fromJson<Map<String, SmsRetryState>>(raw, retryMapType).orEmpty() }
+            .getOrDefault(emptyMap())
+    }
+
+    /**
+     * Records a failed delivery attempt for [items]. Each attempt doubles the wait
+     * (15s, 30s, 1m, ... capped at 1h) so an unreachable server is not hammered.
+     * SMS are never discarded by this; they stay queued until the server confirms them.
+     */
+    suspend fun recordPendingSmsFailure(items: List<SmsItemDto>, nowMs: Long) {
+        if (items.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val raw = prefs[Keys.PENDING_SMS_RETRY].orEmpty()
+            val map: MutableMap<String, SmsRetryState> = if (raw.isBlank()) mutableMapOf() else {
+                runCatching { gson.fromJson<Map<String, SmsRetryState>>(raw, retryMapType).orEmpty().toMutableMap() }
+                    .getOrDefault(mutableMapOf())
+            }
+            for (item in items) {
+                val key = pendingSmsKey(item)
+                val attempts = (map[key]?.attempts ?: 0) + 1
+                map[key] = SmsRetryState(attempts, nowMs + retryBackoffMs(attempts))
+            }
+            // Entries are removed by removePendingSms() once the server confirms the SMS.
+            prefs[Keys.PENDING_SMS_RETRY] = gson.toJson(map)
+        }
+    }
 
     /** Persists recent execution IDs across process kills/reboots to prevent double-dialing. */
     suspend fun loadSeenExecutionIds(): List<String> {

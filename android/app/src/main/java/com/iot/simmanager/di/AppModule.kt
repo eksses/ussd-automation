@@ -25,9 +25,15 @@ object AppModule {
             AppDatabase::class.java,
             "epa_ussd_cache.db"
         )
-            .fallbackToDestructiveMigration()
+            // Explicit migrations keep the SMS outbox. Only pre-v2 installs may be rebuilt.
+            .addMigrations(AppDatabase.MIGRATION_2_3)
+            .fallbackToDestructiveMigrationFrom(1)
             .build()
     }
+
+    @Provides
+    @Singleton
+    fun provideOutboxDao(db: AppDatabase): com.iot.simmanager.data.local.OutboxDao = db.outboxDao()
 
     @Provides
     @Singleton
