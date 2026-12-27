@@ -23,6 +23,15 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import com.iot.simmanager.utils.AppLogger
 
+/** Retry bookkeeping for one queued SMS. */
+data class SmsRetryState(val attempts: Int, val nextAtMs: Long)
+
+/** Exponential backoff: 15s, 30s, 1m, 2m, ... capped at 1 hour. */
+fun retryBackoffMs(attempts: Int): Long {
+    val shift = (attempts - 1).coerceIn(0, 10)
+    return (15_000L shl shift).coerceAtMost(3_600_000L)
+}
+
 /** Max queued SMS kept on-device while the server is unreachable (payments are never dropped silently below this). */
 private const val PENDING_SMS_CAP = 2000
 
@@ -61,6 +70,7 @@ class SettingsManager @Inject constructor(
 ) {
     private val gson = Gson()
     private val smsListType = object : TypeToken<List<SmsItemDto>>() {}.type
+    private val retryMapType = object : TypeToken<Map<String, SmsRetryState>>() {}.type
 
     private object Keys {
         val SERVER_URL = stringPreferencesKey("server_url")
@@ -80,6 +90,7 @@ class SettingsManager @Inject constructor(
         val LAST_SYNCED_SMS_TS = longPreferencesKey("last_synced_sms_ts")
         val SMS_SENDER_ALLOWLIST = stringPreferencesKey("sms_sender_allowlist")
         val PENDING_SMS_QUEUE = stringPreferencesKey("pending_sms_queue_json")
+        val PENDING_SMS_RETRY = stringPreferencesKey("pending_sms_retry_json")
         val SEEN_EXECUTION_IDS = stringPreferencesKey("seen_execution_ids")
         val CONFIG_VERSION = intPreferencesKey("remote_config_version")
 
@@ -332,10 +343,49 @@ class SettingsManager @Inject constructor(
                 .getOrDefault(emptyList())
             val remaining = current.filterNot { pendingSmsKey(it) in sentKeys }
             prefs[Keys.PENDING_SMS_QUEUE] = if (remaining.isEmpty()) "" else gson.toJson(remaining)
+            val retryRaw = prefs[Keys.PENDING_SMS_RETRY].orEmpty()
+            if (retryRaw.isNotBlank()) {
+                val retry = runCatching { gson.fromJson<Map<String, SmsRetryState>>(retryRaw, retryMapType).orEmpty() }
+                    .getOrDefault(emptyMap())
+                val kept = retry.filterKeys { it !in sentKeys }
+                prefs[Keys.PENDING_SMS_RETRY] = if (kept.isEmpty()) "" else gson.toJson(kept)
+            }
         }
     }
 
-    private fun pendingSmsKey(e: SmsItemDto): String = "${e.sender}|${e.timestamp}|${e.body.hashCode()}"
+    /** Stable identity of a queued SMS (sender + timestamp + body hash). */
+    fun pendingSmsKey(e: SmsItemDto): String = "${e.sender}|${e.timestamp}|${e.body.hashCode()}"
+
+    /** Per-SMS retry state: attempts so far and the earliest time the next attempt is allowed. */
+    suspend fun getPendingSmsRetry(): Map<String, SmsRetryState> {
+        val raw = context.dataStore.data.first()[Keys.PENDING_SMS_RETRY].orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return runCatching { gson.fromJson<Map<String, SmsRetryState>>(raw, retryMapType).orEmpty() }
+            .getOrDefault(emptyMap())
+    }
+
+    /**
+     * Records a failed delivery attempt for [items]. Each attempt doubles the wait
+     * (15s, 30s, 1m, ... capped at 1h) so an unreachable server is not hammered.
+     * SMS are never discarded by this; they stay queued until the server confirms them.
+     */
+    suspend fun recordPendingSmsFailure(items: List<SmsItemDto>, nowMs: Long) {
+        if (items.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val raw = prefs[Keys.PENDING_SMS_RETRY].orEmpty()
+            val map: MutableMap<String, SmsRetryState> = if (raw.isBlank()) mutableMapOf() else {
+                runCatching { gson.fromJson<Map<String, SmsRetryState>>(raw, retryMapType).orEmpty().toMutableMap() }
+                    .getOrDefault(mutableMapOf())
+            }
+            for (item in items) {
+                val key = pendingSmsKey(item)
+                val attempts = (map[key]?.attempts ?: 0) + 1
+                map[key] = SmsRetryState(attempts, nowMs + retryBackoffMs(attempts))
+            }
+            // Entries are removed by removePendingSms() once the server confirms the SMS.
+            prefs[Keys.PENDING_SMS_RETRY] = gson.toJson(map)
+        }
+    }
 
     /** Persists recent execution IDs across process kills/reboots to prevent double-dialing. */
     suspend fun loadSeenExecutionIds(): List<String> {

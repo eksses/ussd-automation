@@ -179,12 +179,19 @@ class UssdRepository @Inject constructor(
     suspend fun flushPendingSms(): Int = smsFlushMutex.withLock {
         val pending = settings.getPendingSms()
         if (pending.isEmpty()) return@withLock 0
+        val now = System.currentTimeMillis()
+        val retry = settings.getPendingSmsRetry()
+        // Only SMS whose backoff window has elapsed are attempted now.
+        val due = pending.filter { item ->
+            (retry[settings.pendingSmsKey(item)]?.nextAtMs ?: 0L) <= now
+        }
         var sentCount = 0
-        for (chunk in pending.chunked(25)) {
+        for (chunk in due.chunked(25)) {
             if (deliverSms(chunk)) {
                 settings.removePendingSms(chunk)
                 sentCount += chunk.size
             } else {
+                settings.recordPendingSmsFailure(chunk, System.currentTimeMillis())
                 break
             }
         }
