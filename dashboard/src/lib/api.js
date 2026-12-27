@@ -95,6 +95,8 @@ export const api = {
   login: (username, password) =>
     apiFetch('/api/login', { method: 'POST', body: { username, password }, auth: false }),
   sync: () => apiFetch('/api/sync'),
+  secrets: () => apiFetch('/api/secrets'),
+  revealSecret: (body) => apiFetch('/api/secrets/reveal', { method: 'POST', body }),
   deleteDevice: (id) => apiFetch(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getDeviceConfig: (id) => apiFetch(`/api/devices/${encodeURIComponent(id)}/config`),
   saveDeviceConfig: (id, patch) =>

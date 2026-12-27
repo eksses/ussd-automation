@@ -830,6 +830,39 @@ Audit trail of logins, claims (`payment.verify`), config changes, and device act
 
 Recent payment hits (matched payments) for the dashboard.
 
+### 8.12a `GET /api/secrets` — admin
+
+Lists the webhook signing secret and phone tokens with masked values (last 4 characters only).
+
+```json
+{
+  "webhook_secret": { "configured": true, "masked": "••••9876" },
+  "device_tokens": [
+    { "index": 0, "device_id": "phone-1", "masked": "••••abcd" },
+    { "index": 1, "device_id": null, "masked": "••••wxyz" }
+  ]
+}
+```
+
+### 8.12b `POST /api/secrets/reveal` — admin
+
+Returns one full secret. The request is written to the audit log (`secret.reveal`) before the
+value is sent. Responses use `Cache-Control: no-store`.
+
+```json
+{ "kind": "webhook" }
+```
+
+```json
+{ "kind": "device", "index": 0 }
+```
+
+```json
+{ "kind": "webhook", "value": "whsec_…" }
+```
+
+Errors: `400 INVALID_KIND`, `404 SECRET_NOT_FOUND`, `403 ADMIN_ONLY` for merchant keys.
+
 ### 8.13 `GET /api/credentials` — admin
 
 Shows which credential types are configured (never the secret values).

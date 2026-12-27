@@ -12,6 +12,7 @@ const {
   safeEqual,
   sanitizeDeviceId,
   signJwt,
+  getDeviceTokenEntries,
 } = require('./auth');
 const { ALLOWED_DEVICE_ACTIONS, clampInt } = require('./config');
 const {
@@ -1877,6 +1878,66 @@ function createApp({
   app.get('/api/credentials', authenticateAdmin, (req, res) => {
     res.json(credentialsSnapshot());
   });
+
+  // ---- Secrets (admin only). Values are masked in the list. The full value is returned only by
+  // an explicit reveal request, which is written to the audit log before the response is sent. ----
+  function maskSecret(value) {
+    const v = String(value || '');
+    if (!v) return null;
+    return v.length <= 4 ? '••••' : `••••${v.slice(-4)}`;
+  }
+
+  app.get('/api/secrets', authenticateAdmin, (req, res) => {
+    const cfg = getAuthConfig();
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      webhook_secret: {
+        configured: Boolean(cfg.webhookSecret),
+        masked: maskSecret(cfg.webhookSecret),
+      },
+      device_tokens: getDeviceTokenEntries().map((entry, index) => ({
+        index,
+        device_id: entry.boundDeviceId || null,
+        masked: maskSecret(entry.token),
+      })),
+    });
+  });
+
+  app.post(
+    '/api/secrets/reveal',
+    authenticateAdmin,
+    withStore(async (req, res, store) => {
+      res.set('Cache-Control', 'no-store');
+      const kind = String(req.body?.kind || '');
+      let value = null;
+      let target = '';
+      let index = null;
+      if (kind === 'webhook') {
+        value = getAuthConfig().webhookSecret || null;
+        target = 'webhook_secret';
+      } else if (kind === 'device') {
+        index = Number(req.body?.index);
+        const entry = Number.isInteger(index) ? getDeviceTokenEntries()[index] : undefined;
+        value = entry?.token || null;
+        target = `device_token:${index}`;
+      } else {
+        return res.status(400).json({ error: 'INVALID_KIND', message: 'kind must be "webhook" or "device".' });
+      }
+      if (!value) {
+        return res.status(404).json({ error: 'SECRET_NOT_FOUND', message: 'That secret is not configured.' });
+      }
+      // Await the audit write so a reveal is never returned without a record.
+      await store.addAuditLog({
+        actor: req.user?.sub || 'anon',
+        role: req.user?.role || 'admin',
+        action: 'secret.reveal',
+        target,
+        detail: '',
+        ip: getClientIp(req),
+      });
+      return res.json({ kind, index, value });
+    })
+  );
 
   // Malformed JSON & internal error handlers
   app.use((err, req, res, next) => {
