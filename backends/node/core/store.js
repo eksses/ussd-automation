@@ -404,6 +404,7 @@ class FileStore {
       idempotency: {},
       scripts: [],
       methods: [],
+      secrets: {},
     };
     this._paymentKeySet = new Set();
     this._smsKeySet = new Set();
@@ -591,6 +592,25 @@ class FileStore {
       this._persist();
     }
     return matched;
+  }
+
+  async getSecret(name) {
+    const row = (this.state.secrets || {})[name];
+    return row ? { ...row } : null;
+  }
+
+  async putSecret(name, row) {
+    if (!this.state.secrets) this.state.secrets = {};
+    this.state.secrets[name] = { blob: row.blob, updated_at: Number(row.updated_at) };
+    this._persist(true);
+    return true;
+  }
+
+  async deleteSecret(name) {
+    if (!this.state.secrets || !this.state.secrets[name]) return false;
+    delete this.state.secrets[name];
+    this._persist(true);
+    return true;
   }
 
   async listMethods() {
@@ -1362,6 +1382,11 @@ CREATE TABLE IF NOT EXISTS epa_device_actions (
   expires_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_epa_actions_dev ON epa_device_actions (device_id, expires_at);
+CREATE TABLE IF NOT EXISTS epa_secrets (
+  name TEXT PRIMARY KEY,
+  blob TEXT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS epa_payment_methods (
   identifier TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -1703,6 +1728,26 @@ class PostgresStore {
     return res.rows
       .map((r) => ({ id: r.id, action: r.action, created_at: Number(r.created_at) }))
       .sort((a, b) => a.created_at - b.created_at);
+  }
+
+  async getSecret(name) {
+    const res = await this.pool.query('SELECT blob, updated_at FROM epa_secrets WHERE name = $1', [name]);
+    const r = res.rows[0];
+    return r ? { blob: r.blob, updated_at: Number(r.updated_at) } : null;
+  }
+
+  async putSecret(name, row) {
+    await this.pool.query(
+      `INSERT INTO epa_secrets (name, blob, updated_at) VALUES ($1, $2, $3)
+       ON CONFLICT (name) DO UPDATE SET blob = EXCLUDED.blob, updated_at = EXCLUDED.updated_at`,
+      [name, row.blob, Number(row.updated_at)]
+    );
+    return true;
+  }
+
+  async deleteSecret(name) {
+    const res = await this.pool.query('DELETE FROM epa_secrets WHERE name = $1', [name]);
+    return res.rowCount > 0;
   }
 
   async listMethods() {
@@ -2650,6 +2695,7 @@ class MongoStore {
       this.db.collection('devices').createIndex({ device_id: 1 }, { unique: true }),
       this.db.collection('device_configs').createIndex({ device_id: 1 }, { unique: true }),
       this.db.collection('payment_methods').createIndex({ identifier: 1 }, { unique: true }),
+      this.db.collection('secrets').createIndex({ name: 1 }, { unique: true }),
       this.db.collection('payments').createIndex({ dedup_key: 1 }, { unique: true, sparse: true }),
       this.db.collection('payments').createIndex({ trx_id: 1 }),
       this.db.collection('payments').createIndex({ status: 1, timestamp: -1 }),
@@ -2807,6 +2853,23 @@ class MongoStore {
       out.push({ id: hit.id, action: hit.action, created_at: hit.created_at });
     }
     return out;
+  }
+
+  async getSecret(name) {
+    const doc = await this.db.collection('secrets').findOne({ name });
+    return doc ? { blob: doc.blob, updated_at: Number(doc.updated_at) } : null;
+  }
+
+  async putSecret(name, row) {
+    await this.db
+      .collection('secrets')
+      .updateOne({ name }, { $set: { blob: row.blob, updated_at: Number(row.updated_at) } }, { upsert: true });
+    return true;
+  }
+
+  async deleteSecret(name) {
+    const res = await this.db.collection('secrets').deleteOne({ name });
+    return res.deletedCount > 0;
   }
 
   async listMethods() {
