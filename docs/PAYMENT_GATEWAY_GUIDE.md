@@ -874,6 +874,23 @@ The PIN is saved on the server as entered (plain text). It is never returned by 
 
 Changes are written to the audit log as `pin.set` and `pin.clear`, with no value.
 
+### 8.12d `POST /api/statement/check` — admin
+
+Manual statement check for when the SMS never arrived. The phone dials `*247#`, `9`, `2`, then the
+saved bKash PIN, reads the statement list, and opens each Send Money or Cash In entry whose amount
+matches and that falls in the last 48 hours. Each matching entry is saved as a payment (dedup on
+TrxID), so you can then claim it with `POST /api/verify`.
+
+Request: `{ "device_id": "phone-1", "amount": "500.00" }`
+
+- `202` → `{ "success": true, "status": "QUEUED", "execution_id": "exec_..." }`
+- `400 MISSING_DEVICE_ID` / `400 INVALID_AMOUNT`
+- `412 PIN_NOT_SET` (save the PIN first), `404 DEVICE_OFFLINE`, `409 DEVICE_PAUSED`
+
+Limits: at most 3 entries are opened per check, and each dial is tried up to 3 times. Only the first
+statement page is read in this version. The phone must have accessibility enabled and the bKash menu
+must match the steps; test on a device first.
+
 ### 8.13 `GET /api/credentials` — admin
 
 Shows which credential types are configured (never the secret values).

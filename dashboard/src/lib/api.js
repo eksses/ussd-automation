@@ -98,6 +98,7 @@ export const api = {
   secrets: () => apiFetch('/api/secrets'),
   revealSecret: (body) => apiFetch('/api/secrets/reveal', { method: 'POST', body }),
   pinStatus: () => apiFetch('/api/secrets/pin'),
+  checkStatement: (body) => apiFetch('/api/statement/check', { method: 'POST', body }),
   setPin: (pin) => apiFetch('/api/secrets/pin', { method: 'PUT', body: { pin } }),
   clearPin: () => apiFetch('/api/secrets/pin', { method: 'DELETE' }),
   deleteDevice: (id) => apiFetch(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
