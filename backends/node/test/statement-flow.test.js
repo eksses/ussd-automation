@@ -240,6 +240,12 @@ test('verify fallback: no SMS -> phone statement dial -> payment saved -> claima
 
   // 4. List page -> detail dial; detail shows a DIFFERENT TrxID -> nothing saved
   await call('/api/ussd/response', { method: 'POST', device: 'phone-1', body: { execution_id: execId, status: 'success', response: LIST } });
+  const listResult = await call(`/api/statement/result/${execId}`, { apiKey: process.env.API_KEY });
+  assert.equal(listResult.status, 200);
+  assert.equal(listResult.json.state, 'ok');
+  assert.equal(listResult.json.matched, 1);
+  assert.equal(listResult.json.opened, 1);
+  assert.equal(listResult.json.entries, 1);
   let details = await pendingDetails();
   assert.equal(details.length, 1);
   await call('/api/ussd/response', { method: 'POST', device: 'phone-1', body: { execution_id: details[0].execution_id, status: 'success', response: detailFor('WRONGTRX01') } });
@@ -300,4 +306,57 @@ test('verify fallback: per-phone dial limit returns 429', async (t) => {
     statuses.push(res.status);
   }
   assert.deepEqual(statuses, [202, 202, 202, 202, 429]);
+});
+
+test('manual USSD test: dials the list only, reports ok/failed via result endpoint', async (t) => {
+  const store = new FileStore(process.env.DATA_FILE);
+  const instance = createStandaloneServer({ getStore: async () => store });
+  await new Promise((r) => instance.server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => instance.server.close(r)));
+  const base = `http://127.0.0.1:${instance.server.address().port}`;
+  const call = async (urlPath, { method = 'GET', token, apiKey, device, body } = {}) => {
+    const headers = { Accept: 'application/json' };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (apiKey) headers['X-API-Key'] = apiKey;
+    if (device) { headers['X-Device-Id'] = device; headers['X-Device-Token'] = process.env.DEVICE_TOKEN; }
+    const res = await fetch(`${base}${urlPath}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    const text = await res.text();
+    return { status: res.status, json: text ? JSON.parse(text) : null };
+  };
+  const token = (await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'super-secret-password' } })).json.token;
+  await call('/api/device/heartbeat', { method: 'POST', device: 'phone-1', body: {} });
+  await call('/api/secrets/pin', { method: 'PUT', token, body: { pin: PIN } });
+
+  // Access: admin only
+  assert.equal((await call('/api/statement/test', { method: 'POST', apiKey: process.env.API_KEY, body: { device_id: 'phone-1' } })).status, 403);
+  assert.equal((await call('/api/statement/test', { method: 'POST', token, body: {} })).status, 400);
+
+  // Good reply: state ok with counts, nothing saved
+  const ok = await call('/api/statement/test', { method: 'POST', token, body: { device_id: 'phone-1' } });
+  assert.equal(ok.status, 202);
+  assert.equal(ok.json.result_url, `/api/statement/result/${ok.json.execution_id}`);
+  const cmd = (await call('/api/ussd/pending', { device: 'phone-1' })).json.find((c) => c.execution_id === ok.json.execution_id);
+  assert.deepEqual(cmd.steps, ['9', '2', PIN]);
+  const pendingState = await call(`/api/statement/result/${ok.json.execution_id}`, { token });
+  assert.equal(pendingState.json.state, 'pending');
+  const today = bdParts(Date.now());
+  await call('/api/ussd/response', { method: 'POST', device: 'phone-1', body: { execution_id: ok.json.execution_id, status: 'success', response: `Statement List:\n1.${today.short} Send Money -Tk 3.00\nn Next` } });
+  const okResult = await call(`/api/statement/result/${ok.json.execution_id}`, { token });
+  assert.equal(okResult.json.state, 'ok');
+  assert.equal(okResult.json.entries, 1);
+  assert.equal(okResult.json.incoming, 1);
+  assert.equal(okResult.json.saved, undefined);
+  const details = (await call('/api/ussd/pending', { device: 'phone-1' })).json.filter((c) => c.purpose === 'statement_detail');
+  assert.equal(details.length, 0, 'test never opens entries');
+
+  // Unreadable reply: state failed with a reason
+  const bad = await call('/api/statement/test', { method: 'POST', token, body: { device_id: 'phone-1' } });
+  await call('/api/ussd/response', { method: 'POST', device: 'phone-1', body: { execution_id: bad.json.execution_id, status: 'success', response: 'Enter your PIN again' } });
+  const badResult = await call(`/api/statement/result/${bad.json.execution_id}`, { token });
+  assert.equal(badResult.json.state, 'failed');
+  assert.equal(badResult.json.reason, 'NO_ENTRIES_PARSED');
+
+  // Unknown execution
+  assert.equal((await call('/api/statement/result/exec_missing', { token })).status, 404);
 });
