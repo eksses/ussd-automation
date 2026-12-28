@@ -28,6 +28,7 @@ const STATEMENT_TIMEOUT_MS = 60_000;
 // (idempotency key) for this long. A repeated verify inside the window returns PENDING, not a new dial.
 const STATEMENT_DIAL_LIMIT_PER_MIN = 4;
 const VERIFY_STATEMENT_KEY_TTL_MS = 5 * 60_000;
+const TERMINAL_EXEC_STATUSES = new Set(['success', 'success_forced', 'failed', 'error', 'timeout', 'cancelled']);
 const {
   MAX_TEST_TEXT_LENGTH,
   compileSafeRegex,
@@ -326,25 +327,56 @@ async function handleStatementResult(store, { purpose, payload, status, response
   const pinRow = await store.getSecret(BKASH_PIN_NAME);
   const pin = pinRow && pinRow.blob ? pinRow.blob : null;
 
+  // Records the outcome of this dial so GET /api/statement/result/:id can report it.
+  const recordResult = (fields) =>
+    store.logUssdResponse({
+      execution_id: payload.execution_id || '',
+      device_id: deviceId,
+      status: fields.state === 'ok' ? 'success' : 'failed',
+      response: `STATEMENT_RESULT ${Object.entries({ purpose, attempt, ...fields })
+        .filter(([, v]) => v !== undefined && v !== null)
+        .map(([k, v]) => `${k}=${String(v).replace(/\s+/g, '_').slice(0, 120)}`)
+        .join(' ')}`,
+      timestamp: now,
+    });
+
+  // Retries the same dial. Returns the new execution id, or null when no retry is allowed.
   const retry = async (entryIndex = payload.entry_index || null) => {
-    if (!pin || attempt >= STATEMENT_MAX_ATTEMPTS) return false;
-    await enqueueStatementDial(store, {
+    if (!pin || attempt >= STATEMENT_MAX_ATTEMPTS) return null;
+    return enqueueStatementDial(store, {
       deviceId, purpose, pin, attempt: attempt + 1, requiredMinor, entryIndex, dispatch, isWsOnline, match,
     });
-    return true;
   };
 
-  if (purpose === 'statement_list') {
+  if (purpose === 'statement_test') {
+    // Manual USSD health check: reach the statement list and read it. Opens nothing, saves nothing.
     if (!ok) {
-      await retry(null);
+      await recordResult({ state: 'failed', reason: `DIAL_${String(status).toUpperCase()}` });
       return null;
     }
     const { entries } = parseStatementList(response);
     if (entries.length === 0) {
-      await retry(null);
+      await recordResult({ state: 'failed', reason: 'NO_ENTRIES_PARSED' });
       return null;
     }
-    const matches = pickStatementEntries(entries, requiredMinor, now).slice(0, STATEMENT_MAX_DETAILS);
+    await recordResult({
+      state: 'ok',
+      entries: entries.length,
+      incoming: entries.filter((e) => e.incoming).length,
+    });
+    return null;
+  }
+
+  if (purpose === 'statement_list') {
+    if (!ok || !parseStatementList(response).entries.length) {
+      const reason = !ok ? `DIAL_${String(status).toUpperCase()}` : 'NO_ENTRIES_PARSED';
+      const nextId = await retry(null);
+      await recordResult({ state: nextId ? 'retrying' : 'failed', reason, next_execution_id: nextId });
+      return null;
+    }
+    const { entries } = parseStatementList(response);
+    const allMatches = pickStatementEntries(entries, requiredMinor, now);
+    const matches = allMatches.slice(0, STATEMENT_MAX_DETAILS);
     for (const entry of matches) {
       if (!pin) break;
       await enqueueStatementDial(store, {
@@ -358,23 +390,35 @@ async function handleStatementResult(store, { purpose, payload, status, response
       response: `Statement list: ${entries.length} entries, ${matches.length} to open`,
       timestamp: now,
     });
+    await recordResult({
+      state: 'ok',
+      entries: entries.length,
+      incoming: entries.filter((e) => e.incoming).length,
+      matched: allMatches.length,
+      opened: matches.length,
+    });
     return null;
   }
 
   if (purpose === 'statement_detail') {
     if (!ok) {
-      await retry();
+      const nextId = await retry();
+      await recordResult({ state: nextId ? 'retrying' : 'failed', reason: `DIAL_${String(status).toUpperCase()}`, next_execution_id: nextId });
       return null;
     }
     const { view, reason } = await savePaymentFromDetail(store, {
       text: response, requiredMinor, method, deviceId, now, match,
     });
     if (reason === 'BAD_DETAIL') {
-      await retry();
+      const nextId = await retry();
+      await recordResult({ state: nextId ? 'retrying' : 'failed', reason, next_execution_id: nextId });
       return null;
     }
     if (view) {
       broadcastToUi({ type: 'PAYMENT_DETECTED', payment: view, timestamp: Date.now() });
+      await recordResult({ state: 'ok', saved: 1 });
+    } else {
+      await recordResult({ state: reason === 'ALREADY_RECORDED' ? 'ok' : 'failed', saved: 0, reason });
     }
     return view || null;
   }
@@ -1406,6 +1450,7 @@ function createApp({
       status: 'PENDING',
       message: 'No SMS payment found. Checking the phone statement. Call verify again in about 20 seconds.',
       execution_id: executionId,
+      result_url: `/api/statement/result/${executionId}`,
       retry_after_sec: 20,
     };
     await store.completeIdempotencyKey(idemKey, fp, body, VERIFY_STATEMENT_KEY_TTL_MS);
@@ -2208,6 +2253,96 @@ function createApp({
       });
       audit(store, req, 'statement.check', deviceId, `${(amountMinor / 100).toFixed(2)} [${executionId}]`);
       return res.status(202).json({ success: true, status: 'QUEUED', execution_id: executionId });
+    })
+  );
+
+  // ---- Manual USSD health test (admin). Dials the statement list only: opens nothing, saves nothing. ----
+  app.post(
+    '/api/statement/test',
+    authenticateAdmin,
+    withStore(async (req, res, store) => {
+      const deviceId = sanitizeDeviceId(req.body?.device_id || '');
+      if (!deviceId) {
+        return res.status(400).json({ error: 'MISSING_DEVICE_ID', message: 'device_id is required.' });
+      }
+      const pinRow = await store.getSecret(BKASH_PIN_NAME);
+      if (!pinRow || !pinRow.blob) {
+        return res.status(412).json({ error: 'PIN_NOT_SET', message: 'Save the bKash PIN in Setup > API > Secrets first.' });
+      }
+      const devCfg = await store.getDeviceConfig(deviceId);
+      if (devCfg.paused) {
+        return res.status(409).json({ error: 'DEVICE_PAUSED', message: `Device "${deviceId}" is paused.` });
+      }
+      const wsOnline = Boolean(isWsDeviceConnected(deviceId));
+      const devView = await store.getDevice(deviceId, isWsDeviceConnected);
+      if (!wsOnline && devView?.status !== 'online') {
+        return res.status(404).json({ error: 'DEVICE_OFFLINE', message: `Device "${deviceId}" is offline.` });
+      }
+      const rate = limiter.check(`statement-dial:${deviceId}`, STATEMENT_DIAL_LIMIT_PER_MIN, 60_000);
+      if (!rate.allowed) {
+        return res.status(429).json({ error: 'RATE_LIMITED', message: 'Too many statement checks for this phone.', retry_after_sec: rate.retryAfterSec });
+      }
+      const executionId = await enqueueStatementDial(store, {
+        deviceId,
+        purpose: 'statement_test',
+        pin: pinRow.blob,
+        attempt: 1,
+        requiredMinor: null,
+        dispatch: dispatchToWsDevice,
+        isWsOnline: wsOnline,
+      });
+      audit(store, req, 'statement.test', deviceId, `[${executionId}]`);
+      return res.status(202).json({
+        success: true,
+        status: 'QUEUED',
+        execution_id: executionId,
+        result_url: `/api/statement/result/${executionId}`,
+      });
+    })
+  );
+
+  // ---- Result of a statement dial (merchant or admin). Reports the last recorded outcome. ----
+  app.get(
+    '/api/statement/result/:executionId',
+    authenticateMerchantOrAdmin,
+    withStore(async (req, res, store) => {
+      res.set('Cache-Control', 'no-store');
+      const executionId = String(req.params.executionId || '').slice(0, 96);
+      const exec = await store.getExecution(executionId);
+      if (!exec) {
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Unknown execution.' });
+      }
+      const results = (exec.logs || [])
+        .filter((l) => String(l.response || '').startsWith('STATEMENT_RESULT '))
+        .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+      if (results.length === 0) {
+        const terminal = TERMINAL_EXEC_STATUSES.has(exec.status);
+        return res.json({
+          execution_id: executionId,
+          state: terminal ? 'failed' : 'pending',
+          reason: terminal ? `NO_REPLY_${String(exec.status).toUpperCase()}` : null,
+        });
+      }
+      const fields = {};
+      for (const tok of String(results[0].response).split(' ').slice(1)) {
+        const i = tok.indexOf('=');
+        if (i > 0) fields[tok.slice(0, i)] = tok.slice(i + 1);
+      }
+      const num = (v) => (v === undefined ? undefined : Number(v));
+      return res.json({
+        execution_id: executionId,
+        purpose: fields.purpose || null,
+        state: fields.state || 'pending',
+        reason: fields.reason || null,
+        attempt: num(fields.attempt),
+        entries: num(fields.entries),
+        incoming: num(fields.incoming),
+        matched: num(fields.matched),
+        opened: num(fields.opened),
+        saved: num(fields.saved),
+        next_execution_id: fields.next_execution_id || null,
+        checked_at: results[0].timestamp || null,
+      });
     })
   );
 

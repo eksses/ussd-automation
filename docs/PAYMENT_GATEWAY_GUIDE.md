@@ -915,6 +915,30 @@ Responses:
 Rules: a statement entry is saved only if its TrxID equals `trx_id` (when given) and its sender ends
 with `sender_suffix` (when given). Each saved TrxID is unique, so a claimed payment cannot be reused.
 
+### 8.12f `POST /api/statement/test` — admin (manual USSD health test)
+
+Dials the phone's statement list (`*247#` → `9` → `2` → PIN) and reads it. It opens no entry and
+saves no payment. Use it to check whether the USSD method works on a phone.
+
+Request: `{ "device_id": "phone-1" }`
+
+- `202` → `{ "success": true, "status": "QUEUED", "execution_id": "exec_...", "result_url": "/api/statement/result/exec_..." }`
+- `400 MISSING_DEVICE_ID` · `412 PIN_NOT_SET` · `409 DEVICE_PAUSED` · `404 DEVICE_OFFLINE` · `429 RATE_LIMITED`
+
+### 8.12g `GET /api/statement/result/:execution_id` — merchant or admin
+
+Returns the outcome of a statement dial. Use the `execution_id` from sections 8.12d, 8.12e, or 8.12f.
+
+- Pending: `{ "execution_id": "exec_...", "state": "pending", "reason": null }`
+- Test or list read OK: `{ "state": "ok", "purpose": "statement_test", "entries": 1, "incoming": 1, "matched": null, "opened": null, "saved": null, "attempt": 1, "next_execution_id": null, "reason": null, "checked_at": 1798000000000 }`
+- Retrying: `state: "retrying"` with `next_execution_id` to follow
+- Failed: `state: "failed"`, `reason` such as `NO_ENTRIES_PARSED`, `DIAL_TIMEOUT`, `NO_REPLY_TIMEOUT`
+- `404 NOT_FOUND` for an unknown execution
+
+`state: "ok"` for a list dial means the menu was reached and at least one statement line was read.
+For a verify-triggered check it does not mean the payment was saved. Call `POST /api/verify` again to
+confirm the claim.
+
 ### 8.13 `GET /api/credentials` — admin
 
 Shows which credential types are configured (never the secret values).

@@ -10,6 +10,29 @@ export function StatementCheck() {
   const [deviceId, setDeviceId] = useState('');
   const [amount, setAmount] = useState('');
   const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState(null);
+
+  // Manual USSD health test: dials the statement list only, then reports what the phone returned.
+  const test = async () => {
+    if (!deviceId.trim()) return toast('Enter the phone ID first', 'error');
+    setTesting(true);
+    setTestResult({ state: 'pending' });
+    try {
+      const started = await api.testStatement({ device_id: deviceId.trim() });
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 3000));
+        const res = await api.statementResult(started.execution_id);
+        setTestResult(res);
+        if (res.state === 'ok' || res.state === 'failed') break;
+      }
+    } catch (err) {
+      setTestResult({ state: 'failed', reason: err.message || 'TEST_FAILED' });
+      toast(err.message || 'USSD test failed', 'error');
+    } finally {
+      setTesting(false);
+    }
+  };
 
   const run = async (e) => {
     e.preventDefault();
@@ -53,13 +76,37 @@ export function StatementCheck() {
           className="h-10 px-3 rounded-xl border border-slate-200 text-sm outline-none focus:border-slate-900"
         />
       </div>
-      <button
-        type="submit"
-        disabled={busy || !deviceId.trim() || !amount.trim()}
-        className="h-10 px-4 rounded-xl bg-slate-900 text-white text-xs font-semibold disabled:opacity-40"
-      >
-        {busy ? 'Starting…' : 'Check statement'}
-      </button>
+      <div className="flex gap-2">
+        <button
+          type="submit"
+          disabled={busy || !deviceId.trim() || !amount.trim()}
+          className="h-10 px-4 rounded-xl bg-slate-900 text-white text-xs font-semibold disabled:opacity-40"
+        >
+          {busy ? 'Starting…' : 'Check statement'}
+        </button>
+        <button
+          type="button"
+          onClick={test}
+          disabled={testing || !deviceId.trim()}
+          className="h-10 px-4 rounded-xl border border-slate-300 text-xs font-semibold disabled:opacity-40"
+        >
+          {testing ? 'Testing…' : 'Test USSD method'}
+        </button>
+      </div>
+      {testResult && (
+        <div className="text-xs rounded-xl bg-slate-50 p-3 space-y-1">
+          <div className="font-semibold">
+            {testResult.state === 'ok' && 'USSD works: statement list read'}
+            {testResult.state === 'failed' && 'USSD test failed'}
+            {testResult.state === 'pending' && 'Waiting for the phone…'}
+            {testResult.state === 'retrying' && 'Retrying…'}
+          </div>
+          {testResult.state === 'ok' && (
+            <div className="text-slate-500">{testResult.entries} entries ({testResult.incoming} incoming)</div>
+          )}
+          {testResult.reason && <div className="text-slate-500">Reason: {String(testResult.reason).replace(/_/g, ' ').toLowerCase()}</div>}
+        </div>
+      )}
     </form>
   );
 }
